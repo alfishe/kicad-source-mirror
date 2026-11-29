@@ -17472,20 +17472,31 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
             const std::set<KIID>    mine( added.begin(), added.end() );
             const int               maxNets = aArgs.value( "repair_max_nets", 60 );
-            BOX2I                   box;
+            std::vector<BOX2I>      boxes;
             std::set<int>           nets;
             std::vector<PCB_TRACK*> inBox;
             int                     usedMargin = margin;
             size_t                  netsAtFull = 0;
+            bool                    corridor = false;
+            const BOX2I             boardBox = board->GetBoardEdgesBoundingBox();
 
-            // a window with too many nets narrows (3/3, 2/3, 1/2, 1/3 of the margin) before it is given up
-            for( int step : { 6, 4, 3, 2 } )
+            auto endsBox = [&]( int aMargin )
             {
-                usedMargin = margin * step / 6;
-                box = BOX2I( job.from->GetPosition(), VECTOR2I( 0, 0 ) );
-                box.Merge( job.toPos );
-                box.Inflate( usedMargin );
-                box = box.Intersect( board->GetBoardEdgesBoundingBox() );
+                BOX2I b( job.from->GetPosition(), VECTOR2I( 0, 0 ) );
+                b.Merge( job.toPos );
+                b.Inflate( aMargin );
+                return b.Intersect( boardBox );
+            };
+
+            auto inAny = [&]( const BOX2I& aBox )
+            {
+                return std::any_of( boxes.begin(), boxes.end(), [&]( const BOX2I& b ) { return b.Contains( aBox ); } );
+            };
+
+            // the movable copper in the boxes: on the call's layers, a via or an arc wholly inside one (one an
+            // edge cuts holds the copper beyond it)
+            auto gather = [&]()
+            {
                 nets = { netCode };
                 inBox.clear();
 
@@ -17494,16 +17505,12 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     const int n = t->GetNetCode();
 
                     if( t->IsLocked() || n <= 0 || zoneNets.count( n ) || coupledNets.count( n ) || ( !anyUnlocked && !mine.count( t->m_Uuid ) )
-                        || !t->HitTest( box, false, 0 ) )
+                        || !std::any_of( boxes.begin(), boxes.end(), [&]( const BOX2I& b ) { return t->HitTest( b, false, 0 ); } ) )
                     {
                         continue;
                     }
 
-                    // only what the joint oracle may lay again: copper on the call's layers, a via or an arc
-                    // wholly inside (one the edge cuts holds the copper beyond it)
-                    const bool straight = t->Type() == PCB_TRACE_T;
-
-                    if( ( !straight && !box.Contains( t->GetBoundingBox() ) )
+                    if( ( t->Type() != PCB_TRACE_T && !inAny( t->GetBoundingBox() ) )
                         || ( t->Type() != PCB_VIA_T && std::find( layers.begin(), layers.end(), t->GetLayer() ) == layers.end() ) )
                     {
                         continue;
@@ -17515,12 +17522,149 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     inBox.push_back( t );
                     nets.insert( n );
                 }
+            };
+
+            // a window with too many nets narrows (3/3, 2/3, 1/2, 1/3 of the margin) before it is given up
+            for( int step : { 6, 4, 3, 2 } )
+            {
+                usedMargin = margin * step / 6;
+                boxes = { endsBox( usedMargin ) };
+                gather();
 
                 if( !netsAtFull )
                     netsAtFull = nets.size();
 
                 if( (int) nets.size() <= maxNets )
                     break;
+            }
+
+            // still too many: a long connection's ends' box covers much of the board while it jams at one
+            // place. The window becomes a corridor along a guide path (the movable copper no obstacle) and
+            // round the ends, narrowing the same way
+            if( (int) nets.size() > maxNets && joint )
+            {
+                boxes = { endsBox( margin ) };
+                gather();
+
+                nlohmann::json yield = nlohmann::json::array(), layerNames = nlohmann::json::array();
+
+                for( int n : nets )
+                {
+                    if( n != netCode )
+                        yield.push_back( netName( n ) );
+                }
+
+                for( PCB_LAYER_ID l : layers )
+                    layerNames.push_back( str( board->GetLayerName( l ) ) );
+
+                const BOX2I          full = boxes[0];
+                const nlohmann::json guideArgs = {
+                    { "nets", nlohmann::json::array( { netName( netCode ) } ) },
+                    { "region", nlohmann::json::array( { nlohmann::json::array( { toMm( full.GetLeft() ), toMm( full.GetTop() ),
+                                                                                  toMm( full.GetRight() ), toMm( full.GetBottom() ) } ) } ) },
+                    { "layers", layerNames }, { "vias", viasAllowed }, { "cell_mm", 2 * aArgs.value( "repair_cell_mm", 0.025 ) },
+                    { "rounds", 1 }, { "cuts", false }, { "yield_tracks", yield },
+                    { "max_work_m", aArgs.value( "repair_max_work_m", 2000.0 ) } };
+                const KOPENAPI_RESULT guide = joint->handler( aCtx, guideArgs );
+                std::vector<VECTOR2I> pts;
+
+                if( guide.status < 400 )
+                {
+                    for( const nlohmann::json& r : guide.body.value( "result", nlohmann::json::array() ) )
+                    {
+                        if( !r.value( "joined", false ) )
+                            continue;
+
+                        for( const nlohmann::json& path : r.value( "paths", nlohmann::json::array() ) )
+                        {
+                            for( const nlohmann::json& q : path )
+                                pts.emplace_back( pcbIUScale.mmToIU( q["at"][0].get<double>() ), pcbIUScale.mmToIU( q["at"][1].get<double>() ) );
+
+                            pts.emplace_back( INT_MAX, INT_MAX );   // a path's end
+                        }
+                    }
+                }
+
+                for( int step : { 6, 4, 3, 2 } )
+                {
+                    if( pts.empty() )
+                        break;
+
+                    const int h = margin * step / 6, tile = pcbIUScale.mmToIU( 0.5 );
+                    const int x0 = full.GetLeft(), y0 = full.GetTop();
+                    const int nx = full.GetWidth() / tile + 1, ny = full.GetHeight() / tile + 1;
+                    std::vector<uint8_t> on( (size_t) nx * ny, 0 );
+
+                    auto markAround = [&]( const VECTOR2I& aAt, int aReach )
+                    {
+                        const int ax = std::max( 0, ( aAt.x - aReach - x0 ) / tile ), bx = std::min( nx - 1, ( aAt.x + aReach - x0 ) / tile );
+                        const int ay = std::max( 0, ( aAt.y - aReach - y0 ) / tile ), by = std::min( ny - 1, ( aAt.y + aReach - y0 ) / tile );
+
+                        for( int y = ay; y <= by; ++y )
+                            for( int x = ax; x <= bx; ++x )
+                                on[(size_t) y * nx + x] = 1;
+                    };
+
+                    for( size_t i = 0; i + 1 < pts.size(); ++i )
+                    {
+                        if( pts[i].x == INT_MAX || pts[i + 1].x == INT_MAX )
+                            continue;
+
+                        const VECTOR2D d = VECTOR2D( pts[i + 1] - pts[i] );
+                        const int      n = std::max( 1, (int) ( d.EuclideanNorm() / ( tile / 2 ) ) );
+
+                        for( int k = 0; k <= n; ++k )
+                            markAround( pts[i] + VECTOR2I( KiROUND( d.x * k / n ), KiROUND( d.y * k / n ) ), h );
+                    }
+
+                    markAround( job.from->GetPosition(), h );
+                    markAround( job.toPos, h );
+
+                    boxes.clear();
+
+                    for( int y = 0; y < ny; ++y )
+                    {
+                        for( int x = 0; x < nx; )
+                        {
+                            if( !on[(size_t) y * nx + x] )
+                            {
+                                ++x;
+                                continue;
+                            }
+
+                            int e = x;
+
+                            while( e + 1 < nx && on[(size_t) y * nx + e + 1] )
+                                ++e;
+
+                            BOX2I b( VECTOR2I( x0 + x * tile, y0 + y * tile ), VECTOR2I( ( e - x + 1 ) * tile, tile ) );
+                            b = b.Intersect( full );
+
+                            if( b.GetWidth() > 0 && b.GetHeight() > 0 )
+                                boxes.push_back( b );
+
+                            x = e + 1;
+                        }
+                    }
+
+                    gather();
+
+                    if( nets.size() < 2 )
+                        break;
+
+                    if( (int) nets.size() <= maxNets )
+                    {
+                        corridor = true;
+                        usedMargin = h;
+                        break;
+                    }
+                }
+
+                if( !corridor )
+                {
+                    boxes = { endsBox( margin * 2 / 6 ) };
+                    gather();
+                }
             }
 
             if( nets.size() < 2 )
@@ -17533,7 +17677,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             if( (int) nets.size() > maxNets )
             {
                 row["repair"] = "not tried: " + std::to_string( netsAtFull ) + " nets in the window, "
-                                + std::to_string( nets.size() ) + " at a third of the margin (repair_max_nets)";
+                                + std::to_string( nets.size() ) + " at a third of the margin, a corridor along a guide path "
+                                "no fewer (repair_max_nets)";
                 continue;
             }
 
@@ -17609,42 +17754,58 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                 for( PCB_TRACK* t : inBox )
                 {
-                    if( t->Type() == PCB_TRACE_T && !box.Contains( t->GetBoundingBox() ) )
+                    if( t->Type() == PCB_TRACE_T && !inAny( t->GetBoundingBox() ) )
                     {
                         const VECTOR2D a = t->GetStart(), d = VECTOR2D( t->GetEnd() ) - a;
-                        double         t0 = 0, t1 = 1;
-                        const double   lo[2] = { (double) box.GetLeft(), (double) box.GetTop() };
-                        const double   hi[2] = { (double) box.GetRight(), (double) box.GetBottom() };
                         const double   p0[2] = { a.x, a.y }, dd[2] = { d.x, d.y };
+                        std::vector<std::pair<double, double>> inside;   // the centre line's spans in a box
 
-                        for( int k = 0; k < 2; ++k )
+                        for( const BOX2I& box : boxes )
                         {
-                            if( dd[k] == 0 )
-                                continue;
+                            double       t0 = 0, t1 = 1;
+                            const double lo[2] = { (double) box.GetLeft(), (double) box.GetTop() };
+                            const double hi[2] = { (double) box.GetRight(), (double) box.GetBottom() };
+                            bool         miss = false;
 
-                            double e = ( lo[k] - p0[k] ) / dd[k], l = ( hi[k] - p0[k] ) / dd[k];
+                            for( int k = 0; k < 2; ++k )
+                            {
+                                if( dd[k] == 0 )
+                                {
+                                    miss |= p0[k] < lo[k] || p0[k] > hi[k];
+                                    continue;
+                                }
 
-                            if( e > l )
-                                std::swap( e, l );
+                                double e = ( lo[k] - p0[k] ) / dd[k], l = ( hi[k] - p0[k] ) / dd[k];
 
-                            t0 = std::max( t0, e );
-                            t1 = std::min( t1, l );
+                                if( e > l )
+                                    std::swap( e, l );
+
+                                t0 = std::max( t0, e );
+                                t1 = std::min( t1, l );
+                            }
+
+                            if( !miss && t0 < t1 )
+                                inside.emplace_back( t0, t1 );
                         }
 
+                        std::sort( inside.begin(), inside.end() );
                         auto at = [&]( double aT ) { return VECTOR2I( KiROUND( a.x + d.x * aT ), KiROUND( a.y + d.y * aT ) ); };
                         std::vector<std::pair<VECTOR2I, VECTOR2I>> pieces;
+                        double from = 0;
 
-                        if( t0 >= t1 )
-                            pieces.emplace_back( t->GetStart(), t->GetEnd() );   // the box meets its width only
-
-                        else
+                        // a box meeting its width only takes nothing: the whole track stays
+                        for( const auto& [t0, t1] : inside )
                         {
-                            if( t0 > 0 )
-                                pieces.emplace_back( t->GetStart(), at( t0 ) );
+                            if( t0 > from )
+                                pieces.emplace_back( from == 0 ? t->GetStart() : at( from ), at( t0 ) );
 
-                            if( t1 < 1 )
-                                pieces.emplace_back( at( t1 ), t->GetEnd() );
+                            from = std::max( from, t1 );
                         }
+
+                        if( inside.empty() )
+                            pieces.emplace_back( t->GetStart(), t->GetEnd() );
+                        else if( from < 1 )
+                            pieces.emplace_back( at( from ), t->GetEnd() );
 
                         for( const auto& [s, e] : pieces )
                         {
@@ -17666,8 +17827,14 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 board->BuildConnectivity();
             }
 
-            const nlohmann::json region = nlohmann::json::array(
-                    { nlohmann::json::array( { toMm( box.GetLeft() ), toMm( box.GetTop() ), toMm( box.GetRight() ), toMm( box.GetBottom() ) } ) } );
+            nlohmann::json region = nlohmann::json::array();
+            BOX2I          bounds = boxes[0];
+
+            for( const BOX2I& b : boxes )
+            {
+                region.push_back( { toMm( b.GetLeft() ), toMm( b.GetTop() ), toMm( b.GetRight() ), toMm( b.GetBottom() ) } );
+                bounds.Merge( b );
+            }
             std::set<int>   solving = nets, held;
             KOPENAPI_RESULT answer = KOPENAPI_RESULT::Error( 500, "not run" );
             bool            solved = false;
@@ -18013,7 +18180,9 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 }
             }
 
-            nlohmann::json note = { { "net", job.net }, { "window_mm", region[0] }, { "margin_mm", toMm( usedMargin ) },
+            nlohmann::json note = { { "net", job.net },
+                                    { "window_mm", { toMm( bounds.GetLeft() ), toMm( bounds.GetTop() ), toMm( bounds.GetRight() ), toMm( bounds.GetBottom() ) } },
+                                    { "margin_mm", toMm( usedMargin ) }, { "corridor", corridor }, { "boxes", boxes.size() },
                                     { "nets", nets.size() }, { "held", held.size() },
                                     { "tries", tries } };
 
@@ -26167,7 +26336,7 @@ KOPENAPI_REGISTER( "pcb_route",
                         "variants":{"type":"integer","default":0,"description":"grid: how many of the built-in variants (pcb_route_strategies) run in parallel; 0 one per two cores, as many as half the available memory holds (grid.lane_mb, grid.lanes_memory_allows)"},
                         "plane_layers":{"type":"boolean","default":false,"description":"route on plane layers too (type power in the stack-up, or an inner layer more than half of which one net's pours cover): skipped by default, a track would cut the plane; the answer lists plane_layers_skipped"},
                         "under_parts":{"type":"string","enum":["allow","avoid"],"default":"allow","description":"avoid: no track or via of this call (grid and pns) inside the ring of pads of a quad package (QFP / QFN / LGA, pads on four sides) on its side - tracks there can wall its other pins in (blocked_by names them); with an exposed pad the ring between the pad rows and the exposed pad is kept out (the exposed pad and its clearance stay open); BGAs stay open; the answer lists kept_out_under. Costs routes on a crowded board (TC-13: 77 -> 70 of 81)"},
-                        "repair":{"type":"boolean","default":true,"description":"a connection still open after the oracle's pass is solved again with its neighbours: in a window round its ends (repair_margin_mm, default 3) the movable copper (this call's; any unlocked with rip_up_scope unlocked; never locked, a pair laid coupled or a zone net's) is taken up, cut at the window's edge, and pcb_route_oracle_joint solves those nets together (repair_cell_mm 0.025, repair_rounds 80, repair_max_work_m 2000, claim slack 0; a window of more than repair_max_nets 60 nets narrows to 2/3, 1/2, 1/3 of the margin, row repair_window.margin_mm, and is not tried when still over); a net it cannot join again gets its copper back and the rest is solved round it; the converged paths are laid through the guard (at the rules' width, else the oracle's), solved again at the default claim slack when the guard refuses one, copper they leave dangling goes. Kept only when the connection joins and no net of the window has more open connections, else all goes back. Row engine repair, repair_nets_moved; or repair (why not); answer repair {tried, kept, windows[]}; at most repair_max windows (50); it writes, so a grid dry run has none"},
+                        "repair":{"type":"boolean","default":true,"description":"a connection still open after the oracle's pass is solved again with its neighbours: in a window round its ends (repair_margin_mm, default 3) the movable copper (this call's; any unlocked with rip_up_scope unlocked; never locked, a pair laid coupled or a zone net's) is taken up, cut at the window's edge, and pcb_route_oracle_joint solves those nets together (repair_cell_mm 0.025, repair_rounds 80, repair_max_work_m 2000, claim slack 0; a window of more than repair_max_nets 60 nets narrows to 2/3, 1/2, 1/3 of the margin, then becomes a corridor of 0.5 mm tiles along a guide path the oracle finds with the movable copper no obstacle and round the ends, narrowing the same way; row repair_window margin_mm, corridor, boxes; not tried when still over); a net it cannot join again gets its copper back and the rest is solved round it; the converged paths are laid through the guard (at the rules' width, else the oracle's), solved again at the default claim slack when the guard refuses one, copper they leave dangling goes. Kept only when the connection joins and no net of the window has more open connections, else all goes back. Row engine repair, repair_nets_moved; or repair (why not); answer repair {tried, kept, windows[]}; at most repair_max windows (50); it writes, so a grid dry run has none"},
                         "repair_margin_mm":{"type":"number","default":3},"repair_cell_mm":{"type":"number","default":0.025},"repair_rounds":{"type":"integer","default":80},"repair_max_nets":{"type":"integer","default":60},"repair_max_work_m":{"type":"number","default":2000},"repair_max":{"type":"integer","default":50},
                         "oracle_pass":{"type":"boolean","default":true,"description":"a connection still open after every pass, the grid engine's too (not a differential pair's nets) gets a last try along the path pcb_route_oracle proves at the narrowest track the rules allow the net at either end (the class width with neck_down off): smoothed to lines at 0/45/90 degrees where the guard lets them, laid by the router through those corners and widened back as the narrowest try is (profile.pass oracle); the oracle's path has the fewest vias, on the call's layers, none in a chip's ring of pins (as the plan). The row says engine oracle when it routes; oracle_verdict (routable, unknown, unroutable) and oracle_reason when not; oracle_args, the arguments it asked pcb_route_oracle with; oracle_refused, why the guard refused the path's line on from where it stopped (walls_way_out_of a pad, or the guard's violations)"},
                         "oracle_exact":{"type":"boolean","default":false,"description":"the oracle's pass lays its smoothed path as it is (tracks through its corners, a through via at each layer change), not through the router first; the router's line is laid that way anyway when the guard rejects it"},

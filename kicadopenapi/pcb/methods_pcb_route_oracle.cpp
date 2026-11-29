@@ -254,11 +254,13 @@ struct ORACLE_PROBE
 /// the true shape by the cell's reach, PES: over it). aMark( owner, layer, cell, mode ) per shut cell:
 /// owner the net of the copper that shuts it (-1: shut for every net), layer an index in aLayers or -1 for
 /// the via grid. Copper of aSkipNet is left out (hole to hole is not). aZonesYield: zone copper shuts no
-/// via cell (a refill clears round a new via). Returns the obstacles.
+/// via cell (a refill clears round a new via). Tracks and vias of aYieldTracks' nets are left out (their
+/// pads are not). Returns the obstacles.
 template <typename FN>
 std::vector<OBSTACLE> rasteriseObstacles( BOARD* aBoard, const std::vector<PCB_LAYER_ID>& aLayers, const ORACLE_GRID& aGrid,
                                           const SHAPE_POLY_SET& aOutline, int aDiag, int aMaxError, const ORACLE_PROBE& aProbe,
-                                          int aSkipNet, const std::vector<uint8_t>& aModes, bool aZonesYield, FN aMark )
+                                          int aSkipNet, const std::vector<uint8_t>& aModes, bool aZonesYield, FN aMark,
+                                          const std::set<int>* aYieldTracks = nullptr )
 {
     const BOARD_DESIGN_SETTINGS& ds = aBoard->GetDesignSettings();
     std::shared_ptr<DRC_ENGINE>  drc = ds.m_DRCEngine;
@@ -434,6 +436,9 @@ std::vector<OBSTACLE> rasteriseObstacles( BOARD* aBoard, const std::vector<PCB_L
 
     for( PCB_TRACK* t : aBoard->Tracks() )
     {
+        if( aYieldTracks && aYieldTracks->count( t->GetNetCode() ) )
+            continue;
+
         addCopper( t );
 
         if( t->Type() == PCB_VIA_T && !far( t ) )
@@ -1788,6 +1793,19 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
     if( !board->GetBoardPolygonOutlines( outline, true ) || outline.OutlineCount() == 0 )
         return KOPENAPI_RESULT::Error( 422, "the board has no outline" );
 
+    // nets whose tracks and vias are no obstacle (their pads are): a guide path through copper that may move
+    std::set<int> yieldTracks;
+
+    for( const nlohmann::json& n : aArgs.value( "yield_tracks", nlohmann::json::array() ) )
+    {
+        const NETINFO_ITEM* ni = n.is_string() ? KopenapiFindNet( board, n.get<std::string>() ) : nullptr;
+
+        if( !ni )
+            return KOPENAPI_RESULT::Error( 404, "yield_tracks: no net " + n.dump() );
+
+        yieldTracks.insert( ni->GetNetCode() );
+    }
+
     // region: the grid covers the boxes only; the copper outside is fixed, a net joins its islands that
     // reach a box, inside the boxes
     std::vector<BOX2I> region;
@@ -2095,7 +2113,8 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                     uint16_t& o = aLayer < 0 ? ownVia[c][aCell] : ownTrack[c][(size_t) aLayer * cells + aCell];
                     const uint16_t v = aOwner > 0 && aOwner < 0xFFFF ? (uint16_t) aOwner : 0xFFFF;
                     o = o == 0 ? v : ( o == v ? o : 0xFFFF );
-                } );
+                },
+                &yieldTracks );
     }
 
     if( region.size() > 1 )
@@ -3544,6 +3563,7 @@ KOPENAPI_REGISTER( "pcb_route_oracle_joint",
                         "paths":{"type":"boolean","default":true},
                         "pull":{"type":"boolean","default":true,"description":"a path of a net no other net shares with: its staircases pulled into a straight and a diagonal leg over cells it may take"},
                         "claim_slack_mm":{"type":"number","minimum":0,"description":"the margin on each claim for centres off the true line (default a cell's diagonal: converged paths then keep the clearances; less: only DRC of the laid paths proves it)"},
+                        "yield_tracks":{"type":"array","items":{"type":"string"},"description":"nets whose tracks and vias are no obstacle (their pads are): a guide path through copper that may move; such paths are not legal"},
                         "cuts":{"type":"boolean","default":true,"description":"when not converged: the rectangle round a hot square whose boundary most outnumbers the tracks that fit (cut.proves_impossible)"},
                         "cut_max_mm":{"type":"number","default":15}},
                         "required":[]})json"_json,
