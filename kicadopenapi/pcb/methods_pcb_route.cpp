@@ -17470,40 +17470,57 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 continue;
             }
 
-            BOX2I box( job.from->GetPosition(), VECTOR2I( 0, 0 ) );
-            box.Merge( job.toPos );
-            box.Inflate( margin );
-            box = box.Intersect( board->GetBoardEdgesBoundingBox() );
-
             const std::set<KIID>    mine( added.begin(), added.end() );
-            std::set<int>           nets = { netCode };
+            const int               maxNets = aArgs.value( "repair_max_nets", 60 );
+            BOX2I                   box;
+            std::set<int>           nets;
             std::vector<PCB_TRACK*> inBox;
+            int                     usedMargin = margin;
+            size_t                  netsAtFull = 0;
 
-            for( PCB_TRACK* t : board->Tracks() )
+            // a window with too many nets narrows (3/3, 2/3, 1/2, 1/3 of the margin) before it is given up
+            for( int step : { 6, 4, 3, 2 } )
             {
-                const int n = t->GetNetCode();
+                usedMargin = margin * step / 6;
+                box = BOX2I( job.from->GetPosition(), VECTOR2I( 0, 0 ) );
+                box.Merge( job.toPos );
+                box.Inflate( usedMargin );
+                box = box.Intersect( board->GetBoardEdgesBoundingBox() );
+                nets = { netCode };
+                inBox.clear();
 
-                if( t->IsLocked() || n <= 0 || zoneNets.count( n ) || coupledNets.count( n ) || ( !anyUnlocked && !mine.count( t->m_Uuid ) )
-                    || !t->HitTest( box, false, 0 ) )
+                for( PCB_TRACK* t : board->Tracks() )
                 {
-                    continue;
+                    const int n = t->GetNetCode();
+
+                    if( t->IsLocked() || n <= 0 || zoneNets.count( n ) || coupledNets.count( n ) || ( !anyUnlocked && !mine.count( t->m_Uuid ) )
+                        || !t->HitTest( box, false, 0 ) )
+                    {
+                        continue;
+                    }
+
+                    // only what the joint oracle may lay again: copper on the call's layers, a via or an arc
+                    // wholly inside (one the edge cuts holds the copper beyond it)
+                    const bool straight = t->Type() == PCB_TRACE_T;
+
+                    if( ( !straight && !box.Contains( t->GetBoundingBox() ) )
+                        || ( t->Type() != PCB_VIA_T && std::find( layers.begin(), layers.end(), t->GetLayer() ) == layers.end() ) )
+                    {
+                        continue;
+                    }
+
+                    if( t->Type() == PCB_VIA_T && !viasAllowed )
+                        continue;
+
+                    inBox.push_back( t );
+                    nets.insert( n );
                 }
 
-                // only what the joint oracle may lay again: copper on the call's layers, a via or an arc
-                // wholly inside (one the edge cuts holds the copper beyond it)
-                const bool straight = t->Type() == PCB_TRACE_T;
+                if( !netsAtFull )
+                    netsAtFull = nets.size();
 
-                if( ( !straight && !box.Contains( t->GetBoundingBox() ) )
-                    || ( t->Type() != PCB_VIA_T && std::find( layers.begin(), layers.end(), t->GetLayer() ) == layers.end() ) )
-                {
-                    continue;
-                }
-
-                if( t->Type() == PCB_VIA_T && !viasAllowed )
-                    continue;
-
-                inBox.push_back( t );
-                nets.insert( n );
+                if( (int) nets.size() <= maxNets )
+                    break;
             }
 
             if( nets.size() < 2 )
@@ -17513,9 +17530,10 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 continue;
             }
 
-            if( (int) nets.size() > aArgs.value( "repair_max_nets", 60 ) )
+            if( (int) nets.size() > maxNets )
             {
-                row["repair"] = "not tried: " + std::to_string( nets.size() ) + " nets in the window (repair_max_nets)";
+                row["repair"] = "not tried: " + std::to_string( netsAtFull ) + " nets in the window, "
+                                + std::to_string( nets.size() ) + " at a third of the margin (repair_max_nets)";
                 continue;
             }
 
@@ -17995,7 +18013,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 }
             }
 
-            nlohmann::json note = { { "net", job.net }, { "window_mm", region[0] }, { "nets", nets.size() }, { "held", held.size() },
+            nlohmann::json note = { { "net", job.net }, { "window_mm", region[0] }, { "margin_mm", toMm( usedMargin ) },
+                                    { "nets", nets.size() }, { "held", held.size() },
                                     { "tries", tries } };
 
             if( answer.status < 400 )
@@ -26148,7 +26167,7 @@ KOPENAPI_REGISTER( "pcb_route",
                         "variants":{"type":"integer","default":0,"description":"grid: how many of the built-in variants (pcb_route_strategies) run in parallel; 0 one per two cores, as many as half the available memory holds (grid.lane_mb, grid.lanes_memory_allows)"},
                         "plane_layers":{"type":"boolean","default":false,"description":"route on plane layers too (type power in the stack-up, or an inner layer more than half of which one net's pours cover): skipped by default, a track would cut the plane; the answer lists plane_layers_skipped"},
                         "under_parts":{"type":"string","enum":["allow","avoid"],"default":"allow","description":"avoid: no track or via of this call (grid and pns) inside the ring of pads of a quad package (QFP / QFN / LGA, pads on four sides) on its side - tracks there can wall its other pins in (blocked_by names them); with an exposed pad the ring between the pad rows and the exposed pad is kept out (the exposed pad and its clearance stay open); BGAs stay open; the answer lists kept_out_under. Costs routes on a crowded board (TC-13: 77 -> 70 of 81)"},
-                        "repair":{"type":"boolean","default":true,"description":"a connection still open after the oracle's pass is solved again with its neighbours: in a window round its ends (repair_margin_mm, default 3) the movable copper (this call's; any unlocked with rip_up_scope unlocked; never locked, a pair laid coupled or a zone net's) is taken up, cut at the window's edge, and pcb_route_oracle_joint solves those nets together (repair_cell_mm 0.025, repair_rounds 80, repair_max_work_m 2000, claim slack 0; not tried with more than repair_max_nets 60 nets); a net it cannot join again gets its copper back and the rest is solved round it; the converged paths are laid through the guard (at the rules' width, else the oracle's), solved again at the default claim slack when the guard refuses one, copper they leave dangling goes. Kept only when the connection joins and no net of the window has more open connections, else all goes back. Row engine repair, repair_nets_moved; or repair (why not); answer repair {tried, kept, windows[]}; at most repair_max windows (50); it writes, so a grid dry run has none"},
+                        "repair":{"type":"boolean","default":true,"description":"a connection still open after the oracle's pass is solved again with its neighbours: in a window round its ends (repair_margin_mm, default 3) the movable copper (this call's; any unlocked with rip_up_scope unlocked; never locked, a pair laid coupled or a zone net's) is taken up, cut at the window's edge, and pcb_route_oracle_joint solves those nets together (repair_cell_mm 0.025, repair_rounds 80, repair_max_work_m 2000, claim slack 0; a window of more than repair_max_nets 60 nets narrows to 2/3, 1/2, 1/3 of the margin, row repair_window.margin_mm, and is not tried when still over); a net it cannot join again gets its copper back and the rest is solved round it; the converged paths are laid through the guard (at the rules' width, else the oracle's), solved again at the default claim slack when the guard refuses one, copper they leave dangling goes. Kept only when the connection joins and no net of the window has more open connections, else all goes back. Row engine repair, repair_nets_moved; or repair (why not); answer repair {tried, kept, windows[]}; at most repair_max windows (50); it writes, so a grid dry run has none"},
                         "repair_margin_mm":{"type":"number","default":3},"repair_cell_mm":{"type":"number","default":0.025},"repair_rounds":{"type":"integer","default":80},"repair_max_nets":{"type":"integer","default":60},"repair_max_work_m":{"type":"number","default":2000},"repair_max":{"type":"integer","default":50},
                         "oracle_pass":{"type":"boolean","default":true,"description":"a connection still open after every pass, the grid engine's too (not a differential pair's nets) gets a last try along the path pcb_route_oracle proves at the narrowest track the rules allow the net at either end (the class width with neck_down off): smoothed to lines at 0/45/90 degrees where the guard lets them, laid by the router through those corners and widened back as the narrowest try is (profile.pass oracle); the oracle's path has the fewest vias, on the call's layers, none in a chip's ring of pins (as the plan). The row says engine oracle when it routes; oracle_verdict (routable, unknown, unroutable) and oracle_reason when not; oracle_args, the arguments it asked pcb_route_oracle with; oracle_refused, why the guard refused the path's line on from where it stopped (walls_way_out_of a pad, or the guard's violations)"},
                         "oracle_exact":{"type":"boolean","default":false,"description":"the oracle's pass lays its smoothed path as it is (tracks through its corners, a through via at each layer change), not through the router first; the router's line is laid that way anyway when the guard rejects it"},
