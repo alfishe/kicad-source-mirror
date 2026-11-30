@@ -1959,6 +1959,11 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         std::vector<std::string>                        noCells;         // islands with no cell a track centre of the net may take
         std::map<size_t, std::pair<VECTOR2I, VECTOR2I>> exitEnds;       // island ends at an exact exit: state -> (pad, stub end)
         size_t                                          conflicts = 0;
+        std::vector<int>                                islandVias;      // vias of an island with one pad (a cut piece): on its way
+        std::vector<std::vector<VECTOR2I>>              islandPads;      // pad centres per island (the length bound's foci)
+        float                                           viaPenalty = 1;  // grows each round a path is over max_vias
+        int                                             over = 0;        // paths over the limits (max_vias, max_detour)
+        bool                                            overVias = false;
     };
 
     std::vector<JOB>                                          jobs;
@@ -2038,6 +2043,20 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         for( std::vector<BOARD_CONNECTED_ITEM*>& island : job.islands )
         {
             std::sort( island.begin(), island.end(), stableItemOrder );
+
+            std::vector<VECTOR2I> pads;
+            int                   islandVias = 0;
+
+            for( BOARD_CONNECTED_ITEM* item : island )
+            {
+                if( item->Type() == PCB_PAD_T )
+                    pads.push_back( item->GetPosition() );
+                else if( item->Type() == PCB_VIA_T )
+                    islandVias++;
+            }
+
+            job.islandVias.push_back( pads.size() == 1 ? islandVias : 0 );
+            job.islandPads.push_back( std::move( pads ) );
         }
 
         job.net = code;
@@ -2526,6 +2545,12 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
     const int    DY[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
     const float  STEP[8] = { 1.f, 1.f, 1.f, 1.f, (float) M_SQRT2, (float) M_SQRT2, (float) M_SQRT2, (float) M_SQRT2 };
     const float  viaCost = (float) ( pcbIUScale.mmToIU( aArgs.value( "via_cost_mm", 1.0 ) ) / (double) grid.cell );
+    // pcb_route's quality limits: a path with more vias on its way (its own, and a cut piece's it joins) or
+    // longer than max_detour times the straight way between its ends plus the slack is over them
+    const int    qMaxVias = aArgs.value( "max_vias", 0 );
+    const float  qDetour = (float) aArgs.value( "max_detour", 0.0 );
+    const float  qSlack = (float) ( pcbIUScale.mmToIU( aArgs.value( "detour_slack_mm", 5.0 ) ) / (double) grid.cell );
+    const size_t qFociMax = 64;
     const int    margin = std::max( 1, (int) ( pcbIUScale.mmToIU( aArgs.value( "margin_mm", 3.0 ) ) / grid.cell ) );
     const double workCap = aArgs.value( "max_work_m", 20000.0 ) * 1e6;
     double       work = 0;
@@ -2654,6 +2679,8 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         }
 
         aJob.paths.clear();
+        aJob.over = 0;
+        aJob.overVias = false;
         aJob.trackStates.clear();
         aJob.viaCells.clear();
         aJob.joined = 1;
@@ -2696,6 +2723,59 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 all = false;
                 break;
             }
+
+            // the length bound: a step only where a way from a pad of the tree to a pad of an island left
+            // through it could stay within max_detour (none over qFociMax pairs)
+            struct FOCUS
+            {
+                float ax, ay, bx, by, most;
+            };
+
+            std::vector<FOCUS> foci;
+
+            if( qDetour > 0 )
+            {
+                auto cellOf = [&]( const VECTOR2I& aAt ) -> std::pair<float, float>
+                {
+                    return { (float) ( aAt.x - grid.origin.x ) / grid.cell - x0, (float) ( aAt.y - grid.origin.y ) / grid.cell - y0 };
+                };
+
+                for( size_t a = 0; a < aJob.islands.size() && foci.size() <= qFociMax; ++a )
+                {
+                    if( !joined[a] )
+                        continue;
+
+                    for( size_t b = 0; b < aJob.islands.size() && foci.size() <= qFociMax; ++b )
+                    {
+                        if( joined[b] || !hasCells[b] )
+                            continue;
+
+                        for( const VECTOR2I& pa : aJob.islandPads[a] )
+                        {
+                            for( const VECTOR2I& pb : aJob.islandPads[b] )
+                            {
+                                const auto [ax, ay] = cellOf( pa );
+                                const auto [bx, by] = cellOf( pb );
+                                foci.push_back( { ax, ay, bx, by, qDetour * std::hypot( bx - ax, by - ay ) + qSlack + 2 } );
+                            }
+                        }
+                    }
+                }
+
+                if( foci.size() > qFociMax )
+                    foci.clear();
+            }
+
+            auto inBound = [&]( int aX, int aY )
+            {
+                for( const FOCUS& f : foci )
+                {
+                    if( std::hypot( aX - f.ax, aY - f.ay ) + std::hypot( aX - f.bx, aY - f.by ) <= f.most )
+                        return true;
+                }
+
+                return false;
+            };
 
             // a path whose own vias come nearer each other than hole to hole is searched again with no
             // other via round the first of them
@@ -2761,6 +2841,9 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                         if( own[k] != 0 && own[k] != me )
                             continue;
 
+                        if( !foci.empty() && island[n] < 0 && !inBound( nx, ny ) )
+                            continue;
+
                         const float c = g[s] + STEP[d] * ( 1.f + history[k] ) * ( 1.f + aPresent * claimT[k] );
 
                         if( c < g[n] )
@@ -2795,7 +2878,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                         if( own[k] != 0 && own[k] != me )
                             continue;
 
-                        const float c = g[s] + viaCost * ( 1.f + historyVia[gi] ) * ( 1.f + aPresent * share );
+                        const float c = g[s] + viaCost * aJob.viaPenalty * ( 1.f + historyVia[gi] ) * ( 1.f + aPresent * share );
 
                         if( c < g[n] )
                         {
@@ -2869,6 +2952,36 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             {
                 all = false;
                 break;
+            }
+
+            if( qMaxVias > 0 || qDetour > 0 )
+            {
+                int    pathVias = 0;
+                double steps = 0;
+
+                for( size_t j = 1; j < path.size(); ++j )
+                {
+                    const size_t a = path[j - 1] % cells, b = path[j] % cells;
+
+                    if( a == b )
+                        pathVias++;
+                    else
+                        steps += std::hypot( (double) (int) ( b % grid.nx ) - (int) ( a % grid.nx ),
+                                             (double) (int) ( b / grid.nx ) - (int) ( a / grid.nx ) );
+                }
+
+                const int16_t from = island[local( path.front() )];
+                const int     onWay = pathVias + ( from >= 0 ? aJob.islandVias[from] : 0 ) + aJob.islandVias[island[reached]];
+                const size_t  a = path.front() % cells, b = path.back() % cells;
+                const double  straight = std::hypot( (double) (int) ( b % grid.nx ) - (int) ( a % grid.nx ),
+                                                     (double) (int) ( b / grid.nx ) - (int) ( a / grid.nx ) );
+                const bool    viasOver = qMaxVias > 0 && onWay > qMaxVias;
+
+                if( viasOver || ( qDetour > 0 && steps > qDetour * straight + qSlack ) )
+                {
+                    aJob.over++;
+                    aJob.overVias |= viasOver;
+                }
             }
 
             // new copper: the path off the islands' copper, and its vias
@@ -2989,9 +3102,27 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         claim( job, 1 );
     }
 
-    for( ; round <= maxRounds && work <= workCap && !stopped; ++round )
+    // stop_blind: an island with no cell a track centre of its net may take is never joined at this width
+    const bool blind = aArgs.value( "stop_blind", false )
+                       && std::any_of( jobs.begin(), jobs.end(), []( const JOB& aJob ) { return !aJob.noCells.empty(); } );
+
+    for( ; round <= maxRounds && work <= workCap && !stopped && !blind; ++round )
     {
-        size_t shared = 0, nets = 0;
+        size_t shared = 0, nets = 0, overNets = 0;
+
+        // a net with a path over the limits looks again past its window (the length bound keeps the search
+        // near), its vias dearer when they were the fault
+        for( JOB& job : jobs )
+        {
+            if( !job.over )
+                continue;
+
+            overNets++;
+            job.wide = true;
+
+            if( job.overVias )
+                job.viaPenalty = std::min( job.viaPenalty * 2.f, 64.f );
+        }
 
         for( JOB& job : jobs )
         {
@@ -3019,11 +3150,12 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         const double length = lengthMm();
 
         rounds.push_back( { { "round", round }, { "nets_sharing", nets }, { "cells_shared", shared }, { "nets_unjoined", unjoined },
+                            { "nets_over_limits", overNets },
                             { "length_mm", std::round( length * 1000 ) / 1000 }, { "work_m", work / 1e6 } } );
 
-        if( std::make_pair( unjoined, shared + length ) < bestScore )
+        if( std::make_pair( unjoined + overNets, shared + length ) < bestScore )
         {
-            bestScore = { unjoined, shared + length };
+            bestScore = { unjoined + overNets, shared + length };
             bestRound = round;
             best.clear();
 
@@ -3031,7 +3163,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 best.push_back( { job.paths, job.trackStates, job.viaCells, job.joined, job.wide } );
         }
 
-        if( !nets )
+        if( !nets && !overNets )
         {
             converged = unjoined == 0;
             break;
@@ -3046,7 +3178,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
 
         for( JOB& job : jobs )
         {
-            if( !job.conflicts && !rerouteAll )
+            if( !job.conflicts && !job.over && !rerouteAll )
                 continue;
 
             if( !KopenapiJobStep( "round " + std::to_string( round + 1 ), done++, todo,
@@ -3252,7 +3384,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
 
     const double   negotiateMs = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - started ).count() - buildMs;
     nlohmann::json nets = nlohmann::json::array();
-    size_t         unjoined = 0, sharing = 0;
+    size_t         unjoined = 0, sharing = 0, overLimits = 0;
 
     for( JOB& job : jobs )
     {
@@ -3260,6 +3392,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         const bool whole = job.joined == (int) job.islands.size();
         unjoined += !whole;
         sharing += job.conflicts > 0;
+        overLimits += job.over > 0;
 
         nlohmann::json n = { { "net", str( UnescapeString( board->FindNet( job.net )->GetNetname() ) ) },
                              { "islands", job.islands.size() },
@@ -3267,6 +3400,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                              { "cells_shared", job.conflicts },
                              { "islands_outside", job.outside },
                              { "islands_without_cells", job.noCells },
+                             { "paths_over_limits", job.over },
                              { "width_mm", pcbIUScale.IUTomm( job.probe.width ) },
                              { "via_mm", vias ? nlohmann::json( { pcbIUScale.IUTomm( job.probe.viaDia ), pcbIUScale.IUTomm( job.probe.viaDrill ) } )
                                               : nlohmann::json() } };
@@ -3332,7 +3466,11 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         out["hot_squares"] = spots.size();
     }
 
-    out["converged"] = converged && !unjoined && !sharing;
+    out["converged"] = converged && !unjoined && !sharing && !overLimits;
+    out["nets_over_limits"] = overLimits;
+
+    if( blind )
+        out["stopped_blind"] = true;
     out["best_round"] = bestRound;
 
     // a proof that not all fit: a rectangle round a hot square whose boundary more nets must cross (copper
@@ -3539,7 +3677,8 @@ KOPENAPI_REGISTER( "pcb_route_oracle_joint",
                    "converged: every net joined and no cell shared, so the paths laid together keep the rules' "
                    "clearances (lay them and run DRC to prove it). Otherwise per net: joined, cells_shared. "
                    "result[]: net, islands, joined, cells_shared, islands_without_cells (an island with no cell a track centre of the net may take on the pessimistic grid, named by its pad: never joined at this cell), width_mm, via_mm, paths (per joined island: "
-                   "[{at, layer}], a layer change is a via); rounds[]: nets_sharing, cells_shared, nets_unjoined, length_mm; "
+                   "[{at, layer}], a layer change is a via), paths_over_limits (max_vias / max_detour); rounds[]: nets_sharing, cells_shared, nets_unjoined, nets_over_limits, length_mm; "
+                   "nets_over_limits: converged needs none; stopped_blind (stop_blind); "
                    "build_ms (the grids), negotiate_ms",
                    R"json({"type":"object","properties":{
                         "nets":{"type":"array","items":{"type":"string"},"description":"only these nets (default every net with more than one island)"},
@@ -3557,6 +3696,10 @@ KOPENAPI_REGISTER( "pcb_route_oracle_joint",
                         "present":{"type":"number","default":0.5},
                         "present_growth":{"type":"number","default":1.6},
                         "present_max":{"type":"number","default":1000,"description":"the present factor grows to this at most"},
+                        "max_vias":{"type":"integer","default":0,"description":"pcb_route's quality limit: a path with more vias on its way (its own and those of a one-pad island it joins, a cut piece) is over the limits; its net looks again each round with its vias twice as dear (64x at most). 0: no limit"},
+                        "max_detour":{"type":"number","default":0,"description":"pcb_route's quality limit: a path longer than this times the straight way between its ends plus detour_slack_mm is over the limits, and a search steps only where a way from a pad joined to a pad left could stay within it (not over 64 such pad pairs). 0: no limit"},
+                        "detour_slack_mm":{"type":"number","default":5},
+                        "stop_blind":{"type":"boolean","default":false,"description":"stop after the first round when an island has no cell a track of its net may take (it is never joined at this width): answer stopped_blind"},
                         "history":{"type":"number","default":1},
                         "reroute":{"type":"string","enum":["all","sharing"],"default":"all","description":"each round reroute every net, or only those that share"},
                         "max_work_m":{"type":"number","default":20000,"description":"millions of search steps at most"},

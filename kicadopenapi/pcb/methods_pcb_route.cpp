@@ -1967,6 +1967,9 @@ struct ROUTE_PROFILE
     int    plansWholeBoard = 0;   ///< ... searched again over the whole board (the box round the ends cut the way)
     int    plansStopped = 0;      ///< ... ended by job_cancel, a budget or the plateau
     double planMs = 0;
+    double oraclePassMs = 0;   ///< the oracle's pass, every repair pass
+    double repairMs = 0;       ///< the repair windows, every repair pass
+    nlohmann::json repairTries = nlohmann::json::array();   ///< per joint try: the net, its width, ms
     double syncMs = 0;    ///< the router's world built from the board
     double moveMs = 0;    ///< the router's path search (every Move of the head)
     double totalMs = 0;   ///< whole attempts (world, routing, guard, commit)
@@ -17310,6 +17313,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
         // the oracle's pass: a connection still open is routed along the path pcb_route_oracle proves at the
         // narrowest width the rules allow it, smoothed and laid by the router through its corners
+        const auto oracleStarted = std::chrono::steady_clock::now();
+
         if( aArgs.value( "oracle_pass", true ) && !KopenapiJobCancelled() && !plateauPassCut && !dryRun && !rail )
         {
             std::optional<KOPENAPI_METHOD> oracle = KOPENAPI_REGISTRY::Get().Find( "pcb_route_oracle" );
@@ -17699,6 +17704,9 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         // pcb_route_oracle_joint solves the nets together; a net it cannot join again gets its copper back
         // and the others are solved round it; converged paths are laid through the guard.  Kept only when
         // the connection joins and no net there is left with more open connections, else all goes back
+        profile.oraclePassMs += msSince( oracleStarted );
+        const auto repairStarted = std::chrono::steady_clock::now();
+
         if( aArgs.value( "repair", true ) && !KopenapiJobCancelled() && !plateauPassCut && !dryRun && !rail )
         {
             std::optional<KOPENAPI_METHOD> joint = KOPENAPI_REGISTRY::Get().Find( "pcb_route_oracle_joint" );
@@ -18191,7 +18199,20 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     if( !aSlack )
                         args["claim_slack_mm"] = 0.0;
 
+                    // the gate's limits: paths over them do not count as converged
+                    if( qualityGate )
+                    {
+                        args["max_vias"] = qualityMaxVias;
+                        args["max_detour"] = qualityMaxDetour;
+                        args["detour_slack_mm"] = pcbIUScale.IUTomm( qualitySlack );
+                    }
+
+                    // a pad no track fits at the preferred width: on to the minimum at once
+                    args["stop_blind"] = std::string( aWidth ) == "opt";
+
+                    const auto tryStarted = std::chrono::steady_clock::now();
                     answer = joint->handler( aCtx, args );
+                    const double tryMs = msSince( tryStarted );
 
                     if( answer.status >= 400 )
                     {
@@ -18219,6 +18240,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                     tries.push_back( { { "nets", solving.size() }, { "unjoined", unjoined }, { "sharing", sharing },
                                        { "ends_without_cells", blind }, { "converged", solved }, { "slack", aSlack }, { "width", aWidth }, { "grid_align", aAlign } } );
+                    profile.repairTries.push_back( { { "net", job.net }, { "width", aWidth }, { "ms", std::round( tryMs ) } } );
 
                     if( !solved )
                     {
@@ -18232,6 +18254,16 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                         tries.back()["hot"] = hot;
                     }
+
+                    if( answer.body.value( "stopped_blind", false ) )
+                    {
+                        tries.back()["stopped_blind"] = true;
+                        why = "at the preferred width a pad of the window has no cell a track may take";
+                        break;
+                    }
+
+                    if( answer.body.value( "nets_over_limits", 0 ) > 0 )
+                        tries.back()["nets_over_limits"] = answer.body["nets_over_limits"];
 
                     for( const nlohmann::json& n : answer.body.value( "result", nlohmann::json::array() ) )
                     {
@@ -18254,7 +18286,9 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     if( shut || back.empty() )
                     {
                         why = shut ? "the joint oracle joins it in no way with the window's copper taken up"
-                                   : "the window's nets do not converge (they still share room)";
+                              : answer.body.value( "nets_over_limits", 0 ) > 0
+                                      ? "the window's nets fit only with ways over the quality limits"
+                                      : "the window's nets do not converge (they still share room)";
                         break;
                     }
 
@@ -18560,6 +18594,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 repairNotes.push_back( note );
             }
         }
+
+        profile.repairMs += msSince( repairStarted );
     }
 
     gateLaid();
@@ -19390,6 +19426,9 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                                              { "plans_found", profile.plansFound },
                                              { "plans_whole_board", profile.plansWholeBoard }, { "plans_stopped", profile.plansStopped },
                                              { "plan_ms", std::round( profile.planMs ) },
+                                             { "oracle_pass_ms", std::round( profile.oraclePassMs ) },
+                                             { "repair_ms", std::round( profile.repairMs ) },
+                                             { "repair_tries", profile.repairTries },
                                              { "sync_ms", std::round( profile.syncMs ) },
                                              { "move_ms", std::round( profile.moveMs ) },
                                              { "route_ms", std::round( profile.totalMs - profile.syncMs ) },
