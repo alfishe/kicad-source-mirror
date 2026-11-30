@@ -98,6 +98,8 @@ struct GRID_PARAMS
     bool                      capacityLast = false; ///< coarse routes: answer the last round, not the best
     bool                      capacityRepair = true; ///< after the negotiation: keep the short moves (another layer over a conflict, a fresh route) that lower the exact total
     std::string               capacityDirections = "hv"; ///< coarse routes: "" any, "hv" / "vh" a direction per layer from the first
+    float                     boundDetour = 0; ///< a search steps only where a way from an end left to a pad of the tree could stay within this times their distance + boundSlack (pcb_route's quality gate); 0: anywhere
+    int                       boundSlack = 0;  ///< board units
     float                     astar = 1.2f;    ///< the distance left counts this much more than it costs at least (VPR's astar_fac)
     float                     pfStart = 1.0f;  ///< the price of sharing a cell in the first round (VPR's initial_pres_fac)
     float                     pfGrowth = 1.6f; ///< and how much it grows each round (VPR's pres_fac_mult)

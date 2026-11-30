@@ -72,6 +72,7 @@
 #include <wx/thread.h>
 #include <limits>
 #include <deque>
+#include <queue>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -1504,12 +1505,13 @@ static std::optional<VECTOR2I> innerJoint( const std::shared_ptr<CONNECTIVITY_DA
         {
             const PCB_TRACK* t = static_cast<const PCB_TRACK*>( item );
 
-            // on the track's own line: an end that joins it off its centre would turn it
-            if( seg.Distance( t->GetStart() ) <= reach )
-                at = seg.NearestPoint( t->GetStart() );
-            else if( seg.Distance( t->GetEnd() ) <= reach )
-                at = seg.NearestPoint( t->GetEnd() );
-            else
+            // on the track's own line where the other's centre line meets it (an end on it, or a crossing):
+            // a joint off its centre would turn it
+            VECTOR2I onOther;
+            int64_t  distSq = 0;
+
+            if( !seg.NearestPoints( SEG( t->GetStart(), t->GetEnd() ), at, onOther, distSq )
+                || distSq > (int64_t) reach * reach )
                 continue;
         }
         else
@@ -4865,6 +4867,30 @@ struct NET_COPPER
 NET_COPPER              netCopper( BOARD* aBoard, int aNet );
 std::vector<PCB_TRACK*> copperBetween( const NET_COPPER& aNet, PAD* aFrom, PAD* aTo );
 std::vector<PCB_TRACK*> copperBetween( BOARD* aBoard, PAD* aFrom, PAD* aTo );
+
+/// @brief The shortest way through a net's copper between two of its items
+struct COPPER_PATH
+{
+    bool              joined = false;
+    double            length = 0;   ///< along its tracks, board units
+    int               vias = 0;
+    std::vector<KIID> items;        ///< its tracks and vias (the two ends not)
+
+    /// the way cut at the pads it passes through, each leg a connection of its own
+    struct LEG
+    {
+        const BOARD_CONNECTED_ITEM* from = nullptr;
+        const BOARD_CONNECTED_ITEM* to = nullptr;
+        double                      length = 0;
+        int                         vias = 0;
+    };
+
+    std::vector<LEG> legs;
+};
+
+COPPER_PATH       copperPath( BOARD* aBoard, const BOARD_CONNECTED_ITEM* aFrom, const BOARD_CONNECTED_ITEM* aTo );
+std::vector<KIID> copperOnlyFor( BOARD* aBoard, const COPPER_PATH& aPath, const BOARD_CONNECTED_ITEM* aFrom,
+                                 const BOARD_CONNECTED_ITEM* aTo );
 }
 
 
@@ -14254,6 +14280,12 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         params.viaNearHoleCost = pcbIUScale.mmToIU( std::clamp( aArgs.value( "via_near_hole_cost_mm", 6.0 ), 0.0, 100.0 ) );
         params.hug = (float) std::clamp( aArgs.value( "hug", 1.0 ), 0.05, 1.0 );
 
+        if( aArgs.value( "quality_gate", true ) )
+        {
+            params.boundDetour = (float) aArgs.value( "quality_max_detour", 2.0 );
+            params.boundSlack = pcbIUScale.mmToIU( aArgs.value( "quality_detour_slack_mm", 5.0 ) );
+        }
+
         if( aArgs.contains( "corridor" ) )
         {
             const nlohmann::json& co = aArgs["corridor"];
@@ -17040,1186 +17072,1497 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         }
     }
 
-    // the oracle's pass: a connection still open is routed along the path pcb_route_oracle proves at the
-    // narrowest width the rules allow it, smoothed and laid by the router through its corners
-    if( aArgs.value( "oracle_pass", true ) && !KopenapiJobCancelled() && !plateauPassCut && !dryRun && !rail )
-    {
-        std::optional<KOPENAPI_METHOD> oracle = KOPENAPI_REGISTRY::Get().Find( "pcb_route_oracle" );
-        bool                           started = false;
+    // the quality gate: a connection laid by any engine whose way through the net's copper has more vias than
+    // quality_max_vias or is longer than quality_max_detour times the straight distance plus
+    // quality_detour_slack_mm is taken up again (the copper no other pad needs) and stays open
+    const bool   qualityGate = aArgs.value( "quality_gate", true );
+    const int    qualityMaxVias = aArgs.value( "quality_max_vias", 4 );
+    const double qualityMaxDetour = aArgs.value( "quality_max_detour", 2.0 );
+    const double qualitySlack = pcbIUScale.mmToIU( aArgs.value( "quality_detour_slack_mm", 5.0 ) );
+    int          qualityRefused = 0;
 
-        auto padName = []( const BOARD_CONNECTED_ITEM* aItem ) -> std::string
+    // why connection aIndex's laid way is over the limits (empty: within, or not joined); aPath gets the way
+    auto qualityFault = [&]( size_t aIndex, COPPER_PATH& aPath ) -> std::string
+    {
+        const JOB&                  job = jobs[aIndex];
+        const PAD*                  from = dynamic_cast<PAD*>( board->ResolveItem( job.fromId, true ) );
+        const BOARD_CONNECTED_ITEM* to = dynamic_cast<BOARD_CONNECTED_ITEM*>( board->ResolveItem( job.toId, true ) );
+
+        if( !from || !to )
+            return {};
+
+        aPath = copperPath( board, from, to );
+
+        if( !aPath.joined )
+            return {};
+
+        auto num = []( double aValue )
+        {
+            char buf[32];
+            std::snprintf( buf, sizeof( buf ), "%.1f", aValue );
+            return std::string( buf );
+        };
+        auto mm = [&]( double aIU ) { return num( pcbIUScale.IUTomm( aIU ) ); };
+        auto at = [&]( const BOARD_CONNECTED_ITEM* aItem ) -> VECTOR2D
+        {
+            return aItem == to ? VECTOR2D( job.toPos ) : VECTOR2D( aItem->GetPosition() );
+        };
+        auto name = []( const BOARD_CONNECTED_ITEM* aItem ) -> std::string
         {
             const PAD* pad = dynamic_cast<const PAD*>( aItem );
-            return pad && pad->GetParentFootprint() ? str( pad->GetParentFootprint()->GetReference() ) + "." + str( pad->GetNumber() )
-                                                    : std::string();
+            return pad && pad->GetParentFootprint()
+                           ? ( pad->GetParentFootprint()->GetReference() + wxS( "." ) + pad->GetNumber() ).ToStdString()
+                           : std::string( "its end" );
         };
 
-        for( size_t index = 0; oracle && index < jobs.size() && !KopenapiJobCancelled(); ++index )
+        for( const COPPER_PATH::LEG& leg : aPath.legs )
         {
-            JOB& job = jobs[index];
-
-            if( done[index] || rowOf[index] < 0 || job.trunk )
-                continue;
-
-            job.from = dynamic_cast<PAD*>( board->ResolveItem( job.fromId, true ) );
-            job.to = dynamic_cast<BOARD_CONNECTED_ITEM*>( board->ResolveItem( job.toId, true ) );
-
-            if( !job.from || !job.to || padName( job.from ).empty() || pairNet( job.from ) )
-                continue;
-
-            auto       neckIt = neckPerNet.find( job.from->GetNetname() );
-            const bool neck = neckIt == neckPerNet.end() ? neckDefault : neckIt->second;
-            const int  classWidth = classWidthOf( job.from );
-            const int  width = neck ? std::min( narrowestFor( job ), classWidth ) : classWidth;
-
-            if( !started )
-            {
-                profile.pass = "oracle";
-                started = true;
-            }
-
-            if( !KopenapiJobStep( "oracle", (int) index, (int) jobs.size(), job.net, progressCounts( "oracle" ) ) )
-                break;
-
-            nlohmann::json& row = results[rowOf[index]];
-            nlohmann::json  args = { { "from", padName( job.from ) }, { "width_mm", toMm( width ) }, { "vias", viasAllowed },
-                                     { "via_cost_mm", aArgs.value( "oracle_via_cost_mm", 2.0 ) },
-                                     { "zones_yield", aArgs.value( "zones", std::string( "refill" ) ) == "refill" } };
-
-            args["layers"] = nlohmann::json::array();
-
-            for( PCB_LAYER_ID l : layers )
-                args["layers"].push_back( str( board->GetLayerName( l ) ) );
-
-            if( !padName( job.to ).empty() )
-                args["to"] = padName( job.to );
-
-            // no via in a chip's ring of pins (as the plan): an end inside the ring or a part the call opens
-            // (inward_escapes) keeps it open
-            if( viasAllowed )
-            {
-                nlohmann::json noVia = nlohmann::json::array();
-
-                for( FOOTPRINT* fp : board->Footprints() )
-                {
-                    if( inwardParts.count( fp ) || fp->Pads().empty() )
-                        continue;
-
-                    int edge = INT_MAX;
-
-                    for( PAD* pad : fp->Pads() )
-                        edge = std::min( edge, (int) std::min( pad->GetBoundingBox().GetWidth(), pad->GetBoundingBox().GetHeight() ) );
-
-                    const std::optional<BOX2I> inside = KopenapiPadRingInside( fp, std::max( edge / 2, 1 ) );
-
-                    if( !inside || inside->Contains( job.from->GetPosition() ) || inside->Contains( job.toPos ) )
-                        continue;
-
-                    BOX2I rows = fp->Pads().front()->GetBoundingBox();
-
-                    for( PAD* pad : fp->Pads() )
-                        rows.Merge( pad->GetBoundingBox() );
-
-                    noVia.push_back( { toMm( rows.GetLeft() ), toMm( rows.GetTop() ), toMm( rows.GetRight() ), toMm( rows.GetBottom() ) } );
-                }
-
-                if( !noVia.empty() )
-                {
-                    std::sort( noVia.begin(), noVia.end() );
-                    args["no_via_mm"] = noVia;
-                }
-            }
-
-            // the ways out kept open for other pads: the oracle's path keeps off them, as the guard does after
-            // (a row end pin's: only while its other way is shut)
-            if( doneOf )
-                refreshFronts();
-
-            nlohmann::json kept = nlohmann::json::array();
-
-            for( const ESCAPE_FRONT& front : fronts )
-            {
-                if( !front.walls( job.from->GetNetCode() ) || std::find( layers.begin(), layers.end(), front.layer ) == layers.end() )
-                    continue;
-
-                if( front.other >= 0 && !frontShut( board, fronts[front.other], -1, fronts[front.other].partner ) )
-                    continue;
-
-                kept.push_back( { { "layer", str( board->GetLayerName( front.layer ) ) },
-                                  { "a", { toMm( front.shape.GetSeg().A.x ), toMm( front.shape.GetSeg().A.y ) } },
-                                  { "b", { toMm( front.shape.GetSeg().B.x ), toMm( front.shape.GetSeg().B.y ) } },
-                                  { "width_mm", toMm( front.shape.GetWidth() ) },
-                                  { "clearance_mm", toMm( std::max( job.from->GetOwnClearance( front.layer ) - 1, 0 ) ) } } );
-            }
-
-            if( !kept.empty() )
-                args["kept_ways"] = kept;
-
-            const KOPENAPI_RESULT verdict = oracle->handler( aCtx, args );
-            const std::string     said = verdict.body.value( "verdict", std::string() );
-
-            row["oracle_args"] = args;
-            row["oracle_args"].erase( "kept_ways" );
-            row["oracle_args"]["kept_ways"] = kept.size();
-
-            if( verdict.body.contains( "refined" ) )
-                row["oracle_refined"] = verdict.body["refined"];
-
-            if( verdict.body.contains( "pinches" ) && verdict.body["pinches"].contains( "first" ) )
-            {
-                nlohmann::json gaps = nlohmann::json::array();
-
-                for( const nlohmann::json& pinch : verdict.body["pinches"]["first"] )
-                    gaps.push_back( { { "at", pinch.value( "at", nlohmann::json() ) }, { "layer", pinch.value( "layer", std::string() ) },
-                                      { "gap", pinch.value( "gap", nlohmann::json() ) } } );
-
-                row["oracle_pinches"] = gaps;
-            }
-
-            if( verdict.status >= 400 || said != "routable" || !verdict.body.contains( "path" ) )
-            {
-                row["oracle_verdict"] = verdict.status >= 400 ? std::string( "error" ) : said;
-                row["oracle_reason"] = verdict.body.value( "reason", verdict.body.value( "error", std::string() ) );
-                continue;
-            }
-
-            row["oracle_verdict"] = said;
-
-            std::vector<std::pair<VECTOR2I, PCB_LAYER_ID>> path;
-            bool                                           offLayers = false;
-
-            for( const nlohmann::json& at : verdict.body["path"] )
-            {
-                const PCB_LAYER_ID layer = board->GetLayerID( wxString::FromUTF8( at["layer"].get<std::string>() ) );
-                offLayers |= std::find( layers.begin(), layers.end(), layer ) == layers.end();
-                path.emplace_back( VECTOR2I( pcbIUScale.mmToIU( at["at"][0].get<double>() ), pcbIUScale.mmToIU( at["at"][1].get<double>() ) ),
-                                   layer );
-            }
-
-            if( offLayers || path.size() < 2 )
-            {
-                row["oracle_reason"] = offLayers ? "the path runs on a layer this call does not route on" : "no path";
-                continue;
-            }
-
-            // a path many times the straight way is no route to lay (a loop round half the board)
-            {
-                double length = 0;
-
-                for( size_t k = 1; k < path.size(); ++k )
-                    length += ( path[k].first - path[k - 1].first ).EuclideanNorm();
-
-                const double direct = std::max( (double) ( path.back().first - path.front().first ).EuclideanNorm(),
-                                                (double) pcbIUScale.mmToIU( 1 ) );
-                const double cap = aArgs.value( "oracle_max_detour", 5.0 );
-                row["oracle_detour"] = std::round( length / direct * 100.0 ) / 100.0;
-
-                if( cap > 0 && length > cap * direct )
-                {
-                    char said[128];
-                    std::snprintf( said, sizeof( said ), "the oracle's path is %.2f times the straight way (oracle_max_detour %.2f)",
-                                   length / direct, cap );
-                    row["oracle_reason"] = std::string( said );
-                    continue;
-                }
-            }
-
-            // its ends lie on the islands' copper: the start on the from pad's, the end off it
-            std::shared_ptr<CONNECTIVITY_DATA> conn = board->GetConnectivity();
-            std::set<const BOARD_ITEM*>        startIsland = { job.from };
-
-            for( BOARD_CONNECTED_ITEM* item : conn->GetConnectedItems( job.from ) )
-                startIsland.insert( item );
-
-            auto copperAt = [&]( const std::pair<VECTOR2I, PCB_LAYER_ID>& aAt, bool aStart ) -> BOARD_CONNECTED_ITEM*
-            {
-                BOARD_CONNECTED_ITEM* best = nullptr;
-                int                   bestRank = 3;
-
-                for( BOARD_CONNECTED_ITEM* item : conn->GetNetItems( job.from->GetNetCode(), { PCB_PAD_T, PCB_VIA_T, PCB_TRACE_T, PCB_ARC_T } ) )
-                {
-                    const int rank = item->Type() == PCB_PAD_T ? 0 : item->Type() == PCB_VIA_T ? 1 : 2;
-
-                    if( rank < bestRank && startIsland.count( item ) == (size_t) aStart && item->IsOnLayer( aAt.second )
-                        && item->GetEffectiveShape( aAt.second )->Collide( aAt.first, 0 ) )
-                    {
-                        best = item;
-                        bestRank = rank;
-                    }
-                }
-
-                return best;
-            };
-
-            BOARD_CONNECTED_ITEM* startItem = copperAt( path.front(), true );
-            BOARD_CONNECTED_ITEM* endItem = copperAt( path.back(), false );
-            VECTOR2I              refusedAt;
-
-            // the router places no via where it starts: a path that starts in a via on a track of the start
-            // starts beside it on that track (a short run over its own copper, then the via)
-            std::optional<VECTOR2I> startAt;
-
-            if( path.size() >= 3 && path[0].first == path[1].first && path[0].second != path[1].second && startItem
-                && ( startItem->Type() == PCB_TRACE_T || startItem->Type() == PCB_ARC_T ) )
-            {
-                const PCB_TRACK* track = static_cast<const PCB_TRACK*>( startItem );
-                const SEG        axis( track->GetStart(), track->GetEnd() );
-                VECTOR2I         at = axis.NearestPoint( path[0].first );
-
-                if( ( at - path[0].first ).EuclideanNorm() < pcbIUScale.mmToIU( 0.01 ) && axis.Length() > 0 )
-                {
-                    const VECTOR2I far = ( axis.A - at ).EuclideanNorm() > ( axis.B - at ).EuclideanNorm() ? axis.A : axis.B;
-                    const int      step = std::min( (int) pcbIUScale.mmToIU( 0.05 ), (int) ( far - at ).EuclideanNorm() );
-                    at += ( far - at ).Resize( step );
-                }
-
-                if( at != path[0].first )
-                {
-                    startAt = at;
-                    row["oracle_start_beside_via"] = true;
-                }
-            }
-
-            if( doneOf )
-                refreshFronts();
-
-            nlohmann::json        refusedWhy;
-            auto waypoints = startItem && endItem ? smoothGridPath( board, job.from->GetNet(), width, path, &fronts, &refusedAt, &refusedWhy )
-                                                  : std::nullopt;
-
-            if( !refusedWhy.is_null() )
-                row["oracle_refused"] = refusedWhy;
-
-            if( !waypoints || waypoints->empty() )
-            {
-                row["oracle_reason"] = !startItem || !endItem ? std::string( "the path's ends are on no copper of the net" )
-                                                              : "the guard refuses the path from (" + std::to_string( toMm( refusedAt.x ) )
-                                                                        + ", " + std::to_string( toMm( refusedAt.y ) ) + ")";
-                continue;
-            }
-
-            const VECTOR2I endAt = waypoints->back().first;
-            waypoints->pop_back();
-            std::optional<PCB_LAYER_ID> endVia;
-
-            // a path that ends in a via onto the target's copper
-            if( !waypoints->empty() && waypoints->back().second && waypoints->back().first == endAt )
-            {
-                endVia = waypoints->back().second;
-                waypoints->pop_back();
-            }
-
-            if( ripBudgetS > 0 )
-                setDeadline( ripBudgetS );
-
-            ROUTE_REQUEST req{ startItem, endItem, endAt, path.front().second, PNS::RM_Walkaround, false, *waypoints };
-            req.fromPos = startAt ? *startAt : path.front().first;
-            req.endViaLayer = endVia;
-            req.fronts = &fronts;
-            req.neckWidth = width < classWidth ? width : 0;
-            req.narrowest = width < classWidth;
-            req.width = width < classWidth ? 0 : width;
-            req.noDoubleBack = true;
-
-            nlohmann::json attempt;
-
-            if( aArgs.value( "oracle_exact", false ) )
-            {
-                req.exact = true;
-                req.width = width;
-            }
-
-            bool laid = routeOne( *context, req, attempt, added );
-
-            // the router's line may leave the path where rules differ along it (one clearance per
-            // obstacle for a line partly in a courtyard): the smoothed path, clear of the guard at this
-            // width, is laid as it is
-            if( !laid && !req.exact && attempt.contains( "violations" ) )
-            {
-                row["oracle_violations"] = attempt["violations"];
-                req.exact = true;
-                req.width = width;
-                attempt = nlohmann::json::object();
-                laid = routeOne( *context, req, attempt, added );
-            }
-
-            if( laid && req.exact )
-                row["oracle_laid_exact"] = true;
-
-            if( !laid )
-            {
-                row["oracle_reason"] = attempt.value( "reason", std::string() );
-
-                if( attempt.contains( "violations" ) )
-                    row["oracle_violations"] = attempt["violations"];
-
-                continue;
-            }
-
-            boardVersion++;
-            done[index] = true;
-            row["routed"] = true;
-
-            for( const char* key : { "reason", "violations", "stopped_at_mm", "blocked_by", "blocked_end", "budget", "boxed_in" } )
-                row.erase( key );
-
-            row["retried"] = true;
-            row["engine"] = "oracle";
-
-            if( width < classWidth )
-                row["narrowest_mm"] = toMm( width );
-
-            row["layer"] = attempt["layer"];
-            row["mode"] = attempt["mode"];
-            row["length_mm"] = attempt["metrics"]["length_mm"];
-            row["vias"] = attempt["metrics"].value( "vias", 0 );
-            row["detour"] = attempt["metrics"]["detour"];
-
-            for( const char* key : { "widths_mm", "narrow_kept_mm", "inward_via_mm" } )
-            {
-                if( attempt.contains( key ) )
-                    row[key] = attempt[key];
-            }
+            const double      straight = ( at( leg.to ) - at( leg.from ) ).EuclideanNorm();
+            const double      most = qualityMaxDetour * straight + qualitySlack;
+            const std::string where = aPath.legs.size() > 1 ? " from " + name( leg.from ) + " to " + name( leg.to ) : "";
+
+            if( leg.vias > qualityMaxVias )
+                return "over the quality limits: " + std::to_string( leg.vias ) + " vias on its way" + where
+                       + ", at most " + std::to_string( qualityMaxVias ) + " (quality_max_vias)";
+
+            if( leg.length > most )
+                return "over the quality limits: " + mm( leg.length ) + " mm long" + where + ", at most " + mm( most )
+                       + " mm (" + num( qualityMaxDetour ) + "x the straight " + mm( straight )
+                       + " mm + quality_detour_slack_mm)";
         }
-    }
 
-    // the repair pass: a connection still open is solved again with its neighbours in a window round its
-    // ends (repair_margin_mm): the movable copper there (this call's; any unlocked with rip_up_scope
-    // unlocked; never locked, a pair laid coupled or a zone net's) is taken up, cut at the window's edge, and
-    // pcb_route_oracle_joint solves the nets together; a net it cannot join again gets its copper back
-    // and the others are solved round it; converged paths are laid through the guard.  Kept only when
-    // the connection joins and no net there is left with more open connections, else all goes back
-    int            repairTried = 0, repairKept = 0;
-    nlohmann::json repairNotes = nlohmann::json::array();
+        return {};
+    };
 
-    if( aArgs.value( "repair", true ) && !KopenapiJobCancelled() && !plateauPassCut && !dryRun && !rail )
+    // the copper only connection aIndex uses taken up; false when there is none (the way is other pads' too)
+    auto takeUpWay = [&]( size_t aIndex, const COPPER_PATH& aPath ) -> bool
     {
-        std::optional<KOPENAPI_METHOD> joint = KOPENAPI_REGISTRY::Get().Find( "pcb_route_oracle_joint" );
-        std::optional<KOPENAPI_METHOD> lay = KOPENAPI_REGISTRY::Get().Find( "pcb_track_add" );
-        const int                      margin = pcbIUScale.mmToIU( aArgs.value( "repair_margin_mm", 3.0 ) );
-        const int                      maxWindows = aArgs.value( "repair_max", 50 );
-        const bool                     anyUnlocked = ripScope == "unlocked";
-        std::set<int>                  zoneNets;
+        const BOARD_CONNECTED_ITEM* from = dynamic_cast<BOARD_CONNECTED_ITEM*>( board->ResolveItem( jobs[aIndex].fromId, true ) );
+        const BOARD_CONNECTED_ITEM* to = dynamic_cast<BOARD_CONNECTED_ITEM*>( board->ResolveItem( jobs[aIndex].toId, true ) );
 
-        for( ZONE* zone : board->Zones() )
+        if( !from || !to )
+            return false;
+
+        board->GetConnectivity()->RecalculateRatsnest();
+        const std::vector<KIID> only = copperOnlyFor( board, aPath, from, to );
+
+        if( only.empty() )
+            return false;
+
+        const int netCode = from->GetNetCode();
+        auto      openOf = [&]() -> size_t
         {
-            if( !zone->GetIsRuleArea() && zone->GetNetCode() > 0 )
-                zoneNets.insert( zone->GetNetCode() );
-        }
-
-        // a pair laid coupled stays; one routed side by side alone is single tracks
-        std::set<int> coupledNets;
-
-        for( size_t k = 0; k < jobs.size(); ++k )
-        {
-            if( !jobs[k].trunk || !done[k] )
-                continue;
-
-            if( PAD* from = dynamic_cast<PAD*>( board->ResolveItem( jobs[k].fromId, true ) ) )
-            {
-                coupledNets.insert( from->GetNetCode() );
-
-                if( NETINFO_ITEM* coupled = coupledNet( board, from->GetNet(), &explicitPairs ) )
-                    coupledNets.insert( coupled->GetNetCode() );
-            }
-        }
-
-        auto openOf = [&]( int aNet ) -> size_t
-        {
-            RN_NET* rn = board->GetConnectivity()->GetRatsnestForNet( aNet );
+            const RN_NET* rn = board->GetConnectivity()->GetRatsnestForNet( netCode );
             return rn ? rn->GetEdges().size() : 0;
         };
-
-        auto netName = [&]( int aNet ) { return str( UnescapeString( board->FindNet( aNet )->GetNetname() ) ); };
-
-        for( size_t index = 0; joint && lay && index < jobs.size() && !KopenapiJobCancelled(); ++index )
+        auto      leadsNowhere = [&]( PCB_TRACK* aTrack )
         {
-            JOB& job = jobs[index];
+            const std::shared_ptr<CONNECTIVITY_DATA> conn = board->GetConnectivity();
+            VECTOR2I                                 freeEnd;
 
-            if( done[index] || rowOf[index] < 0 || job.trunk )
+            return aTrack->Type() == PCB_TRACE_T && aTrack->GetNetCode() == netCode && !aTrack->IsLocked()
+                   && conn->TestTrackEndpointDangling( aTrack, true, &freeEnd ) && !innerJoint( conn, aTrack, freeEnd );
+        };
+
+        std::set<KIID> hungBefore;
+
+        for( PCB_TRACK* track : board->Tracks() )
+        {
+            if( leadsNowhere( track ) )
+                hungBefore.insert( track->m_Uuid );
+        }
+
+        BOARD_COMMIT undo( context->GetToolManager() );
+
+        for( const KIID& uuid : only )
+        {
+            if( BOARD_ITEM* item = board->ResolveItem( uuid, true ) )
+                undo.Remove( item );
+        }
+
+        undo.Push( _( "Route over the quality limits taken up (API)" ) );
+        board->BuildConnectivity();
+        board->GetConnectivity()->RecalculateRatsnest();
+
+        // tracks the way's removal leaves leading nowhere (pieces off the way no pad needs any more) go
+        // too, one at a time, end by end; one whose going opens a connection after all is put back and kept
+        const size_t   openBefore = openOf();
+        std::set<KIID> kept;
+
+        for( bool more = true; more; )
+        {
+            more = false;
+            std::vector<KIID> loose;
+
+            for( PCB_TRACK* track : board->Tracks() )
+            {
+                if( !hungBefore.count( track->m_Uuid ) && !kept.count( track->m_Uuid ) && leadsNowhere( track ) )
+                    loose.push_back( track->m_Uuid );
+            }
+
+            for( const KIID& uuid : loose )
+            {
+                PCB_TRACK* track = dynamic_cast<PCB_TRACK*>( board->ResolveItem( uuid, true ) );
+
+                if( !track )
+                    continue;
+
+                std::unique_ptr<PCB_TRACK> copy( static_cast<PCB_TRACK*>( track->Clone() ) );
+                BOARD_COMMIT               out( context->GetToolManager() );
+                out.Remove( track );
+                out.Push( _( "Route over the quality limits taken up (API)" ) );
+                board->BuildConnectivity();
+                board->GetConnectivity()->RecalculateRatsnest();
+
+                if( openOf() > openBefore )
+                {
+                    BOARD_COMMIT back( context->GetToolManager() );
+                    back.Add( copy.release() );
+                    back.Push( _( "Route over the quality limits taken up (API)" ) );
+                    board->BuildConnectivity();
+                    board->GetConnectivity()->RecalculateRatsnest();
+                    kept.insert( uuid );
+                }
+                else
+                {
+                    more = true;
+                }
+            }
+        }
+
+        boardVersion++;
+        return true;
+    };
+
+    // every laid connection (not a pair's) through the gate
+    auto gateLaid = [&]()
+    {
+        if( !qualityGate || dryRun )
+            return;
+
+        board->BuildConnectivity();
+        board->GetConnectivity()->RecalculateRatsnest();   // the item links copperPath reads
+
+        for( size_t index = 0; index < jobs.size(); ++index )
+        {
+            if( !done[index] || rowOf[index] < 0 || jobs[index].trunk )
                 continue;
 
-            job.from = dynamic_cast<PAD*>( board->ResolveItem( job.fromId, true ) );
-            job.to = dynamic_cast<BOARD_CONNECTED_ITEM*>( board->ResolveItem( job.toId, true ) );
+            const PAD* from = dynamic_cast<PAD*>( board->ResolveItem( jobs[index].fromId, true ) );
 
-            if( !job.from || !job.to || coupledNets.count( job.from->GetNetCode() ) )
+            if( !from || pairNet( from ) )
                 continue;
 
             nlohmann::json& row = results[rowOf[index]];
-            const int       netCode = job.from->GetNetCode();
+            COPPER_PATH     path;
+            const std::string fault = qualityFault( index, path );
 
+            if( path.joined )
             {
-                const auto joined = board->GetConnectivity()->GetConnectedItems( job.from );
-
-                if( std::find( joined.begin(), joined.end(), job.to ) != joined.end() )
-                {
-                    done[index] = true;
-                    row["routed"] = true;
-                    row["joined_by_repair"] = true;
-
-                    for( const char* key : { "reason", "violations", "stopped_at_mm", "blocked_by", "blocked_end", "budget", "boxed_in" } )
-                        row.erase( key );
-
-                    continue;
-                }
+                row["way_length_mm"] = std::round( pcbIUScale.IUTomm( path.length ) * 1000.0 ) / 1000.0;
+                row["way_vias"] = path.vias;
             }
 
-            if( repairTried >= maxWindows )
+            if( fault.empty() )
             {
-                row["repair"] = "not tried: repair_max windows tried already";
+                // laid again within the limits after an engine's way was refused
+                if( row.contains( "quality" ) )
+                {
+                    row["quality_refused"] = row["quality"];
+                    row.erase( "quality" );
+                }
+
                 continue;
             }
 
-            const std::set<KIID>    mine( added.begin(), added.end() );
-            const int               maxNets = aArgs.value( "repair_max_nets", 60 );
-            std::vector<BOX2I>      boxes;
-            std::set<int>           nets;
-            std::vector<PCB_TRACK*> inBox;
-            int                     usedMargin = margin;
-            size_t                  netsAtFull = 0;
-            bool                    corridor = false;
-            const BOX2I             boardBox = board->GetBoardEdgesBoundingBox();
-
-            auto endsBox = [&]( int aMargin )
+            if( !takeUpWay( index, path ) )
             {
-                BOX2I b( job.from->GetPosition(), VECTOR2I( 0, 0 ) );
-                b.Merge( job.toPos );
-                b.Inflate( aMargin );
-                return b.Intersect( boardBox );
-            };
-
-            auto inAny = [&]( const BOX2I& aBox )
-            {
-                return std::any_of( boxes.begin(), boxes.end(), [&]( const BOX2I& b ) { return b.Contains( aBox ); } );
-            };
-
-            // the movable copper in the boxes: on the call's layers, a via or an arc wholly inside one (one an
-            // edge cuts holds the copper beyond it)
-            auto gather = [&]()
-            {
-                nets = { netCode };
-                inBox.clear();
-
-                for( PCB_TRACK* t : board->Tracks() )
-                {
-                    const int n = t->GetNetCode();
-
-                    if( t->IsLocked() || n <= 0 || zoneNets.count( n ) || coupledNets.count( n ) || ( !anyUnlocked && !mine.count( t->m_Uuid ) )
-                        || !std::any_of( boxes.begin(), boxes.end(), [&]( const BOX2I& b ) { return t->HitTest( b, false, 0 ); } ) )
-                    {
-                        continue;
-                    }
-
-                    if( ( t->Type() != PCB_TRACE_T && !inAny( t->GetBoundingBox() ) )
-                        || ( t->Type() != PCB_VIA_T && std::find( layers.begin(), layers.end(), t->GetLayer() ) == layers.end() ) )
-                    {
-                        continue;
-                    }
-
-                    if( t->Type() == PCB_VIA_T && !viasAllowed )
-                        continue;
-
-                    inBox.push_back( t );
-                    nets.insert( n );
-                }
-            };
-
-            // a window with too many nets narrows (3/3, 2/3, 1/2, 1/3 of the margin) before it is given up
-            for( int step : { 6, 4, 3, 2 } )
-            {
-                usedMargin = margin * step / 6;
-                boxes = { endsBox( usedMargin ) };
-                gather();
-
-                if( !netsAtFull )
-                    netsAtFull = nets.size();
-
-                if( (int) nets.size() <= maxNets )
-                    break;
+                row["quality"] = fault + "; its way is other pads' too, kept";
+                continue;
             }
 
-            // still too many: a long connection's ends' box covers much of the board while it jams at one
-            // place. The window becomes a corridor along a guide path (the movable copper no obstacle) and
-            // round the ends, narrowing the same way
-            if( (int) nets.size() > maxNets && joint )
-            {
-                boxes = { endsBox( margin ) };
-                gather();
+            qualityRefused++;
+            done[index] = false;
+            row["routed"] = false;
+            row["quality"] = fault;
+            row["reason"] = fault;
+            row["quality_engine"] = row.value( "engine", std::string() );
+        }
+    };
 
-                nlohmann::json yield = nlohmann::json::array(), layerNames = nlohmann::json::array();
+    gateLaid();
+
+    // the oracle's pass and the repair run again while a repair was kept: the copper it moved may free
+    // a connection given up before (repair_passes)
+    int            repairTried = 0, repairKept = 0;
+    nlohmann::json repairNotes = nlohmann::json::array();
+    const int      repairPasses = std::max( 1, aArgs.value( "repair_passes", 3 ) );
+    int            repairPass = 0;
+
+    // where copper changed after the first try (a kept repair's window, a route the oracle's pass laid): a
+    // window none of them touches since its last try is not tried again, its answer would be the same
+    std::vector<BOX2I>       changedAt;
+    std::map<size_t, size_t> triedUpTo;
+
+    for( int keptBefore = -1; repairPass < repairPasses && repairKept != keptBefore; ++repairPass )
+    {
+        keptBefore = repairKept;
+
+        // the oracle's pass: a connection still open is routed along the path pcb_route_oracle proves at the
+        // narrowest width the rules allow it, smoothed and laid by the router through its corners
+        if( aArgs.value( "oracle_pass", true ) && !KopenapiJobCancelled() && !plateauPassCut && !dryRun && !rail )
+        {
+            std::optional<KOPENAPI_METHOD> oracle = KOPENAPI_REGISTRY::Get().Find( "pcb_route_oracle" );
+            bool                           started = false;
+
+            auto padName = []( const BOARD_CONNECTED_ITEM* aItem ) -> std::string
+            {
+                const PAD* pad = dynamic_cast<const PAD*>( aItem );
+                return pad && pad->GetParentFootprint() ? str( pad->GetParentFootprint()->GetReference() ) + "." + str( pad->GetNumber() )
+                                                        : std::string();
+            };
+
+            for( size_t index = 0; oracle && index < jobs.size() && !KopenapiJobCancelled(); ++index )
+            {
+                JOB& job = jobs[index];
+
+                if( done[index] || rowOf[index] < 0 || job.trunk )
+                    continue;
+
+                job.from = dynamic_cast<PAD*>( board->ResolveItem( job.fromId, true ) );
+                job.to = dynamic_cast<BOARD_CONNECTED_ITEM*>( board->ResolveItem( job.toId, true ) );
+
+                if( !job.from || !job.to || padName( job.from ).empty() || pairNet( job.from ) )
+                    continue;
+
+                auto       neckIt = neckPerNet.find( job.from->GetNetname() );
+                const bool neck = neckIt == neckPerNet.end() ? neckDefault : neckIt->second;
+                const int  classWidth = classWidthOf( job.from );
+                const int  width = neck ? std::min( narrowestFor( job ), classWidth ) : classWidth;
+
+                if( !started )
+                {
+                    profile.pass = "oracle";
+                    started = true;
+                }
+
+                if( !KopenapiJobStep( "oracle", (int) index, (int) jobs.size(), job.net, progressCounts( "oracle" ) ) )
+                    break;
+
+                nlohmann::json& row = results[rowOf[index]];
+                nlohmann::json  args = { { "from", padName( job.from ) }, { "width_mm", toMm( width ) }, { "vias", viasAllowed },
+                                         { "via_cost_mm", aArgs.value( "oracle_via_cost_mm", 2.0 ) },
+                                         { "zones_yield", aArgs.value( "zones", std::string( "refill" ) ) == "refill" } };
+
+                args["layers"] = nlohmann::json::array();
+
+                for( PCB_LAYER_ID l : layers )
+                    args["layers"].push_back( str( board->GetLayerName( l ) ) );
+
+                if( !padName( job.to ).empty() )
+                    args["to"] = padName( job.to );
+
+                // no via in a chip's ring of pins (as the plan): an end inside the ring or a part the call opens
+                // (inward_escapes) keeps it open
+                if( viasAllowed )
+                {
+                    nlohmann::json noVia = nlohmann::json::array();
+
+                    for( FOOTPRINT* fp : board->Footprints() )
+                    {
+                        if( inwardParts.count( fp ) || fp->Pads().empty() )
+                            continue;
+
+                        int edge = INT_MAX;
+
+                        for( PAD* pad : fp->Pads() )
+                            edge = std::min( edge, (int) std::min( pad->GetBoundingBox().GetWidth(), pad->GetBoundingBox().GetHeight() ) );
+
+                        const std::optional<BOX2I> inside = KopenapiPadRingInside( fp, std::max( edge / 2, 1 ) );
+
+                        if( !inside || inside->Contains( job.from->GetPosition() ) || inside->Contains( job.toPos ) )
+                            continue;
+
+                        BOX2I rows = fp->Pads().front()->GetBoundingBox();
+
+                        for( PAD* pad : fp->Pads() )
+                            rows.Merge( pad->GetBoundingBox() );
+
+                        noVia.push_back( { toMm( rows.GetLeft() ), toMm( rows.GetTop() ), toMm( rows.GetRight() ), toMm( rows.GetBottom() ) } );
+                    }
+
+                    if( !noVia.empty() )
+                    {
+                        std::sort( noVia.begin(), noVia.end() );
+                        args["no_via_mm"] = noVia;
+                    }
+                }
+
+                // the ways out kept open for other pads: the oracle's path keeps off them, as the guard does after
+                // (a row end pin's: only while its other way is shut)
+                if( doneOf )
+                    refreshFronts();
+
+                nlohmann::json kept = nlohmann::json::array();
+
+                for( const ESCAPE_FRONT& front : fronts )
+                {
+                    if( !front.walls( job.from->GetNetCode() ) || std::find( layers.begin(), layers.end(), front.layer ) == layers.end() )
+                        continue;
+
+                    if( front.other >= 0 && !frontShut( board, fronts[front.other], -1, fronts[front.other].partner ) )
+                        continue;
+
+                    kept.push_back( { { "layer", str( board->GetLayerName( front.layer ) ) },
+                                      { "a", { toMm( front.shape.GetSeg().A.x ), toMm( front.shape.GetSeg().A.y ) } },
+                                      { "b", { toMm( front.shape.GetSeg().B.x ), toMm( front.shape.GetSeg().B.y ) } },
+                                      { "width_mm", toMm( front.shape.GetWidth() ) },
+                                      { "clearance_mm", toMm( std::max( job.from->GetOwnClearance( front.layer ) - 1, 0 ) ) } } );
+                }
+
+                if( !kept.empty() )
+                    args["kept_ways"] = kept;
+
+                const KOPENAPI_RESULT verdict = oracle->handler( aCtx, args );
+                const std::string     said = verdict.body.value( "verdict", std::string() );
+
+                row["oracle_args"] = args;
+                row["oracle_args"].erase( "kept_ways" );
+                row["oracle_args"]["kept_ways"] = kept.size();
+
+                if( verdict.body.contains( "refined" ) )
+                    row["oracle_refined"] = verdict.body["refined"];
+
+                if( verdict.body.contains( "pinches" ) && verdict.body["pinches"].contains( "first" ) )
+                {
+                    nlohmann::json gaps = nlohmann::json::array();
+
+                    for( const nlohmann::json& pinch : verdict.body["pinches"]["first"] )
+                        gaps.push_back( { { "at", pinch.value( "at", nlohmann::json() ) }, { "layer", pinch.value( "layer", std::string() ) },
+                                          { "gap", pinch.value( "gap", nlohmann::json() ) } } );
+
+                    row["oracle_pinches"] = gaps;
+                }
+
+                if( verdict.status >= 400 || said != "routable" || !verdict.body.contains( "path" ) )
+                {
+                    row["oracle_verdict"] = verdict.status >= 400 ? std::string( "error" ) : said;
+                    row["oracle_reason"] = verdict.body.value( "reason", verdict.body.value( "error", std::string() ) );
+                    continue;
+                }
+
+                row["oracle_verdict"] = said;
+
+                std::vector<std::pair<VECTOR2I, PCB_LAYER_ID>> path;
+                bool                                           offLayers = false;
+
+                for( const nlohmann::json& at : verdict.body["path"] )
+                {
+                    const PCB_LAYER_ID layer = board->GetLayerID( wxString::FromUTF8( at["layer"].get<std::string>() ) );
+                    offLayers |= std::find( layers.begin(), layers.end(), layer ) == layers.end();
+                    path.emplace_back( VECTOR2I( pcbIUScale.mmToIU( at["at"][0].get<double>() ), pcbIUScale.mmToIU( at["at"][1].get<double>() ) ),
+                                       layer );
+                }
+
+                if( offLayers || path.size() < 2 )
+                {
+                    row["oracle_reason"] = offLayers ? "the path runs on a layer this call does not route on" : "no path";
+                    continue;
+                }
+
+                // a path many times the straight way is no route to lay (a loop round half the board)
+                {
+                    double length = 0;
+
+                    for( size_t k = 1; k < path.size(); ++k )
+                        length += ( path[k].first - path[k - 1].first ).EuclideanNorm();
+
+                    const double direct = std::max( (double) ( path.back().first - path.front().first ).EuclideanNorm(),
+                                                    (double) pcbIUScale.mmToIU( 1 ) );
+                    const double cap = aArgs.value( "oracle_max_detour", 5.0 );
+                    row["oracle_detour"] = std::round( length / direct * 100.0 ) / 100.0;
+
+                    if( cap > 0 && length > cap * direct )
+                    {
+                        char said[128];
+                        std::snprintf( said, sizeof( said ), "the oracle's path is %.2f times the straight way (oracle_max_detour %.2f)",
+                                       length / direct, cap );
+                        row["oracle_reason"] = std::string( said );
+                        continue;
+                    }
+                }
+
+                // its ends lie on the islands' copper: the start on the from pad's, the end off it
+                std::shared_ptr<CONNECTIVITY_DATA> conn = board->GetConnectivity();
+                std::set<const BOARD_ITEM*>        startIsland = { job.from };
+
+                for( BOARD_CONNECTED_ITEM* item : conn->GetConnectedItems( job.from ) )
+                    startIsland.insert( item );
+
+                auto copperAt = [&]( const std::pair<VECTOR2I, PCB_LAYER_ID>& aAt, bool aStart ) -> BOARD_CONNECTED_ITEM*
+                {
+                    BOARD_CONNECTED_ITEM* best = nullptr;
+                    int                   bestRank = 3;
+
+                    for( BOARD_CONNECTED_ITEM* item : conn->GetNetItems( job.from->GetNetCode(), { PCB_PAD_T, PCB_VIA_T, PCB_TRACE_T, PCB_ARC_T } ) )
+                    {
+                        const int rank = item->Type() == PCB_PAD_T ? 0 : item->Type() == PCB_VIA_T ? 1 : 2;
+
+                        if( rank < bestRank && startIsland.count( item ) == (size_t) aStart && item->IsOnLayer( aAt.second )
+                            && item->GetEffectiveShape( aAt.second )->Collide( aAt.first, 0 ) )
+                        {
+                            best = item;
+                            bestRank = rank;
+                        }
+                    }
+
+                    return best;
+                };
+
+                BOARD_CONNECTED_ITEM* startItem = copperAt( path.front(), true );
+                BOARD_CONNECTED_ITEM* endItem = copperAt( path.back(), false );
+                VECTOR2I              refusedAt;
+
+                // the router places no via where it starts: a path that starts in a via on a track of the start
+                // starts beside it on that track (a short run over its own copper, then the via)
+                std::optional<VECTOR2I> startAt;
+
+                if( path.size() >= 3 && path[0].first == path[1].first && path[0].second != path[1].second && startItem
+                    && ( startItem->Type() == PCB_TRACE_T || startItem->Type() == PCB_ARC_T ) )
+                {
+                    const PCB_TRACK* track = static_cast<const PCB_TRACK*>( startItem );
+                    const SEG        axis( track->GetStart(), track->GetEnd() );
+                    VECTOR2I         at = axis.NearestPoint( path[0].first );
+
+                    if( ( at - path[0].first ).EuclideanNorm() < pcbIUScale.mmToIU( 0.01 ) && axis.Length() > 0 )
+                    {
+                        const VECTOR2I far = ( axis.A - at ).EuclideanNorm() > ( axis.B - at ).EuclideanNorm() ? axis.A : axis.B;
+                        const int      step = std::min( (int) pcbIUScale.mmToIU( 0.05 ), (int) ( far - at ).EuclideanNorm() );
+                        at += ( far - at ).Resize( step );
+                    }
+
+                    if( at != path[0].first )
+                    {
+                        startAt = at;
+                        row["oracle_start_beside_via"] = true;
+                    }
+                }
+
+                if( doneOf )
+                    refreshFronts();
+
+                nlohmann::json        refusedWhy;
+                auto waypoints = startItem && endItem ? smoothGridPath( board, job.from->GetNet(), width, path, &fronts, &refusedAt, &refusedWhy )
+                                                      : std::nullopt;
+
+                if( !refusedWhy.is_null() )
+                    row["oracle_refused"] = refusedWhy;
+
+                if( !waypoints || waypoints->empty() )
+                {
+                    row["oracle_reason"] = !startItem || !endItem ? std::string( "the path's ends are on no copper of the net" )
+                                                                  : "the guard refuses the path from (" + std::to_string( toMm( refusedAt.x ) )
+                                                                            + ", " + std::to_string( toMm( refusedAt.y ) ) + ")";
+                    continue;
+                }
+
+                const VECTOR2I endAt = waypoints->back().first;
+                waypoints->pop_back();
+                std::optional<PCB_LAYER_ID> endVia;
+
+                // a path that ends in a via onto the target's copper
+                if( !waypoints->empty() && waypoints->back().second && waypoints->back().first == endAt )
+                {
+                    endVia = waypoints->back().second;
+                    waypoints->pop_back();
+                }
+
+                if( ripBudgetS > 0 )
+                    setDeadline( ripBudgetS );
+
+                ROUTE_REQUEST req{ startItem, endItem, endAt, path.front().second, PNS::RM_Walkaround, false, *waypoints };
+                req.fromPos = startAt ? *startAt : path.front().first;
+                req.endViaLayer = endVia;
+                req.fronts = &fronts;
+                req.neckWidth = width < classWidth ? width : 0;
+                req.narrowest = width < classWidth;
+                req.width = width < classWidth ? 0 : width;
+                req.noDoubleBack = true;
+
+                nlohmann::json attempt;
+
+                if( aArgs.value( "oracle_exact", false ) )
+                {
+                    req.exact = true;
+                    req.width = width;
+                }
+
+                const size_t addedBefore = added.size();
+                bool         laid = routeOne( *context, req, attempt, added );
+
+                // the router's line may leave the path where rules differ along it (one clearance per
+                // obstacle for a line partly in a courtyard): the smoothed path, clear of the guard at this
+                // width, is laid as it is
+                if( !laid && !req.exact && attempt.contains( "violations" ) )
+                {
+                    row["oracle_violations"] = attempt["violations"];
+                    req.exact = true;
+                    req.width = width;
+                    attempt = nlohmann::json::object();
+                    laid = routeOne( *context, req, attempt, added );
+                }
+
+                if( laid && req.exact )
+                    row["oracle_laid_exact"] = true;
+
+                if( laid && qualityGate )
+                {
+                    board->BuildConnectivity();
+                    board->GetConnectivity()->RecalculateRatsnest();
+                    COPPER_PATH       path;
+                    const std::string fault = qualityFault( index, path );
+
+                    if( !fault.empty() )
+                    {
+                        BOARD_COMMIT undo( context->GetToolManager() );
+
+                        for( size_t k = addedBefore; k < added.size(); ++k )
+                        {
+                            if( BOARD_ITEM* item = board->ResolveItem( added[k], true ) )
+                                undo.Remove( item );
+                        }
+
+                        undo.Push( _( "Route over the quality limits undone (API)" ) );
+                        added.resize( addedBefore );
+                        board->BuildConnectivity();
+                        qualityRefused++;
+                        laid = false;
+                        attempt["reason"] = fault;
+                        row["quality"] = fault;
+                    }
+                }
+
+                if( laid && repairPass > 0 )
+                {
+                    BOX2I box( job.from->GetPosition(), VECTOR2I( 0, 0 ) );
+                    box.Merge( job.toPos );
+
+                    for( size_t k = addedBefore; k < added.size(); ++k )
+                    {
+                        if( BOARD_ITEM* item = board->ResolveItem( added[k], true ) )
+                            box.Merge( item->GetBoundingBox() );
+                    }
+
+                    changedAt.push_back( box );
+                }
+
+                if( !laid )
+                {
+                    row["oracle_reason"] = attempt.value( "reason", std::string() );
+
+                    if( attempt.contains( "violations" ) )
+                        row["oracle_violations"] = attempt["violations"];
+
+                    continue;
+                }
+
+                boardVersion++;
+                done[index] = true;
+                row["routed"] = true;
+
+                for( const char* key : { "reason", "violations", "stopped_at_mm", "blocked_by", "blocked_end", "budget", "boxed_in", "oracle_reason", "oracle_violations", "repair" } )
+                    row.erase( key );
+
+                row["retried"] = true;
+                row["engine"] = "oracle";
+
+                if( width < classWidth )
+                    row["narrowest_mm"] = toMm( width );
+
+                row["layer"] = attempt["layer"];
+                row["mode"] = attempt["mode"];
+                row["length_mm"] = attempt["metrics"]["length_mm"];
+                row["vias"] = attempt["metrics"].value( "vias", 0 );
+                row["detour"] = attempt["metrics"]["detour"];
+
+                for( const char* key : { "widths_mm", "narrow_kept_mm", "inward_via_mm" } )
+                {
+                    if( attempt.contains( key ) )
+                        row[key] = attempt[key];
+                }
+            }
+        }
+
+        // the repair pass: a connection still open is solved again with its neighbours in a window round its
+        // ends (repair_margin_mm): the movable copper there (this call's; any unlocked with rip_up_scope
+        // unlocked; never locked, a pair laid coupled or a zone net's) is taken up, cut at the window's edge, and
+        // pcb_route_oracle_joint solves the nets together; a net it cannot join again gets its copper back
+        // and the others are solved round it; converged paths are laid through the guard.  Kept only when
+        // the connection joins and no net there is left with more open connections, else all goes back
+        if( aArgs.value( "repair", true ) && !KopenapiJobCancelled() && !plateauPassCut && !dryRun && !rail )
+        {
+            std::optional<KOPENAPI_METHOD> joint = KOPENAPI_REGISTRY::Get().Find( "pcb_route_oracle_joint" );
+            std::optional<KOPENAPI_METHOD> lay = KOPENAPI_REGISTRY::Get().Find( "pcb_track_add" );
+            const int                      margin = pcbIUScale.mmToIU( aArgs.value( "repair_margin_mm", 3.0 ) );
+            const int                      maxWindows = aArgs.value( "repair_max", 50 );
+            const bool                     anyUnlocked = ripScope == "unlocked";
+            std::set<int>                  zoneNets;
+
+            for( ZONE* zone : board->Zones() )
+            {
+                if( !zone->GetIsRuleArea() && zone->GetNetCode() > 0 )
+                    zoneNets.insert( zone->GetNetCode() );
+            }
+
+            // a pair laid coupled stays; one routed side by side alone is single tracks
+            std::set<int> coupledNets;
+
+            for( size_t k = 0; k < jobs.size(); ++k )
+            {
+                if( !jobs[k].trunk || !done[k] )
+                    continue;
+
+                if( PAD* from = dynamic_cast<PAD*>( board->ResolveItem( jobs[k].fromId, true ) ) )
+                {
+                    coupledNets.insert( from->GetNetCode() );
+
+                    if( NETINFO_ITEM* coupled = coupledNet( board, from->GetNet(), &explicitPairs ) )
+                        coupledNets.insert( coupled->GetNetCode() );
+                }
+            }
+
+            auto openOf = [&]( int aNet ) -> size_t
+            {
+                RN_NET* rn = board->GetConnectivity()->GetRatsnestForNet( aNet );
+                return rn ? rn->GetEdges().size() : 0;
+            };
+
+            auto netName = [&]( int aNet ) { return str( UnescapeString( board->FindNet( aNet )->GetNetname() ) ); };
+
+            for( size_t index = 0; joint && lay && index < jobs.size() && !KopenapiJobCancelled(); ++index )
+            {
+                JOB& job = jobs[index];
+
+                if( done[index] || rowOf[index] < 0 || job.trunk )
+                    continue;
+
+                job.from = dynamic_cast<PAD*>( board->ResolveItem( job.fromId, true ) );
+                job.to = dynamic_cast<BOARD_CONNECTED_ITEM*>( board->ResolveItem( job.toId, true ) );
+
+                if( !job.from || !job.to || coupledNets.count( job.from->GetNetCode() ) )
+                    continue;
+
+                nlohmann::json& row = results[rowOf[index]];
+                const int       netCode = job.from->GetNetCode();
+
+                {
+                    const auto joined = board->GetConnectivity()->GetConnectedItems( job.from );
+
+                    if( std::find( joined.begin(), joined.end(), job.to ) != joined.end() )
+                    {
+                        done[index] = true;
+                        row["routed"] = true;
+                        row["joined_by_repair"] = true;
+
+                        for( const char* key : { "reason", "violations", "stopped_at_mm", "blocked_by", "blocked_end", "budget", "boxed_in" } )
+                            row.erase( key );
+
+                        continue;
+                    }
+                }
+
+                if( repairTried >= maxWindows )
+                {
+                    row["repair"] = "not tried: repair_max windows tried already";
+                    continue;
+                }
+
+                const std::set<KIID>    mine( added.begin(), added.end() );
+                const int               maxNets = aArgs.value( "repair_max_nets", 60 );
+                std::vector<BOX2I>      boxes;
+                std::set<int>           nets;
+                std::vector<PCB_TRACK*> inBox;
+                int                     usedMargin = margin;
+                size_t                  netsAtFull = 0;
+                bool                    corridor = false;
+                const BOX2I             boardBox = board->GetBoardEdgesBoundingBox();
+
+                auto endsBox = [&]( int aMargin )
+                {
+                    BOX2I b( job.from->GetPosition(), VECTOR2I( 0, 0 ) );
+                    b.Merge( job.toPos );
+                    b.Inflate( aMargin );
+                    return b.Intersect( boardBox );
+                };
+
+                auto inAny = [&]( const BOX2I& aBox )
+                {
+                    return std::any_of( boxes.begin(), boxes.end(), [&]( const BOX2I& b ) { return b.Contains( aBox ); } );
+                };
+
+                if( auto seen = triedUpTo.find( index ); seen != triedUpTo.end() )
+                {
+                    const BOX2I reach = endsBox( margin );
+
+                    if( std::none_of( changedAt.begin() + seen->second, changedAt.end(), [&]( const BOX2I& b ) { return b.Intersects( reach ); } ) )
+                        continue;
+                }
+
+                triedUpTo[index] = changedAt.size();
+
+                // the movable copper in the boxes: on the call's layers, a via or an arc wholly inside one (one an
+                // edge cuts holds the copper beyond it)
+                auto gather = [&]()
+                {
+                    nets = { netCode };
+                    inBox.clear();
+
+                    for( PCB_TRACK* t : board->Tracks() )
+                    {
+                        const int n = t->GetNetCode();
+
+                        if( t->IsLocked() || n <= 0 || zoneNets.count( n ) || coupledNets.count( n ) || ( !anyUnlocked && !mine.count( t->m_Uuid ) )
+                            || !std::any_of( boxes.begin(), boxes.end(), [&]( const BOX2I& b ) { return t->HitTest( b, false, 0 ); } ) )
+                        {
+                            continue;
+                        }
+
+                        if( ( t->Type() != PCB_TRACE_T && !inAny( t->GetBoundingBox() ) )
+                            || ( t->Type() != PCB_VIA_T && std::find( layers.begin(), layers.end(), t->GetLayer() ) == layers.end() ) )
+                        {
+                            continue;
+                        }
+
+                        if( t->Type() == PCB_VIA_T && !viasAllowed )
+                            continue;
+
+                        inBox.push_back( t );
+                        nets.insert( n );
+                    }
+                };
+
+                // a window with too many nets narrows (3/3, 2/3, 1/2, 1/3 of the margin) before it is given up
+                for( int step : { 6, 4, 3, 2 } )
+                {
+                    usedMargin = margin * step / 6;
+                    boxes = { endsBox( usedMargin ) };
+                    gather();
+
+                    if( !netsAtFull )
+                        netsAtFull = nets.size();
+
+                    if( (int) nets.size() <= maxNets )
+                        break;
+                }
+
+                // still too many: a long connection's ends' box covers much of the board while it jams at one
+                // place. The window becomes a corridor along a guide path (the movable copper no obstacle) and
+                // round the ends, narrowing the same way
+                if( (int) nets.size() > maxNets && joint )
+                {
+                    boxes = { endsBox( margin ) };
+                    gather();
+
+                    nlohmann::json yield = nlohmann::json::array(), layerNames = nlohmann::json::array();
+
+                    for( int n : nets )
+                    {
+                        if( n != netCode )
+                            yield.push_back( netName( n ) );
+                    }
+
+                    for( PCB_LAYER_ID l : layers )
+                        layerNames.push_back( str( board->GetLayerName( l ) ) );
+
+                    const BOX2I          full = boxes[0];
+                    const nlohmann::json guideArgs = {
+                        { "nets", nlohmann::json::array( { netName( netCode ) } ) },
+                        { "region", nlohmann::json::array( { nlohmann::json::array( { toMm( full.GetLeft() ), toMm( full.GetTop() ),
+                                                                                      toMm( full.GetRight() ), toMm( full.GetBottom() ) } ) } ) },
+                        { "layers", layerNames }, { "vias", viasAllowed }, { "cell_mm", 2 * aArgs.value( "repair_cell_mm", 0.025 ) },
+                        { "rounds", 1 }, { "cuts", false }, { "yield_tracks", yield },
+                        { "max_work_m", aArgs.value( "repair_max_work_m", 2000.0 ) } };
+                    const KOPENAPI_RESULT guide = joint->handler( aCtx, guideArgs );
+                    std::vector<VECTOR2I> pts;
+
+                    if( guide.status < 400 )
+                    {
+                        for( const nlohmann::json& r : guide.body.value( "result", nlohmann::json::array() ) )
+                        {
+                            if( !r.value( "joined", false ) )
+                                continue;
+
+                            for( const nlohmann::json& path : r.value( "paths", nlohmann::json::array() ) )
+                            {
+                                for( const nlohmann::json& q : path )
+                                    pts.emplace_back( pcbIUScale.mmToIU( q["at"][0].get<double>() ), pcbIUScale.mmToIU( q["at"][1].get<double>() ) );
+
+                                pts.emplace_back( INT_MAX, INT_MAX );   // a path's end
+                            }
+                        }
+                    }
+
+                    for( int step : { 6, 4, 3, 2 } )
+                    {
+                        if( pts.empty() )
+                            break;
+
+                        const int h = margin * step / 6, tile = pcbIUScale.mmToIU( 0.5 );
+                        const int x0 = full.GetLeft(), y0 = full.GetTop();
+                        const int nx = full.GetWidth() / tile + 1, ny = full.GetHeight() / tile + 1;
+                        std::vector<uint8_t> on( (size_t) nx * ny, 0 );
+
+                        auto markAround = [&]( const VECTOR2I& aAt, int aReach )
+                        {
+                            const int ax = std::max( 0, ( aAt.x - aReach - x0 ) / tile ), bx = std::min( nx - 1, ( aAt.x + aReach - x0 ) / tile );
+                            const int ay = std::max( 0, ( aAt.y - aReach - y0 ) / tile ), by = std::min( ny - 1, ( aAt.y + aReach - y0 ) / tile );
+
+                            for( int y = ay; y <= by; ++y )
+                                for( int x = ax; x <= bx; ++x )
+                                    on[(size_t) y * nx + x] = 1;
+                        };
+
+                        for( size_t i = 0; i + 1 < pts.size(); ++i )
+                        {
+                            if( pts[i].x == INT_MAX || pts[i + 1].x == INT_MAX )
+                                continue;
+
+                            const VECTOR2D d = VECTOR2D( pts[i + 1] - pts[i] );
+                            const int      n = std::max( 1, (int) ( d.EuclideanNorm() / ( tile / 2 ) ) );
+
+                            for( int k = 0; k <= n; ++k )
+                                markAround( pts[i] + VECTOR2I( KiROUND( d.x * k / n ), KiROUND( d.y * k / n ) ), h );
+                        }
+
+                        markAround( job.from->GetPosition(), h );
+                        markAround( job.toPos, h );
+
+                        boxes.clear();
+
+                        for( int y = 0; y < ny; ++y )
+                        {
+                            for( int x = 0; x < nx; )
+                            {
+                                if( !on[(size_t) y * nx + x] )
+                                {
+                                    ++x;
+                                    continue;
+                                }
+
+                                int e = x;
+
+                                while( e + 1 < nx && on[(size_t) y * nx + e + 1] )
+                                    ++e;
+
+                                BOX2I b( VECTOR2I( x0 + x * tile, y0 + y * tile ), VECTOR2I( ( e - x + 1 ) * tile, tile ) );
+                                b = b.Intersect( full );
+
+                                if( b.GetWidth() > 0 && b.GetHeight() > 0 )
+                                    boxes.push_back( b );
+
+                                x = e + 1;
+                            }
+                        }
+
+                        gather();
+
+                        if( nets.size() < 2 )
+                            break;
+
+                        if( (int) nets.size() <= maxNets )
+                        {
+                            corridor = true;
+                            usedMargin = h;
+                            break;
+                        }
+                    }
+
+                    if( !corridor )
+                    {
+                        boxes = { endsBox( margin * 2 / 6 ) };
+                        gather();
+                    }
+                }
+
+                if( nets.size() < 2 )
+                {
+                    row["repair"] = anyUnlocked ? "no movable copper of another net in the window"
+                                                : "no copper of another net of this call in the window (rip_up_scope unlocked moves earlier copper)";
+                    continue;
+                }
+
+                if( (int) nets.size() > maxNets )
+                {
+                    row["repair"] = "not tried: " + std::to_string( netsAtFull ) + " nets in the window, "
+                                    + std::to_string( nets.size() ) + " at a third of the margin, a corridor along a guide path "
+                                    "no fewer (repair_max_nets)";
+                    continue;
+                }
+
+                if( profile.pass != "repair" )
+                    profile.pass = "repair";
+
+                if( !KopenapiJobStep( "repair", (int) index, (int) jobs.size(), job.net, progressCounts( "repair" ) ) )
+                    break;
+
+                repairTried++;
+                board->GetConnectivity()->RecalculateRatsnest();
+
+                std::map<int, size_t>                                  openBefore;
+                std::map<int, nlohmann::json>                          edgesBefore;
+                std::map<int, std::vector<std::unique_ptr<PCB_TRACK>>> saved;
+                std::set<KIID>                                         danglingBefore;
+                std::shared_ptr<CONNECTIVITY_DATA>                     conn = board->GetConnectivity();
+
+                auto edgesOf = [&]( int aNet )
+                {
+                    nlohmann::json open = nlohmann::json::array();
+
+                    if( RN_NET* rn = board->GetConnectivity()->GetRatsnestForNet( aNet ) )
+                    {
+                        for( const CN_EDGE& e : rn->GetEdges() )
+                            open.push_back( { { toMm( e.GetSourcePos().x ), toMm( e.GetSourcePos().y ) },
+                                              { toMm( e.GetTargetPos().x ), toMm( e.GetTargetPos().y ) } } );
+                    }
+
+                    return open;
+                };
 
                 for( int n : nets )
                 {
-                    if( n != netCode )
-                        yield.push_back( netName( n ) );
+                    openBefore[n] = openOf( n );
+                    edgesBefore[n] = edgesOf( n );
                 }
+
+                for( PCB_TRACK* t : board->Tracks() )
+                {
+                    if( !nets.count( t->GetNetCode() ) )
+                        continue;
+
+                    saved[t->GetNetCode()].emplace_back( static_cast<PCB_TRACK*>( t->Clone() ) );
+
+                    if( conn->TestTrackEndpointDangling( t, true ) )
+                        danglingBefore.insert( t->m_Uuid );
+                }
+
+                auto putBack = [&]( const std::set<int>& aNets )
+                {
+                    BOARD_COMMIT back( context->GetToolManager() );
+
+                    for( PCB_TRACK* t : board->Tracks() )
+                    {
+                        if( aNets.count( t->GetNetCode() ) )
+                            back.Remove( t );
+                    }
+
+                    for( int n : aNets )
+                    {
+                        for( const std::unique_ptr<PCB_TRACK>& t : saved[n] )
+                            back.Add( static_cast<PCB_TRACK*>( t->Clone() ) );
+                    }
+
+                    back.Push( _( "Repair undone (API)" ) );
+                    board->BuildConnectivity();
+                };
+
+                // the window's copper taken up: a straight track crossing its edge keeps its parts outside
+                {
+                    BOARD_COMMIT cut( context->GetToolManager() );
+
+                    for( PCB_TRACK* t : inBox )
+                    {
+                        if( t->Type() == PCB_TRACE_T && !inAny( t->GetBoundingBox() ) )
+                        {
+                            const VECTOR2D a = t->GetStart(), d = VECTOR2D( t->GetEnd() ) - a;
+                            const double   p0[2] = { a.x, a.y }, dd[2] = { d.x, d.y };
+                            std::vector<std::pair<double, double>> inside;   // the centre line's spans in a box
+
+                            for( const BOX2I& box : boxes )
+                            {
+                                double       t0 = 0, t1 = 1;
+                                const double lo[2] = { (double) box.GetLeft(), (double) box.GetTop() };
+                                const double hi[2] = { (double) box.GetRight(), (double) box.GetBottom() };
+                                bool         miss = false;
+
+                                for( int k = 0; k < 2; ++k )
+                                {
+                                    if( dd[k] == 0 )
+                                    {
+                                        miss |= p0[k] < lo[k] || p0[k] > hi[k];
+                                        continue;
+                                    }
+
+                                    double e = ( lo[k] - p0[k] ) / dd[k], l = ( hi[k] - p0[k] ) / dd[k];
+
+                                    if( e > l )
+                                        std::swap( e, l );
+
+                                    t0 = std::max( t0, e );
+                                    t1 = std::min( t1, l );
+                                }
+
+                                if( !miss && t0 < t1 )
+                                    inside.emplace_back( t0, t1 );
+                            }
+
+                            std::sort( inside.begin(), inside.end() );
+                            auto at = [&]( double aT ) { return VECTOR2I( KiROUND( a.x + d.x * aT ), KiROUND( a.y + d.y * aT ) ); };
+                            std::vector<std::pair<VECTOR2I, VECTOR2I>> pieces;
+                            double from = 0;
+
+                            // a box meeting its width only takes nothing: the whole track stays
+                            for( const auto& [t0, t1] : inside )
+                            {
+                                if( t0 > from )
+                                    pieces.emplace_back( from == 0 ? t->GetStart() : at( from ), at( t0 ) );
+
+                                from = std::max( from, t1 );
+                            }
+
+                            if( inside.empty() )
+                                pieces.emplace_back( t->GetStart(), t->GetEnd() );
+                            else if( from < 1 )
+                                pieces.emplace_back( at( from ), t->GetEnd() );
+
+                            for( const auto& [s, e] : pieces )
+                            {
+                                if( s == e )
+                                    continue;
+
+                                PCB_TRACK* piece = static_cast<PCB_TRACK*>( t->Duplicate( IGNORE_PARENT_GROUP ) );
+                                piece->SetStart( s );
+                                piece->SetEnd( e );
+                                cut.Add( piece );
+                                added.push_back( piece->m_Uuid );
+                            }
+                        }
+
+                        cut.Remove( t );
+                    }
+
+                    cut.Push( _( "Repair window taken up (API)" ) );
+                    board->BuildConnectivity();
+                }
+
+                nlohmann::json region = nlohmann::json::array();
+                BOX2I          bounds = boxes[0];
+
+                for( const BOX2I& b : boxes )
+                {
+                    region.push_back( { toMm( b.GetLeft() ), toMm( b.GetTop() ), toMm( b.GetRight() ), toMm( b.GetBottom() ) } );
+                    bounds.Merge( b );
+                }
+                std::set<int>   solving = nets, held;
+                KOPENAPI_RESULT answer = KOPENAPI_RESULT::Error( 500, "not run" );
+                bool            solved = false;
+                std::string     why;
+                nlohmann::json  tries = nlohmann::json::array();
+
+                nlohmann::json  layerNames = nlohmann::json::array();
 
                 for( PCB_LAYER_ID l : layers )
                     layerNames.push_back( str( board->GetLayerName( l ) ) );
 
-                const BOX2I          full = boxes[0];
-                const nlohmann::json guideArgs = {
-                    { "nets", nlohmann::json::array( { netName( netCode ) } ) },
-                    { "region", nlohmann::json::array( { nlohmann::json::array( { toMm( full.GetLeft() ), toMm( full.GetTop() ),
-                                                                                  toMm( full.GetRight() ), toMm( full.GetBottom() ) } ) } ) },
-                    { "layers", layerNames }, { "vias", viasAllowed }, { "cell_mm", 2 * aArgs.value( "repair_cell_mm", 0.025 ) },
-                    { "rounds", 1 }, { "cuts", false }, { "yield_tracks", yield },
-                    { "max_work_m", aArgs.value( "repair_max_work_m", 2000.0 ) } };
-                const KOPENAPI_RESULT guide = joint->handler( aCtx, guideArgs );
-                std::vector<VECTOR2I> pts;
-
-                if( guide.status < 400 )
+                // claim slack 0 first (more converges; the guard judges the laid paths), the default slack
+                // (paths that keep the clearances as solved) when the guard refuses one
+                auto solve = [&]( bool aSlack, const char* aWidth, const char* aAlign ) -> bool
                 {
-                    for( const nlohmann::json& r : guide.body.value( "result", nlohmann::json::array() ) )
+                solved = false;
+
+                for( int round = 0; round < 4 && !solved; ++round )
+                {
+                    nlohmann::json names = nlohmann::json::array();
+
+                    for( int n : solving )
+                        names.push_back( netName( n ) );
+
+                    nlohmann::json args = { { "nets", names },
+                                            { "region", region },
+                                            { "layers", layerNames },
+                                            { "vias", viasAllowed },
+                                            { "cell_mm", aArgs.value( "repair_cell_mm", 0.025 ) },
+                                            { "rounds", aArgs.value( "repair_rounds", 80 ) },
+                                            { "max_work_m", aArgs.value( "repair_max_work_m", 2000.0 ) },
+                                            { "cuts", false },
+                                            { "width", aWidth },
+                                            { "grid_align", aAlign },
+                                            { "zones_yield", zoneMode == "refill" } };
+
+                    if( !aSlack )
+                        args["claim_slack_mm"] = 0.0;
+
+                    answer = joint->handler( aCtx, args );
+
+                    if( answer.status >= 400 )
                     {
-                        if( !r.value( "joined", false ) )
+                        why = "the joint oracle: " + answer.body.value( "error", answer.body.dump() );
+                        break;
+                    }
+
+                    solved = answer.body.value( "converged", false );
+                    std::set<int> back;
+                    bool          shut = false;
+                    nlohmann::json unjoined = nlohmann::json::array(), sharing = nlohmann::json::array();
+
+                    nlohmann::json blind = nlohmann::json::array();
+
+                    for( const nlohmann::json& n : answer.body.value( "result", nlohmann::json::array() ) )
+                    {
+                        for( const nlohmann::json& end : n.value( "islands_without_cells", nlohmann::json::array() ) )
+                            blind.push_back( end );
+
+                        if( !n.value( "joined", false ) )
+                            unjoined.push_back( n.value( "net", std::string() ) );
+                        else if( n.value( "cells_shared", 0 ) > 0 )
+                            sharing.push_back( n.value( "net", std::string() ) );
+                    }
+
+                    tries.push_back( { { "nets", solving.size() }, { "unjoined", unjoined }, { "sharing", sharing },
+                                       { "ends_without_cells", blind }, { "converged", solved }, { "slack", aSlack }, { "width", aWidth }, { "grid_align", aAlign } } );
+
+                    if( !solved )
+                    {
+                        nlohmann::json hot = nlohmann::json::array();
+
+                        for( const nlohmann::json& h : answer.body.value( "hot", nlohmann::json::array() ) )
+                        {
+                            if( hot.size() < 4 )
+                                hot.push_back( h );
+                        }
+
+                        tries.back()["hot"] = hot;
+                    }
+
+                    for( const nlohmann::json& n : answer.body.value( "result", nlohmann::json::array() ) )
+                    {
+                        NETINFO_ITEM* info = KopenapiFindNet( board, n.value( "net", std::string() ) );
+
+                        if( !info || n.value( "joined", false ) || n.value( "cells_shared", 0 ) > 0 )
                             continue;
 
-                        for( const nlohmann::json& path : r.value( "paths", nlohmann::json::array() ) )
-                        {
-                            for( const nlohmann::json& q : path )
-                                pts.emplace_back( pcbIUScale.mmToIU( q["at"][0].get<double>() ), pcbIUScale.mmToIU( q["at"][1].get<double>() ) );
+                        solved = false;
 
-                            pts.emplace_back( INT_MAX, INT_MAX );   // a path's end
-                        }
+                        if( info->GetNetCode() == netCode )
+                            shut = true;
+                        else
+                            back.insert( info->GetNetCode() );
+                    }
+
+                    if( solved )
+                        break;
+
+                    if( shut || back.empty() )
+                    {
+                        why = shut ? "the joint oracle joins it in no way with the window's copper taken up"
+                                   : "the window's nets do not converge (they still share room)";
+                        break;
+                    }
+
+                    // nets the oracle cannot join again (its pessimistic grid shuts a way they had) keep theirs
+                    putBack( back );
+
+                    for( int n : back )
+                    {
+                        solving.erase( n );
+                        held.insert( n );
                     }
                 }
 
-                for( int step : { 6, 4, 3, 2 } )
+                return solved;
+                };
+
+                // the converged paths laid through the guard
+                std::vector<KIID> laidNow;
+                bool              refused = false;
+
+                auto layAll = [&]() -> bool
                 {
-                    if( pts.empty() )
-                        break;
+                bool ok = true;
 
-                    const int h = margin * step / 6, tile = pcbIUScale.mmToIU( 0.5 );
-                    const int x0 = full.GetLeft(), y0 = full.GetTop();
-                    const int nx = full.GetWidth() / tile + 1, ny = full.GetHeight() / tile + 1;
-                    std::vector<uint8_t> on( (size_t) nx * ny, 0 );
-
-                    auto markAround = [&]( const VECTOR2I& aAt, int aReach )
+                for( const nlohmann::json& n : answer.body.value( "result", nlohmann::json::array() ) )
+                {
+                    for( const nlohmann::json& path : n.value( "paths", nlohmann::json::array() ) )
                     {
-                        const int ax = std::max( 0, ( aAt.x - aReach - x0 ) / tile ), bx = std::min( nx - 1, ( aAt.x + aReach - x0 ) / tile );
-                        const int ay = std::max( 0, ( aAt.y - aReach - y0 ) / tile ), by = std::min( ny - 1, ( aAt.y + aReach - y0 ) / tile );
-
-                        for( int y = ay; y <= by; ++y )
-                            for( int x = ax; x <= bx; ++x )
-                                on[(size_t) y * nx + x] = 1;
-                    };
-
-                    for( size_t i = 0; i + 1 < pts.size(); ++i )
-                    {
-                        if( pts[i].x == INT_MAX || pts[i + 1].x == INT_MAX )
+                        if( !ok || path.size() < 2 )
                             continue;
 
-                        const VECTOR2D d = VECTOR2D( pts[i + 1] - pts[i] );
-                        const int      n = std::max( 1, (int) ( d.EuclideanNorm() / ( tile / 2 ) ) );
+                        std::string    layer = path[0].value( "layer", std::string() );
+                        nlohmann::json points = nlohmann::json::array( { path[0]["at"] } );
 
-                        for( int k = 0; k <= n; ++k )
-                            markAround( pts[i] + VECTOR2I( KiROUND( d.x * k / n ), KiROUND( d.y * k / n ) ), h );
-                    }
-
-                    markAround( job.from->GetPosition(), h );
-                    markAround( job.toPos, h );
-
-                    boxes.clear();
-
-                    for( int y = 0; y < ny; ++y )
-                    {
-                        for( int x = 0; x < nx; )
+                        for( size_t k = 1; k < path.size(); ++k )
                         {
-                            if( !on[(size_t) y * nx + x] )
+                            const std::string at = path[k].value( "layer", std::string() );
+
+                            if( at != layer )
                             {
-                                ++x;
-                                continue;
+                                points.push_back( { { "at", path[k]["at"] }, { "via", at } } );
+                                layer = at;
                             }
-
-                            int e = x;
-
-                            while( e + 1 < nx && on[(size_t) y * nx + e + 1] )
-                                ++e;
-
-                            BOX2I b( VECTOR2I( x0 + x * tile, y0 + y * tile ), VECTOR2I( ( e - x + 1 ) * tile, tile ) );
-                            b = b.Intersect( full );
-
-                            if( b.GetWidth() > 0 && b.GetHeight() > 0 )
-                                boxes.push_back( b );
-
-                            x = e + 1;
-                        }
-                    }
-
-                    gather();
-
-                    if( nets.size() < 2 )
-                        break;
-
-                    if( (int) nets.size() <= maxNets )
-                    {
-                        corridor = true;
-                        usedMargin = h;
-                        break;
-                    }
-                }
-
-                if( !corridor )
-                {
-                    boxes = { endsBox( margin * 2 / 6 ) };
-                    gather();
-                }
-            }
-
-            if( nets.size() < 2 )
-            {
-                row["repair"] = anyUnlocked ? "no movable copper of another net in the window"
-                                            : "no copper of another net of this call in the window (rip_up_scope unlocked moves earlier copper)";
-                continue;
-            }
-
-            if( (int) nets.size() > maxNets )
-            {
-                row["repair"] = "not tried: " + std::to_string( netsAtFull ) + " nets in the window, "
-                                + std::to_string( nets.size() ) + " at a third of the margin, a corridor along a guide path "
-                                "no fewer (repair_max_nets)";
-                continue;
-            }
-
-            if( profile.pass != "repair" )
-                profile.pass = "repair";
-
-            if( !KopenapiJobStep( "repair", (int) index, (int) jobs.size(), job.net, progressCounts( "repair" ) ) )
-                break;
-
-            repairTried++;
-            board->GetConnectivity()->RecalculateRatsnest();
-
-            std::map<int, size_t>                                  openBefore;
-            std::map<int, nlohmann::json>                          edgesBefore;
-            std::map<int, std::vector<std::unique_ptr<PCB_TRACK>>> saved;
-            std::set<KIID>                                         danglingBefore;
-            std::shared_ptr<CONNECTIVITY_DATA>                     conn = board->GetConnectivity();
-
-            auto edgesOf = [&]( int aNet )
-            {
-                nlohmann::json open = nlohmann::json::array();
-
-                if( RN_NET* rn = board->GetConnectivity()->GetRatsnestForNet( aNet ) )
-                {
-                    for( const CN_EDGE& e : rn->GetEdges() )
-                        open.push_back( { { toMm( e.GetSourcePos().x ), toMm( e.GetSourcePos().y ) },
-                                          { toMm( e.GetTargetPos().x ), toMm( e.GetTargetPos().y ) } } );
-                }
-
-                return open;
-            };
-
-            for( int n : nets )
-            {
-                openBefore[n] = openOf( n );
-                edgesBefore[n] = edgesOf( n );
-            }
-
-            for( PCB_TRACK* t : board->Tracks() )
-            {
-                if( !nets.count( t->GetNetCode() ) )
-                    continue;
-
-                saved[t->GetNetCode()].emplace_back( static_cast<PCB_TRACK*>( t->Clone() ) );
-
-                if( conn->TestTrackEndpointDangling( t, true ) )
-                    danglingBefore.insert( t->m_Uuid );
-            }
-
-            auto putBack = [&]( const std::set<int>& aNets )
-            {
-                BOARD_COMMIT back( context->GetToolManager() );
-
-                for( PCB_TRACK* t : board->Tracks() )
-                {
-                    if( aNets.count( t->GetNetCode() ) )
-                        back.Remove( t );
-                }
-
-                for( int n : aNets )
-                {
-                    for( const std::unique_ptr<PCB_TRACK>& t : saved[n] )
-                        back.Add( static_cast<PCB_TRACK*>( t->Clone() ) );
-                }
-
-                back.Push( _( "Repair undone (API)" ) );
-                board->BuildConnectivity();
-            };
-
-            // the window's copper taken up: a straight track crossing its edge keeps its parts outside
-            {
-                BOARD_COMMIT cut( context->GetToolManager() );
-
-                for( PCB_TRACK* t : inBox )
-                {
-                    if( t->Type() == PCB_TRACE_T && !inAny( t->GetBoundingBox() ) )
-                    {
-                        const VECTOR2D a = t->GetStart(), d = VECTOR2D( t->GetEnd() ) - a;
-                        const double   p0[2] = { a.x, a.y }, dd[2] = { d.x, d.y };
-                        std::vector<std::pair<double, double>> inside;   // the centre line's spans in a box
-
-                        for( const BOX2I& box : boxes )
-                        {
-                            double       t0 = 0, t1 = 1;
-                            const double lo[2] = { (double) box.GetLeft(), (double) box.GetTop() };
-                            const double hi[2] = { (double) box.GetRight(), (double) box.GetBottom() };
-                            bool         miss = false;
-
-                            for( int k = 0; k < 2; ++k )
+                            else if( path[k]["at"] != path[k - 1]["at"] )
                             {
-                                if( dd[k] == 0 )
+                                points.push_back( path[k]["at"] );
+                            }
+                        }
+
+                        for( const nlohmann::json& p : path )
+                        {
+                            const PCB_LAYER_ID l = board->GetLayerID( wxString::FromUTF8( p.value( "layer", std::string() ) ) );
+
+                            if( std::find( layers.begin(), layers.end(), l ) == layers.end() )
+                                ok = false, why = "a path runs on a layer this call does not route on";
+                        }
+
+                        if( !ok )
+                            break;
+
+                        // at the width the oracle solved the window for: its claims then hold for the laid copper
+                        nlohmann::json args = { { "net", n["net"] }, { "layer", path[0]["layer"] }, { "points", points },
+                                                { "width_mm", n["width_mm"] }, { "zones", zoneMode == "refill" ? "defer" : "keep" } };
+                        KOPENAPI_RESULT laid = lay->handler( aCtx, args );
+
+                        if( laid.status != 200 )
+                        {
+                            ok = false;
+                            refused = true;
+                            why = "the guard refuses a path of " + n.value( "net", std::string() ) + ": "
+                                  + laid.body.value( "error", nlohmann::json::object() ).value( "message", laid.body.dump().substr( 0, 200 ) );
+
+                            if( !tries.empty() )
+                            {
+                                nlohmann::json seen = nlohmann::json::array();
+
+                                for( const nlohmann::json& v : laid.body.value( "violations", nlohmann::json::array() ) )
                                 {
-                                    miss |= p0[k] < lo[k] || p0[k] > hi[k];
-                                    continue;
+                                    if( seen.size() < 6 )
+                                        seen.push_back( v );
                                 }
 
-                                double e = ( lo[k] - p0[k] ) / dd[k], l = ( hi[k] - p0[k] ) / dd[k];
-
-                                if( e > l )
-                                    std::swap( e, l );
-
-                                t0 = std::max( t0, e );
-                                t1 = std::min( t1, l );
+                                tries.back()["refused"] = why;
+                                tries.back()["refused_violations"] = seen;
                             }
 
-                            if( !miss && t0 < t1 )
-                                inside.emplace_back( t0, t1 );
+                            break;
                         }
 
-                        std::sort( inside.begin(), inside.end() );
-                        auto at = [&]( double aT ) { return VECTOR2I( KiROUND( a.x + d.x * aT ), KiROUND( a.y + d.y * aT ) ); };
-                        std::vector<std::pair<VECTOR2I, VECTOR2I>> pieces;
-                        double from = 0;
-
-                        // a box meeting its width only takes nothing: the whole track stays
-                        for( const auto& [t0, t1] : inside )
+                        for( const nlohmann::json& u : laid.body.value( "uuids", nlohmann::json::array() ) )
                         {
-                            if( t0 > from )
-                                pieces.emplace_back( from == 0 ? t->GetStart() : at( from ), at( t0 ) );
-
-                            from = std::max( from, t1 );
+                            laidNow.emplace_back( wxString::FromUTF8( u.get<std::string>() ) );
+                            added.push_back( laidNow.back() );
                         }
-
-                        if( inside.empty() )
-                            pieces.emplace_back( t->GetStart(), t->GetEnd() );
-                        else if( from < 1 )
-                            pieces.emplace_back( at( from ), t->GetEnd() );
-
-                        for( const auto& [s, e] : pieces )
-                        {
-                            if( s == e )
-                                continue;
-
-                            PCB_TRACK* piece = static_cast<PCB_TRACK*>( t->Duplicate( IGNORE_PARENT_GROUP ) );
-                            piece->SetStart( s );
-                            piece->SetEnd( e );
-                            cut.Add( piece );
-                            added.push_back( piece->m_Uuid );
-                        }
-                    }
-
-                    cut.Remove( t );
-                }
-
-                cut.Push( _( "Repair window taken up (API)" ) );
-                board->BuildConnectivity();
-            }
-
-            nlohmann::json region = nlohmann::json::array();
-            BOX2I          bounds = boxes[0];
-
-            for( const BOX2I& b : boxes )
-            {
-                region.push_back( { toMm( b.GetLeft() ), toMm( b.GetTop() ), toMm( b.GetRight() ), toMm( b.GetBottom() ) } );
-                bounds.Merge( b );
-            }
-            std::set<int>   solving = nets, held;
-            KOPENAPI_RESULT answer = KOPENAPI_RESULT::Error( 500, "not run" );
-            bool            solved = false;
-            std::string     why;
-            nlohmann::json  tries = nlohmann::json::array();
-
-            nlohmann::json  layerNames = nlohmann::json::array();
-
-            for( PCB_LAYER_ID l : layers )
-                layerNames.push_back( str( board->GetLayerName( l ) ) );
-
-            // claim slack 0 first (more converges; the guard judges the laid paths), the default slack
-            // (paths that keep the clearances as solved) when the guard refuses one
-            auto solve = [&]( bool aSlack, const char* aWidth, const char* aAlign ) -> bool
-            {
-            solved = false;
-
-            for( int round = 0; round < 4 && !solved; ++round )
-            {
-                nlohmann::json names = nlohmann::json::array();
-
-                for( int n : solving )
-                    names.push_back( netName( n ) );
-
-                nlohmann::json args = { { "nets", names },
-                                        { "region", region },
-                                        { "layers", layerNames },
-                                        { "vias", viasAllowed },
-                                        { "cell_mm", aArgs.value( "repair_cell_mm", 0.025 ) },
-                                        { "rounds", aArgs.value( "repair_rounds", 80 ) },
-                                        { "max_work_m", aArgs.value( "repair_max_work_m", 2000.0 ) },
-                                        { "cuts", false },
-                                        { "width", aWidth },
-                                        { "grid_align", aAlign },
-                                        { "zones_yield", zoneMode == "refill" } };
-
-                if( !aSlack )
-                    args["claim_slack_mm"] = 0.0;
-
-                answer = joint->handler( aCtx, args );
-
-                if( answer.status >= 400 )
-                {
-                    why = "the joint oracle: " + answer.body.value( "error", answer.body.dump() );
-                    break;
-                }
-
-                solved = answer.body.value( "converged", false );
-                std::set<int> back;
-                bool          shut = false;
-                nlohmann::json unjoined = nlohmann::json::array(), sharing = nlohmann::json::array();
-
-                nlohmann::json blind = nlohmann::json::array();
-
-                for( const nlohmann::json& n : answer.body.value( "result", nlohmann::json::array() ) )
-                {
-                    for( const nlohmann::json& end : n.value( "islands_without_cells", nlohmann::json::array() ) )
-                        blind.push_back( end );
-
-                    if( !n.value( "joined", false ) )
-                        unjoined.push_back( n.value( "net", std::string() ) );
-                    else if( n.value( "cells_shared", 0 ) > 0 )
-                        sharing.push_back( n.value( "net", std::string() ) );
-                }
-
-                tries.push_back( { { "nets", solving.size() }, { "unjoined", unjoined }, { "sharing", sharing },
-                                   { "ends_without_cells", blind }, { "converged", solved }, { "slack", aSlack }, { "width", aWidth }, { "grid_align", aAlign } } );
-
-                if( !solved )
-                {
-                    nlohmann::json hot = nlohmann::json::array();
-
-                    for( const nlohmann::json& h : answer.body.value( "hot", nlohmann::json::array() ) )
-                    {
-                        if( hot.size() < 4 )
-                            hot.push_back( h );
-                    }
-
-                    tries.back()["hot"] = hot;
-                }
-
-                for( const nlohmann::json& n : answer.body.value( "result", nlohmann::json::array() ) )
-                {
-                    NETINFO_ITEM* info = KopenapiFindNet( board, n.value( "net", std::string() ) );
-
-                    if( !info || n.value( "joined", false ) || n.value( "cells_shared", 0 ) > 0 )
-                        continue;
-
-                    solved = false;
-
-                    if( info->GetNetCode() == netCode )
-                        shut = true;
-                    else
-                        back.insert( info->GetNetCode() );
-                }
-
-                if( solved )
-                    break;
-
-                if( shut || back.empty() )
-                {
-                    why = shut ? "the joint oracle joins it in no way with the window's copper taken up"
-                               : "the window's nets do not converge (they still share room)";
-                    break;
-                }
-
-                // nets the oracle cannot join again (its pessimistic grid shuts a way they had) keep theirs
-                putBack( back );
-
-                for( int n : back )
-                {
-                    solving.erase( n );
-                    held.insert( n );
-                }
-            }
-
-            return solved;
-            };
-
-            // the converged paths laid through the guard
-            std::vector<KIID> laidNow;
-            bool              refused = false;
-
-            auto layAll = [&]() -> bool
-            {
-            bool ok = true;
-
-            for( const nlohmann::json& n : answer.body.value( "result", nlohmann::json::array() ) )
-            {
-                for( const nlohmann::json& path : n.value( "paths", nlohmann::json::array() ) )
-                {
-                    if( !ok || path.size() < 2 )
-                        continue;
-
-                    std::string    layer = path[0].value( "layer", std::string() );
-                    nlohmann::json points = nlohmann::json::array( { path[0]["at"] } );
-
-                    for( size_t k = 1; k < path.size(); ++k )
-                    {
-                        const std::string at = path[k].value( "layer", std::string() );
-
-                        if( at != layer )
-                        {
-                            points.push_back( { { "at", path[k]["at"] }, { "via", at } } );
-                            layer = at;
-                        }
-                        else if( path[k]["at"] != path[k - 1]["at"] )
-                        {
-                            points.push_back( path[k]["at"] );
-                        }
-                    }
-
-                    for( const nlohmann::json& p : path )
-                    {
-                        const PCB_LAYER_ID l = board->GetLayerID( wxString::FromUTF8( p.value( "layer", std::string() ) ) );
-
-                        if( std::find( layers.begin(), layers.end(), l ) == layers.end() )
-                            ok = false, why = "a path runs on a layer this call does not route on";
                     }
 
                     if( !ok )
                         break;
+                }
 
-                    // at the width the oracle solved the window for: its claims then hold for the laid copper
-                    nlohmann::json args = { { "net", n["net"] }, { "layer", path[0]["layer"] }, { "points", points },
-                                            { "width_mm", n["width_mm"] }, { "zones", zoneMode == "refill" ? "defer" : "keep" } };
-                    KOPENAPI_RESULT laid = lay->handler( aCtx, args );
+                return ok;
+                };
 
-                    if( laid.status != 200 )
+                // at the rules' preferred width first; a window that does not fit at it at the minimum width; a
+                // solution the guard refuses solved again on cells on the tight pins (a jog to a cell centre takes
+                // from a neighbour's clearance), then with the default claim slack
+                bool ok = false, wasRefused = false;
+
+                struct TRY
+                {
+                    bool        slack;
+                    const char* width;
+                    const char* align;
+                    bool        afterRefusal;
+                };
+
+                for( const TRY& t : { TRY{ false, "opt", "board", false }, TRY{ false, "min", "board", false },
+                                      TRY{ false, "min", "pads", true }, TRY{ true, "min", "board", true } } )
+                {
+                    const bool slack = t.slack;
+
+                    wasRefused |= refused;
+
+                    if( t.afterRefusal && !wasRefused )
+                        break;
+
+                    if( refused )
                     {
-                        ok = false;
-                        refused = true;
-                        why = "the guard refuses a path of " + n.value( "net", std::string() ) + ": "
-                              + laid.body.value( "error", nlohmann::json::object() ).value( "message", laid.body.dump().substr( 0, 200 ) );
+                        BOARD_COMMIT undo( context->GetToolManager() );
 
-                        if( !tries.empty() )
+                        for( const KIID& id : laidNow )
                         {
-                            nlohmann::json seen = nlohmann::json::array();
-
-                            for( const nlohmann::json& v : laid.body.value( "violations", nlohmann::json::array() ) )
-                            {
-                                if( seen.size() < 6 )
-                                    seen.push_back( v );
-                            }
-
-                            tries.back()["refused"] = why;
-                            tries.back()["refused_violations"] = seen;
+                            if( BOARD_ITEM* item = board->ResolveItem( id, true ) )
+                                undo.Remove( item );
                         }
 
+                        undo.Push( _( "Repair paths taken out (API)" ) );
+                        board->BuildConnectivity();
+                        laidNow.clear();
+                        refused = false;
+                    }
+
+                    ok = solve( slack, t.width, t.align ) && layAll();
+
+                    if( ok || answer.status >= 400 )
+                        break;
+                }
+
+                // copper the new paths no longer use (a cut piece, what hung on it) goes
+                nlohmann::json swept = nlohmann::json::object();
+                // a round that leaves a net with more open connections (the tie rule of the dangling test
+                // on short pieces) is undone for that net, and its sweep stops
+                std::set<int> sweepDone;
+
+                for( bool again = ok; again; )
+                {
+                    again = false;
+                    board->BuildConnectivity();
+                    std::shared_ptr<CONNECTIVITY_DATA> now = board->GetConnectivity();
+                    now->RecalculateRatsnest();
+                    BOARD_COMMIT                       sweep( context->GetToolManager() );
+                    std::map<int, std::vector<std::unique_ptr<PCB_TRACK>>> taken;
+                    std::map<int, size_t>                                  openThen;
+
+                    for( PCB_TRACK* t : board->Tracks() )
+                    {
+                        const int n = t->GetNetCode();
+
+                        if( nets.count( n ) && !held.count( n ) && !sweepDone.count( n ) && !t->IsLocked() && !danglingBefore.count( t->m_Uuid )
+                            && now->TestTrackEndpointDangling( t, true ) )
+                        {
+                            if( !openThen.count( n ) )
+                                openThen[n] = openOf( n );
+
+                            taken[n].emplace_back( static_cast<PCB_TRACK*>( t->Clone() ) );
+                            sweep.Remove( t );
+                            swept[netName( n )].push_back(
+                                    { toMm( t->GetStart().x ), toMm( t->GetStart().y ), toMm( t->GetEnd().x ), toMm( t->GetEnd().y ),
+                                      std::find( laidNow.begin(), laidNow.end(), t->m_Uuid ) != laidNow.end() } );
+                            again = true;
+                        }
+                    }
+
+                    if( !again )
+                    {
+                        sweep.Revert();
                         break;
                     }
 
-                    for( const nlohmann::json& u : laid.body.value( "uuids", nlohmann::json::array() ) )
-                    {
-                        laidNow.emplace_back( wxString::FromUTF8( u.get<std::string>() ) );
-                        added.push_back( laidNow.back() );
-                    }
-                }
-
-                if( !ok )
-                    break;
-            }
-
-            return ok;
-            };
-
-            // at the rules' preferred width first; a window that does not fit at it at the minimum width; a
-            // solution the guard refuses solved again on cells on the tight pins (a jog to a cell centre takes
-            // from a neighbour's clearance), then with the default claim slack
-            bool ok = false, wasRefused = false;
-
-            struct TRY
-            {
-                bool        slack;
-                const char* width;
-                const char* align;
-                bool        afterRefusal;
-            };
-
-            for( const TRY& t : { TRY{ false, "opt", "board", false }, TRY{ false, "min", "board", false },
-                                  TRY{ false, "min", "pads", true }, TRY{ true, "min", "board", true } } )
-            {
-                const bool slack = t.slack;
-
-                wasRefused |= refused;
-
-                if( t.afterRefusal && !wasRefused )
-                    break;
-
-                if( refused )
-                {
-                    BOARD_COMMIT undo( context->GetToolManager() );
-
-                    for( const KIID& id : laidNow )
-                    {
-                        if( BOARD_ITEM* item = board->ResolveItem( id, true ) )
-                            undo.Remove( item );
-                    }
-
-                    undo.Push( _( "Repair paths taken out (API)" ) );
+                    sweep.Push( _( "Remove dangling copper (API)" ) );
                     board->BuildConnectivity();
-                    laidNow.clear();
-                    refused = false;
+                    board->GetConnectivity()->RecalculateRatsnest();
+                    BOARD_COMMIT undo( context->GetToolManager() );
+                    bool         undone = false;
+
+                    for( auto& [n, items] : taken )
+                    {
+                        if( openOf( n ) <= openThen[n] )
+                            continue;
+
+                        for( std::unique_ptr<PCB_TRACK>& t : items )
+                            undo.Add( t.release() );
+
+                        sweepDone.insert( n );
+                        swept[netName( n )].push_back( "the round put back: it opened a connection" );
+                        undone = true;
+                    }
+
+                    if( undone )
+                        undo.Push( _( "Remove dangling copper undone (API)" ) );
+                    else
+                        undo.Revert();
                 }
 
-                ok = solve( slack, t.width, t.align ) && layAll();
-
-                if( ok || answer.status >= 400 )
-                    break;
-            }
-
-            // copper the new paths no longer use (a cut piece, what hung on it) goes
-            nlohmann::json swept = nlohmann::json::object();
-            // a round that leaves a net with more open connections (the tie rule of the dangling test
-            // on short pieces) is undone for that net, and its sweep stops
-            std::set<int> sweepDone;
-
-            for( bool again = ok; again; )
-            {
-                again = false;
-                board->BuildConnectivity();
-                std::shared_ptr<CONNECTIVITY_DATA> now = board->GetConnectivity();
-                now->RecalculateRatsnest();
-                BOARD_COMMIT                       sweep( context->GetToolManager() );
-                std::map<int, std::vector<std::unique_ptr<PCB_TRACK>>> taken;
-                std::map<int, size_t>                                  openThen;
-
-                for( PCB_TRACK* t : board->Tracks() )
+                if( ok )
                 {
-                    const int n = t->GetNetCode();
+                    board->BuildConnectivity();
+                    board->GetConnectivity()->RecalculateRatsnest();
+                    const auto joined = board->GetConnectivity()->GetConnectedItems( job.from );
+                    const bool ends = std::find( joined.begin(), joined.end(), job.to ) != joined.end();
+                    const size_t openNow = openOf( netCode );
+                    ok = ends && openNow < openBefore[netCode];
 
-                    if( nets.count( n ) && !held.count( n ) && !sweepDone.count( n ) && !t->IsLocked() && !danglingBefore.count( t->m_Uuid )
-                        && now->TestTrackEndpointDangling( t, true ) )
+                    if( !ok )
                     {
-                        if( !openThen.count( n ) )
-                            openThen[n] = openOf( n );
+                        why = ends ? "laid, the ends joined but the net has " + std::to_string( openNow ) + " open connections, "
+                                             + std::to_string( openBefore[netCode] ) + " before"
+                                   : "laid, the connection is still open";
+                    }
 
-                        taken[n].emplace_back( static_cast<PCB_TRACK*>( t->Clone() ) );
-                        sweep.Remove( t );
-                        swept[netName( n )].push_back(
-                                { toMm( t->GetStart().x ), toMm( t->GetStart().y ), toMm( t->GetEnd().x ), toMm( t->GetEnd().y ),
-                                  std::find( laidNow.begin(), laidNow.end(), t->m_Uuid ) != laidNow.end() } );
-                        again = true;
+                    for( int n : nets )
+                    {
+                        if( ok && n != netCode && openOf( n ) > openBefore[n] )
+                        {
+                            ok = false, why = "laid, " + netName( n ) + " has more open connections";
+
+                            if( !tries.empty() )
+                                tries.back()["open"] = { { "before", edgesBefore[n] }, { "after", edgesOf( n ) }, { "swept", swept } };
+                        }
+                    }
+
+                    // the connection and those of the window's nets laid before keep within the quality limits
+                    for( size_t k = 0; ok && qualityGate && k < jobs.size(); ++k )
+                    {
+                        if( ( k != index && !done[k] ) || jobs[k].trunk || !nets.count( jobs[k].from ? jobs[k].from->GetNetCode() : -1 ) )
+                            continue;
+
+                        COPPER_PATH       path;
+                        const std::string fault = qualityFault( k, path );
+
+                        if( !fault.empty() )
+                        {
+                            ok = false;
+                            why = "laid, " + ( k == index ? std::string( "the connection" ) : jobs[k].net ) + " " + fault;
+                            qualityRefused++;
+                        }
+                        else if( k == index && path.joined )
+                        {
+                            row["way_length_mm"] = std::round( pcbIUScale.IUTomm( path.length ) * 1000.0 ) / 1000.0;
+                            row["way_vias"] = path.vias;
+                        }
                     }
                 }
 
-                if( !again )
+                nlohmann::json note = { { "net", job.net },
+                                        { "window_mm", { toMm( bounds.GetLeft() ), toMm( bounds.GetTop() ), toMm( bounds.GetRight() ), toMm( bounds.GetBottom() ) } },
+                                        { "margin_mm", toMm( usedMargin ) }, { "corridor", corridor }, { "boxes", boxes.size() },
+                                        { "nets", nets.size() }, { "held", held.size() },
+                                        { "tries", tries } };
+
+                if( answer.status < 400 )
                 {
-                    sweep.Revert();
-                    break;
+                    const nlohmann::json& rounds = answer.body.value( "rounds", nlohmann::json::array() );
+                    note["rounds"] = rounds.empty() ? 0 : rounds.back().value( "round", 0 ) + 1;
                 }
-
-                sweep.Push( _( "Remove dangling copper (API)" ) );
-                board->BuildConnectivity();
-                board->GetConnectivity()->RecalculateRatsnest();
-                BOARD_COMMIT undo( context->GetToolManager() );
-                bool         undone = false;
-
-                for( auto& [n, items] : taken )
-                {
-                    if( openOf( n ) <= openThen[n] )
-                        continue;
-
-                    for( std::unique_ptr<PCB_TRACK>& t : items )
-                        undo.Add( t.release() );
-
-                    sweepDone.insert( n );
-                    swept[netName( n )].push_back( "the round put back: it opened a connection" );
-                    undone = true;
-                }
-
-                if( undone )
-                    undo.Push( _( "Remove dangling copper undone (API)" ) );
-                else
-                    undo.Revert();
-            }
-
-            if( ok )
-            {
-                board->BuildConnectivity();
-                board->GetConnectivity()->RecalculateRatsnest();
-                const auto joined = board->GetConnectivity()->GetConnectedItems( job.from );
-                const bool ends = std::find( joined.begin(), joined.end(), job.to ) != joined.end();
-                const size_t openNow = openOf( netCode );
-                ok = ends && openNow < openBefore[netCode];
 
                 if( !ok )
                 {
-                    why = ends ? "laid, the ends joined but the net has " + std::to_string( openNow ) + " open connections, "
-                                         + std::to_string( openBefore[netCode] ) + " before"
-                               : "laid, the connection is still open";
+
+                    putBack( nets );
+                    note["kept"] = false;
+                    note["reason"] = why;
+                    row["repair"] = why;
+                    row["repair_window"] = note;
+                    repairNotes.push_back( note );
+                    continue;
                 }
 
-                for( int n : nets )
-                {
-                    if( ok && n != netCode && openOf( n ) > openBefore[n] )
-                    {
-                        ok = false, why = "laid, " + netName( n ) + " has more open connections";
+                repairKept++;
+                boardVersion++;
+                changedAt.push_back( bounds );
+                done[index] = true;
+                row["routed"] = true;
+                row["retried"] = true;
+                row["engine"] = "repair";
+                row["repair_nets_moved"] = solving.size() - 1;
 
-                        if( !tries.empty() )
-                            tries.back()["open"] = { { "before", edgesBefore[n] }, { "after", edgesOf( n ) }, { "swept", swept } };
-                    }
-                }
-            }
+                for( const char* key : { "reason", "violations", "stopped_at_mm", "blocked_by", "blocked_end", "budget", "boxed_in", "repair" } )
+                    row.erase( key );
 
-            nlohmann::json note = { { "net", job.net },
-                                    { "window_mm", { toMm( bounds.GetLeft() ), toMm( bounds.GetTop() ), toMm( bounds.GetRight() ), toMm( bounds.GetBottom() ) } },
-                                    { "margin_mm", toMm( usedMargin ) }, { "corridor", corridor }, { "boxes", boxes.size() },
-                                    { "nets", nets.size() }, { "held", held.size() },
-                                    { "tries", tries } };
-
-            if( answer.status < 400 )
-            {
-                const nlohmann::json& rounds = answer.body.value( "rounds", nlohmann::json::array() );
-                note["rounds"] = rounds.empty() ? 0 : rounds.back().value( "round", 0 ) + 1;
-            }
-
-            if( !ok )
-            {
-
-                putBack( nets );
-                note["kept"] = false;
-                note["reason"] = why;
-                row["repair"] = why;
+                note["kept"] = true;
                 row["repair_window"] = note;
                 repairNotes.push_back( note );
-                continue;
             }
-
-            repairKept++;
-            boardVersion++;
-            done[index] = true;
-            row["routed"] = true;
-            row["retried"] = true;
-            row["engine"] = "repair";
-            row["repair_nets_moved"] = solving.size() - 1;
-
-            for( const char* key : { "reason", "violations", "stopped_at_mm", "blocked_by", "blocked_end", "budget", "boxed_in", "repair" } )
-                row.erase( key );
-
-            note["kept"] = true;
-            row["repair_window"] = note;
-            repairNotes.push_back( note );
         }
     }
+
+    gateLaid();
 
     // a plateau that ran out with the pass's last turns (skipped ones try nothing) still counts
     plateauCheck( clockNow() );
@@ -18576,6 +18919,14 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     const auto joined = board->GetConnectivity()->GetConnectedItems( a );
                     ok = std::find( joined.begin(), joined.end(), b ) != joined.end();
                 }
+            }
+
+            // fewer vias bought with a detour over the quality limits is no clean-up
+            if( ok && qualityGate )
+            {
+                board->GetConnectivity()->RecalculateRatsnest();   // the item links copperPath reads
+                COPPER_PATH way;
+                ok = qualityFault( c.index, way ).empty();
             }
 
             if( ok )
@@ -18987,7 +19338,11 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                               { "rip_up", { { "tried", rippedTried }, { "won", rippedOk }, { "scope", ripScope },
                                             { "earlier_routes_movable", foreignJobs },
                                             { "earlier_routes_rerouted", foreignMoved } } },
-                              { "repair", { { "tried", repairTried }, { "kept", repairKept }, { "windows", repairNotes } } },
+                              { "repair", { { "tried", repairTried }, { "kept", repairKept }, { "passes", repairPass }, { "windows", repairNotes } } },
+                              { "quality", { { "gate", qualityGate }, { "max_vias", qualityMaxVias }, { "max_detour", qualityMaxDetour },
+                                             { "detour_slack_mm", pcbIUScale.IUTomm( qualitySlack ) }, { "refused", qualityRefused },
+                                             { "relaid", std::count_if( results.begin(), results.end(), []( const nlohmann::json& r ) { return r.contains( "quality_refused" ); } ) },
+                                             { "kept_over", std::count_if( results.begin(), results.end(), []( const nlohmann::json& r ) { return r.contains( "quality" ) && r.value( "routed", false ); } ) } } },
                               { "clean_up", { { "tried", cleanTried }, { "skipped", cleanSkipped }, { "kept", cleanKept }, { "vias_removed", viasRemoved }, { "via_ways", viaWays }, { "vias_added", viasAdded },
                                               { "shortened_mm", std::round( pcbIUScale.IUTomm( shortenedIU ) * 1000.0 ) / 1000.0 } } },
                               { "via_cost_mm", std::round( viaCostMm * 1000.0 ) / 1000.0 },
@@ -21923,6 +22278,13 @@ public:
 
     const std::vector<PAD*>& Pads() const { return m_pads; }
 
+    const std::set<const BOARD_CONNECTED_ITEM*>& Next( const BOARD_CONNECTED_ITEM* aItem ) const
+    {
+        static const std::set<const BOARD_CONNECTED_ITEM*> none;
+        auto it = m_next.find( aItem );
+        return it == m_next.end() ? none : it->second;
+    }
+
     /// @brief Component id of every item when aGone are taken out (gone items get -1)
     std::map<const BOARD_CONNECTED_ITEM*, int> Components( const std::set<const BOARD_CONNECTED_ITEM*>& aGone ) const
     {
@@ -21990,7 +22352,10 @@ public:
     }
 
     /// @brief Do the pads other than aSkip stay joined as they are when aGone are taken out
-    bool OthersKeepJoined( const std::set<const BOARD_CONNECTED_ITEM*>& aGone, const std::set<const PAD*>& aSkip ) const
+    /// aStayOne: with two pads in aSkip, the pads with them before stay with one of them at least (taken
+    /// up, a connection between them parts its two ends only, it cuts nothing off both)
+    bool OthersKeepJoined( const std::set<const BOARD_CONNECTED_ITEM*>& aGone, const std::set<const PAD*>& aSkip,
+                           bool aStayOne = false ) const
     {
         const std::map<const BOARD_CONNECTED_ITEM*, int> before = Components( {} );
         const std::map<const BOARD_CONNECTED_ITEM*, int> after = Components( aGone );
@@ -22009,6 +22374,25 @@ public:
                 return false;
         }
 
+        if( aStayOne && aSkip.size() == 2 )
+        {
+            std::map<int, bool> stays;   ///< component before (of a skipped pad) -> its others still with one
+
+            for( const PAD* pad : aSkip )
+            {
+                const int b = before.at( pad );
+
+                if( auto it = mapped.find( b ); it != mapped.end() )
+                    stays[b] = stays[b] || it->second == after.at( pad );
+            }
+
+            for( const auto& [component, stay] : stays )
+            {
+                if( !stay )
+                    return false;
+            }
+        }
+
         return true;
     }
 
@@ -22016,6 +22400,129 @@ private:
     std::map<const BOARD_CONNECTED_ITEM*, std::set<const BOARD_CONNECTED_ITEM*>> m_next;
     std::vector<PAD*>                                                          m_pads;
 };
+
+
+namespace
+{
+/// @brief The shortest way (length along the tracks, then vias) through the net's copper from aFrom to aTo:
+/// pads, tracks, vias and zones touching; joined false when there is none
+COPPER_PATH copperPath( BOARD* aBoard, const BOARD_CONNECTED_ITEM* aFrom, const BOARD_CONNECTED_ITEM* aTo )
+{
+    COPPER_PATH                                          out;
+    const NET_COPPER_GRAPH                               graph( aBoard, aFrom->GetNetCode() );
+    std::vector<const BOARD_CONNECTED_ITEM*>             node{ aFrom };
+    std::map<const BOARD_CONNECTED_ITEM*, size_t>        id{ { aFrom, 0 } };
+    std::vector<std::pair<double, int>>                  best{ { 0.0, 0 } };
+    std::vector<size_t>                                  parent{ SIZE_MAX };
+    using OPEN = std::tuple<double, int, size_t>;
+    std::priority_queue<OPEN, std::vector<OPEN>, std::greater<OPEN>> open;
+
+    open.emplace( 0.0, 0, 0 );
+
+    while( !open.empty() )
+    {
+        const auto [length, vias, at] = open.top();
+        open.pop();
+
+        if( std::make_pair( length, vias ) > best[at] )
+            continue;
+
+        if( node[at] == aTo )
+        {
+            out.joined = true;
+            out.length = length;
+            out.vias = vias;
+
+            size_t legEnd = at;
+
+            for( size_t i = parent[at]; i != SIZE_MAX; i = parent[i] )
+            {
+                if( i == 0 || node[i]->Type() == PCB_PAD_T )
+                {
+                    out.legs.push_back( { node[i], node[legEnd], best[legEnd].first - best[i].first,
+                                          best[legEnd].second - best[i].second } );
+                    legEnd = i;
+                }
+                else if( node[i]->Type() != PCB_ZONE_T )
+                {
+                    out.items.push_back( node[i]->m_Uuid );
+                }
+            }
+
+            std::reverse( out.legs.begin(), out.legs.end() );
+            return out;
+        }
+
+        for( const BOARD_CONNECTED_ITEM* next : graph.Next( node[at] ) )
+        {
+            double l = length;
+            int    v = vias;
+
+            if( next->Type() == PCB_TRACE_T || next->Type() == PCB_ARC_T )
+                l += static_cast<const PCB_TRACK*>( next )->GetLength();
+            else if( next->Type() == PCB_VIA_T )
+                v++;
+
+            auto [it, fresh] = id.emplace( next, node.size() );
+
+            if( fresh )
+            {
+                node.push_back( next );
+                best.emplace_back( l, v );
+                parent.push_back( at );
+            }
+            else if( std::make_pair( l, v ) < best[it->second] )
+            {
+                best[it->second] = { l, v };
+                parent[it->second] = at;
+            }
+            else
+            {
+                continue;
+            }
+
+            open.emplace( l, v, it->second );
+        }
+    }
+
+    return out;
+}
+
+
+/// @brief The tracks and vias of aPath no other pad of the net needs (taking them up leaves the rest joined
+/// as it is)
+std::vector<KIID> copperOnlyFor( BOARD* aBoard, const COPPER_PATH& aPath, const BOARD_CONNECTED_ITEM* aFrom,
+                                 const BOARD_CONNECTED_ITEM* aTo )
+{
+    const NET_COPPER_GRAPH                graph( aBoard, aFrom->GetNetCode() );
+    std::set<const PAD*>                  ends;
+    std::set<const BOARD_CONNECTED_ITEM*> gone;
+    std::vector<KIID>                     out;
+
+    for( const BOARD_CONNECTED_ITEM* end : { aFrom, aTo } )
+    {
+        if( end->Type() == PCB_PAD_T )
+            ends.insert( static_cast<const PAD*>( end ) );
+    }
+
+    for( const KIID& uuid : aPath.items )
+    {
+        const BOARD_CONNECTED_ITEM* item = dynamic_cast<BOARD_CONNECTED_ITEM*>( aBoard->ResolveItem( uuid, true ) );
+
+        if( !item )
+            continue;
+
+        gone.insert( item );
+
+        if( graph.OthersKeepJoined( gone, ends, true ) )
+            out.push_back( uuid );
+        else
+            gone.erase( item );
+    }
+
+    return out;
+}
+}
 
 
 static KOPENAPI_RESULT h_pcb_tracks_delete( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
@@ -26336,8 +26843,8 @@ KOPENAPI_REGISTER( "pcb_route",
                         "variants":{"type":"integer","default":0,"description":"grid: how many of the built-in variants (pcb_route_strategies) run in parallel; 0 one per two cores, as many as half the available memory holds (grid.lane_mb, grid.lanes_memory_allows)"},
                         "plane_layers":{"type":"boolean","default":false,"description":"route on plane layers too (type power in the stack-up, or an inner layer more than half of which one net's pours cover): skipped by default, a track would cut the plane; the answer lists plane_layers_skipped"},
                         "under_parts":{"type":"string","enum":["allow","avoid"],"default":"allow","description":"avoid: no track or via of this call (grid and pns) inside the ring of pads of a quad package (QFP / QFN / LGA, pads on four sides) on its side - tracks there can wall its other pins in (blocked_by names them); with an exposed pad the ring between the pad rows and the exposed pad is kept out (the exposed pad and its clearance stay open); BGAs stay open; the answer lists kept_out_under. Costs routes on a crowded board (TC-13: 77 -> 70 of 81)"},
-                        "repair":{"type":"boolean","default":true,"description":"a connection still open after the oracle's pass is solved again with its neighbours: in a window round its ends (repair_margin_mm, default 3) the movable copper (this call's; any unlocked with rip_up_scope unlocked; never locked, a pair laid coupled or a zone net's) is taken up, cut at the window's edge, and pcb_route_oracle_joint solves those nets together (repair_cell_mm 0.025, repair_rounds 80, repair_max_work_m 2000, claim slack 0; a window of more than repair_max_nets 60 nets narrows to 2/3, 1/2, 1/3 of the margin, then becomes a corridor of 0.5 mm tiles along a guide path the oracle finds with the movable copper no obstacle and round the ends, narrowing the same way; row repair_window margin_mm, corridor, boxes; not tried when still over); a net it cannot join again gets its copper back and the rest is solved round it; the converged paths are laid through the guard (at the rules' width, else the oracle's), solved again at the default claim slack when the guard refuses one, copper they leave dangling goes. Kept only when the connection joins and no net of the window has more open connections, else all goes back. Row engine repair, repair_nets_moved; or repair (why not); answer repair {tried, kept, windows[]}; at most repair_max windows (50); it writes, so a grid dry run has none"},
-                        "repair_margin_mm":{"type":"number","default":3},"repair_cell_mm":{"type":"number","default":0.025},"repair_rounds":{"type":"integer","default":80},"repair_max_nets":{"type":"integer","default":60},"repair_max_work_m":{"type":"number","default":2000},"repair_max":{"type":"integer","default":50},
+                        "repair":{"type":"boolean","default":true,"description":"a connection still open after the oracle's pass is solved again with its neighbours: in a window round its ends (repair_margin_mm, default 3) the movable copper (this call's; any unlocked with rip_up_scope unlocked; never locked, a pair laid coupled or a zone net's) is taken up, cut at the window's edge, and pcb_route_oracle_joint solves those nets together (repair_cell_mm 0.025, repair_rounds 80, repair_max_work_m 2000, claim slack 0; a window of more than repair_max_nets 60 nets narrows to 2/3, 1/2, 1/3 of the margin, then becomes a corridor of 0.5 mm tiles along a guide path the oracle finds with the movable copper no obstacle and round the ends, narrowing the same way; row repair_window margin_mm, corridor, boxes; not tried when still over); a net it cannot join again gets its copper back and the rest is solved round it; the converged paths are laid through the guard (at the rules' width, else the oracle's), solved again at the default claim slack when the guard refuses one, copper they leave dangling goes. Kept only when the connection joins and no net of the window has more open connections, else all goes back. Row engine repair, repair_nets_moved; or repair (why not); answer repair {tried, kept, passes, windows[]}; at most repair_max windows (50); it writes, so a grid dry run has none"},
+                        "repair_margin_mm":{"type":"number","default":3},"repair_cell_mm":{"type":"number","default":0.025},"repair_rounds":{"type":"integer","default":80},"repair_max_nets":{"type":"integer","default":60},"repair_max_work_m":{"type":"number","default":2000},"repair_max":{"type":"integer","default":50},"quality_gate":{"type":"boolean","default":true,"description":"a connection laid by any engine (not a differential pair's) whose way through its net's copper has more than quality_max_vias vias or is longer than quality_max_detour times the straight distance between its ends plus quality_detour_slack_mm (a way through other pads of the net judged leg by leg between them) is taken up again (the copper no other pad needs) and stays open: row quality (why), reason, quality_engine; the oracle's pass and the repair refuse such a way before keeping it (a repair also when it makes a laid connection of its window's nets so); every routed row has way_length_mm, way_vias; a row laid again within the limits after a refusal keeps the refusal as quality_refused; the grid search steps only where a leg can stay within the limits and looks once in a window as wide as that bound when its path runs through room another net holds; answer quality {refused, relaid, kept_over: laid over the limits because the way is other pads' too}"},"quality_max_vias":{"type":"integer","default":4},"quality_max_detour":{"type":"number","default":2},"quality_detour_slack_mm":{"type":"number","default":5},"repair_passes":{"type":"integer","default":3,"description":"the oracle's pass and the repair run again while a repair was kept (the copper it moved may free a connection given up before), at most this many times; a window is tried again only when a kept repair's window or a route the oracle's pass laid since its last try touches it"},
                         "oracle_pass":{"type":"boolean","default":true,"description":"a connection still open after every pass, the grid engine's too (not a differential pair's nets) gets a last try along the path pcb_route_oracle proves at the narrowest track the rules allow the net at either end (the class width with neck_down off): smoothed to lines at 0/45/90 degrees where the guard lets them, laid by the router through those corners and widened back as the narrowest try is (profile.pass oracle); the oracle's path has the fewest vias, on the call's layers, none in a chip's ring of pins (as the plan). The row says engine oracle when it routes; oracle_verdict (routable, unknown, unroutable) and oracle_reason when not; oracle_args, the arguments it asked pcb_route_oracle with; oracle_refused, why the guard refused the path's line on from where it stopped (walls_way_out_of a pad, or the guard's violations)"},
                         "oracle_exact":{"type":"boolean","default":false,"description":"the oracle's pass lays its smoothed path as it is (tracks through its corners, a through via at each layer change), not through the router first; the router's line is laid that way anyway when the guard rejects it"},
                         "oracle_via_cost_mm":{"type":"number","minimum":0,"default":2,"description":"the oracle's pass asks for the path of the least length plus this per via"},

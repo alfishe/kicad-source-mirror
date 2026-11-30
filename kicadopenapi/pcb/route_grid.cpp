@@ -69,6 +69,9 @@ constexpr int    GUIDE_SPAN = 4;
 // a search toward more ends than this finds the nearest through buckets of cells
 constexpr size_t END_BUCKETS_FROM = 256;
 
+// more legs than this to bound a search by (an end left x a pad of the tree): unbounded
+constexpr size_t BOUND_FOCI_MAX = 64;
+
 // the guides one variant keeps (recomputed when dropped: the same values)
 constexpr size_t GUIDE_CACHE_BYTES = 128u << 20;
 
@@ -3365,6 +3368,15 @@ private:
             for( size_t k = 1; detour && end >= 0 && k < aPath.size() && !through; ++k )
                 through = aPath[k] % cells == aPath[k - 1] % cells;
 
+            // a path through room another net holds may only be the window's: the way round it within the
+            // quality bound is looked for once, the window as wide as the bound
+            bool crowded = false;
+
+            for( size_t k = 0; m_boundReach > 0 && !aHard && end >= 0 && k < aPath.size() && !crowded; ++k )
+                crowded = m_occTrack[wn.sizes][aPath[k]] > 0;
+
+            through = through || crowded;
+
             // a search that never reached the window's edge is the whole board's
             const bool closed = !m_hitEdge && !m_overBudget;
 
@@ -3413,7 +3425,7 @@ private:
             ( end >= 0 ? counts().widenedThrough : counts().widenedEmpty ) += windowStates;
             widened = widened || end >= 0;
 
-            margin = margin * 2 + 1;
+            margin = crowded ? std::max( margin * 2 + 1, m_boundReach ) : margin * 2 + 1;
             m_stamp++;   // the window's search marks out; targets marked again
 
             for( int e : aLeft )
@@ -3853,6 +3865,65 @@ private:
             return 10 * std::max( dx, dy ) + 4 * std::min( dx, dy );
         };
 
+        // the quality gate's bound: a step leads to the end only if some leg (an end left to a pad of the tree)
+        // through it can stay within the limit, the straight distances as the least ways (cells, x10)
+        struct FOCI
+        {
+            float ex, ey, px, py, most;
+        };
+
+        std::vector<FOCI> foci;
+
+        if( m_params.boundDetour > 0 )
+        {
+            std::vector<bool> left( wn.ends.size(), false );
+
+            for( int e : aLeft )
+                left[e] = true;
+
+            const float slack = (float) m_params.boundSlack / (float) g.cell;
+
+            for( int e : aLeft )
+            {
+                const auto& a = wn.endBox[e];
+
+                for( size_t p = 0; p < wn.ends.size() && foci.size() <= BOUND_FOCI_MAX; ++p )
+                {
+                    if( left[p] )
+                        continue;
+
+                    const auto& b = wn.endBox[p];
+                    const float ex = ( a[0] + a[2] ) / 2.0f, ey = ( a[1] + a[3] ) / 2.0f;
+                    const float px = ( b[0] + b[2] ) / 2.0f, py = ( b[1] + b[3] ) / 2.0f;
+                    // a pad's size: a way may leave or reach it anywhere on it
+                    const float sizes = std::hypot( a[2] - a[0], a[3] - a[1] ) + std::hypot( b[2] - b[0], b[3] - b[1] );
+                    foci.push_back( { ex, ey, px, py,
+                                      m_params.boundDetour * std::hypot( ex - px, ey - py ) + slack + sizes + 2.0f } );
+                }
+            }
+
+            if( foci.size() > BOUND_FOCI_MAX || aLeft.empty() )
+                foci.clear();
+        }
+
+        m_boundReach = 0;
+
+        for( const FOCI& f : foci )
+            m_boundReach = std::max( m_boundReach, (int) std::ceil( f.most / 2.0f ) );
+
+        auto inBound = [&]( int x, int y )
+        {
+            for( const FOCI& f : foci )
+            {
+                if( std::hypot( x - f.ex, y - f.ey ) + std::hypot( x - f.px, y - f.py ) <= f.most )
+                    return true;
+            }
+
+            return false;
+        };
+
+        const bool bounded = !foci.empty();
+
         // many ends: looked up by buckets of cells, nearest rings first (the same minimum)
         const bool bucketed = aLeft.size() > END_BUCKETS_FROM;
 
@@ -4056,6 +4127,9 @@ private:
                 if( !target && !trackOk( n ) )
                     continue;
 
+                if( bounded && !target && !inBound( nx, ny ) )
+                    continue;
+
                 // a diagonal step may not cut the corner between two closed cells
                 if( d & 1 )
                 {
@@ -4195,6 +4269,7 @@ private:
     uint32_t              m_stamp = 0;
     bool                  m_overBudget = false;
     bool                  m_hitEdge = false;    ///< the last window's search tried to step out of it
+    int                   m_boundReach = 0;     ///< the last search's quality bound: half its longest leg, cells (0: unbounded)
     float                 m_lastCost = 0;
     bool                  m_walledIn = false;   ///< the last search failed over the whole board on fixed copper alone
     bool                  m_keepRefused = false;   ///< the last search met a via spot only the chips' keep-out closed
