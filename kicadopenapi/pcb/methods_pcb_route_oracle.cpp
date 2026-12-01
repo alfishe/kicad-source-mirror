@@ -3594,6 +3594,8 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
     };
 
     const int maxRounds = aArgs.value( "rounds", 40 );
+    // rounds with no better solution than the best before they end (0: never)
+    const int patience = aArgs.value( "patience", 0 );
     float     present = (float) aArgs.value( "present", 0.5 );
     const float presentGrowth = (float) aArgs.value( "present_growth", 1.6 );
     // capped: beyond it a cell step of 1 is lost in a float cost and the search stops telling ways apart
@@ -3645,6 +3647,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
     };
     int                           bestRound = -1;
     bool                          stalled = false;
+    bool                          impatient = false;
 
     // the first round: every net alone in its window, the whole board where the window is too small
     for( size_t j = 0; j < jobs.size() && !stopped; ++j )
@@ -3742,6 +3745,12 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         if( !nets && !escalating && round - bestRound >= 3 )
         {
             stalled = true;
+            break;
+        }
+
+        if( patience > 0 && bestRound >= 0 && round - bestRound >= patience )
+        {
+            impatient = true;
             break;
         }
 
@@ -4236,6 +4245,9 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
 
     if( stalled )
         out["stalled"] = true;
+
+    if( impatient )
+        out["stopped_no_better"] = true;
     out["work_m"] = work / 1e6;
     out["result"] = nets;
     out["ms"] = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - started ).count();
@@ -4280,6 +4292,7 @@ KOPENAPI_REGISTER( "pcb_route_oracle_joint",
                         "max_vias":{"type":"integer","default":0,"description":"pcb_route's quality limit: a path with more vias on its way (its own and those of a one-pad island it joins, a cut piece) is over the limits; its net looks again each round with its vias twice as dear (64x at most). 0: no limit"},
                         "max_detour":{"type":"number","default":0,"description":"pcb_route's quality limit: a path longer than this times the straight way between its ends plus detour_slack_mm is over the limits, and a search steps only where a way from a pad joined to a pad left could stay within it (not over 64 such pad pairs). 0: no limit"},
                         "detour_slack_mm":{"type":"number","default":5},
+                        "patience":{"type":"integer","minimum":0,"default":0,"description":"end the rounds after this many with no solution better than the best (fewer unjoined or over the limits, then less shared and length): answer stopped_no_better; 0 never"},
                         "stop_blind":{"type":"boolean","default":false,"description":"stop after the first round when an island has no cell a track of its net may take (it is never joined at this width): answer stopped_blind"},
                         "history":{"type":"number","default":1},
                         "reroute":{"type":"string","enum":["all","sharing"],"default":"all","description":"each round reroute every net, or only those that share"},
