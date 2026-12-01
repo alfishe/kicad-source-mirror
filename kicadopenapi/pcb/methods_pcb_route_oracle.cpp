@@ -869,6 +869,8 @@ static KOPENAPI_RESULT oracleRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
     // aFewestVias: in rounds, round k a breadth-first search on the layers from the states k vias reach,
     // so the path found has the fewest vias, the shortest way per round. aViaCost >= 0: the least cost,
     // a straight step 5, a diagonal 7, a via aViaCost (a bucket queue)
+    std::vector<uint8_t> bound;   // non-empty: a cell 0 here is shut to a step (not to a seed)
+
     auto search = [&]( uint8_t aMode, uint8_t aStart, uint8_t aGoal, bool aFewestVias = false, int aViaCost = -1 )
     {
         SEARCH             s;
@@ -941,7 +943,7 @@ static KOPENAPI_RESULT oracleRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
 
                         const size_t n = (size_t) l * cells + (size_t) ny * grid.nx + nx;
 
-                        if( !( track[n] & aMode ) )
+                        if( !( track[n] & aMode ) && ( bound.empty() || bound[n % cells] ) )
                             relax( n, cost + ( d < 4 ? 5 : 7 ), (uint8_t) ( d + 1 ) );
                     }
 
@@ -1011,7 +1013,7 @@ static KOPENAPI_RESULT oracleRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
 
                 const size_t n = (size_t) l * cells + (size_t) ny * grid.nx + nx;
 
-                if( !s.from[n] && !( track[n] & aMode ) )
+                if( !s.from[n] && !( track[n] & aMode ) && ( bound.empty() || bound[n % cells] ) )
                 {
                     s.from[n] = (uint8_t) ( d + 1 );
                     open.push_back( n );
@@ -1645,6 +1647,132 @@ static KOPENAPI_RESULT oracleRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
         }
     }
 
+    // the quality limits: the path's own vias and length against max_vias and max_detour times the straight
+    // way between the pads plus detour_slack_mm. A path over them is searched again inside the ellipse
+    // the length bound draws round the pads, fewest vias first, then at a via cost; with none there, the
+    // optimistic grid inside the ellipse proves no path within the limits exists
+    if( !aWindow && out.value( "verdict", std::string() ) == "routable" && out.contains( "path" )
+        && ( aArgs.contains( "max_vias" ) || aArgs.contains( "max_detour" ) ) )
+    {
+        const int      maxVias = aArgs.value( "max_vias", std::numeric_limits<int>::max() );
+        const double   maxDetour = aArgs.value( "max_detour", 0.0 );
+        const double   slack = pcbIUScale.mmToIU( aArgs.value( "detour_slack_mm", 5.0 ) );
+        const nlohmann::json& found = out["path"];
+        auto           atOf = []( const nlohmann::json& aP ) { return VECTOR2D( aP["at"][0].get<double>(), aP["at"][1].get<double>() ); };
+        const VECTOR2D a = to ? VECTOR2D( pcbIUScale.IUTomm( from->GetPosition().x ), pcbIUScale.IUTomm( from->GetPosition().y ) )
+                              : atOf( found.front() );
+        const VECTOR2D b = to ? VECTOR2D( pcbIUScale.IUTomm( to->GetPosition().x ), pcbIUScale.IUTomm( to->GetPosition().y ) )
+                              : atOf( found.back() );
+        const double   straight = ( b - a ).EuclideanNorm();
+        const double   most = maxDetour > 0 ? maxDetour * straight + pcbIUScale.IUTomm( slack ) : std::numeric_limits<double>::max();
+
+        auto measure = []( const nlohmann::json& aPath, int& aVias, double& aLength )
+        {
+            aVias = 0;
+            aLength = 0;
+
+            for( size_t j = 1; j < aPath.size(); ++j )
+            {
+                if( aPath[j]["layer"] != aPath[j - 1]["layer"] )
+                    aVias++;
+
+                aLength += std::hypot( aPath[j]["at"][0].get<double>() - aPath[j - 1]["at"][0].get<double>(),
+                                       aPath[j]["at"][1].get<double>() - aPath[j - 1]["at"][1].get<double>() );
+            }
+        };
+
+        int    vias = 0;
+        double length = 0;
+        measure( found, vias, length );
+        nlohmann::json limits = { { "max_vias", maxVias == std::numeric_limits<int>::max() ? nlohmann::json() : nlohmann::json( maxVias ) },
+                                  { "most_mm", maxDetour > 0 ? nlohmann::json( most ) : nlohmann::json() },
+                                  { "straight_mm", straight } };
+        bool within = vias <= maxVias && length <= most;
+        std::string how = "first";
+
+        if( !within )
+        {
+            if( maxDetour > 0 )
+            {
+                // a cell whose centre lies inside the ellipse, widened by a cell's reach
+                const double reach = most + 2 * pcbIUScale.IUTomm( diag );
+                bound.assign( cells, 0 );
+
+                for( int y = 0; y < grid.ny; ++y )
+                {
+                    for( int x = 0; x < grid.nx; ++x )
+                    {
+                        const VECTOR2I c = grid.Centre( x, y );
+                        const VECTOR2D m( pcbIUScale.IUTomm( c.x ), pcbIUScale.IUTomm( c.y ) );
+
+                        if( ( m - a ).EuclideanNorm() + ( m - b ).EuclideanNorm() <= reach )
+                            bound[(size_t) y * grid.nx + x] = 1;
+                    }
+                }
+            }
+
+            const std::pair<const char*, double> tries[] = { { "fewest_vias", -1 }, { "via_cost_10mm", 10 },
+                                                             { "via_cost_3mm", 3 }, { "via_cost_1mm", 1 } };
+
+            for( const auto& [name, mm] : tries )
+            {
+                const int    cost = mm < 0 ? -1 : (int) std::lround( pcbIUScale.mmToIU( mm ) / grid.cell * 5 );
+                const SEARCH again = search( PES, START_PES, GOAL_PES, mm < 0, cost );
+
+                if( !again.found )
+                    break;
+
+                const nlohmann::json path = pathJson( trace( again, again.goalState ) );
+                int    v = 0;
+                double len = 0;
+                measure( path, v, len );
+
+                if( v <= maxVias && len <= most )
+                {
+                    out["path"] = path;
+                    vias = v;
+                    length = len;
+                    within = true;
+                    how = name;
+                    break;
+                }
+            }
+
+            if( !within )
+            {
+                const SEARCH fewest = search( OPT, START_OPT, GOAL_OPT, true );
+                int          least = -1;
+
+                if( fewest.found )
+                {
+                    const std::vector<std::pair<VECTOR2I, int>> pts = trace( fewest, fewest.goalState );
+                    least = 0;
+
+                    for( size_t j = 1; j < pts.size(); ++j )
+                        least += pts[j].second != pts[j - 1].second && pts[j].first == pts[j - 1].first;
+                }
+
+                limits["proven"] = !fewest.found || least > maxVias;
+                limits["fewest_vias_in_bound"] = fewest.found ? nlohmann::json( least ) : nlohmann::json();
+                limits["why"] = !fewest.found ? "no way inside the length bound even on the optimistic grid"
+                                : least > maxVias ? "every way inside the length bound takes more vias than max_vias"
+                                                  : "a way inside the bound with few enough vias exists on the optimistic grid; "
+                                                    "none found on the pessimistic one within both limits";
+            }
+
+            bound.clear();
+        }
+
+        limits["within"] = within;
+        limits["vias"] = vias;
+        limits["length_mm"] = length;
+
+        if( within )
+            limits["path"] = how;
+
+        out["limits"] = limits;
+    }
+
     out["ms"] = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - started ).count();
     return KOPENAPI_RESULT::Ok( out );
 }
@@ -1675,9 +1803,18 @@ KOPENAPI_REGISTER( "pcb_route_oracle",
                    "reach the rules ask, negative: too near there) and gap {items on opposite sides, room_mm the "
                    "sum of theirs}), connected. Other copper of the net is no obstacle; with zones_yield (default) a zone fill shuts no "
                    "via, as a refill clears round it; "
-                   "rules_width_mm: the rules' min and opt width for the net",
+                   "rules_width_mm: the rules' min and opt width for the net; with max_vias or max_detour a routable "
+                   "verdict has limits {within, vias, length_mm, straight_mm (pad to pad), most_mm, path: which "
+                   "search found the path within them; else proven (no path within them exists: none inside the "
+                   "ellipse the length bound draws round the pads on the optimistic grid, or every one there takes "
+                   "more vias), fewest_vias_in_bound, why}: a path over them is searched again inside that ellipse, "
+                   "fewest vias first, then at a via cost of 10, 3 and 1 mm; the path's own vias and length, the "
+                   "net's copper already laid not counted",
                    R"json({"type":"object","properties":{
                         "from":{"type":"string","description":"pad REF.NUMBER"},
+                        "max_vias":{"type":"integer","minimum":0},
+                        "max_detour":{"type":"number","exclusiveMinimum":0,"description":"length at most this times the straight way between the pads plus detour_slack_mm"},
+                        "detour_slack_mm":{"type":"number","minimum":0,"default":5},
                         "to":{"type":"string","description":"pad REF.NUMBER of the same net; without it any copper of the net off from's island"},
                         "net":{"type":"string","description":"without from / to: the net's first pad whose island is not the whole net, to the rest"},
                         "width_mm":{"type":"number","exclusiveMinimum":0},
