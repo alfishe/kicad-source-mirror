@@ -18137,6 +18137,21 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     edgesBefore[n] = edgesOf( n );
                 }
 
+                // the window's laid connections already over the quality limits (kept so, their way other
+                // pads' too) and their ways: a repair is not blamed for them unless it makes them worse
+                std::map<size_t, std::pair<double, int>> overBefore;
+
+                for( size_t k = 0; qualityGate && k < jobs.size(); ++k )
+                {
+                    if( k == index || !done[k] || jobs[k].trunk || !nets.count( jobs[k].from ? jobs[k].from->GetNetCode() : -1 ) )
+                        continue;
+
+                    COPPER_PATH path;
+
+                    if( !qualityFault( k, path ).empty() )
+                        overBefore[k] = { path.length, path.vias };
+                }
+
                 for( PCB_TRACK* t : board->Tracks() )
                 {
                     if( !nets.count( t->GetNetCode() ) )
@@ -18633,6 +18648,13 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                         COPPER_PATH       path;
                         const std::string fault = qualityFault( k, path );
+                        const auto        was = overBefore.find( k );
+
+                        if( !fault.empty() && was != overBefore.end() && path.joined && path.length <= was->second.first + pcbIUScale.mmToIU( 0.01 )
+                            && path.vias <= was->second.second )
+                        {
+                            continue;
+                        }
 
                         if( !fault.empty() )
                         {
