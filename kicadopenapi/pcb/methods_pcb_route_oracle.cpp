@@ -1647,55 +1647,330 @@ static KOPENAPI_RESULT oracleRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
         }
     }
 
-    // the quality limits: the path's own vias and length against max_vias and max_detour times the straight
-    // way between the pads plus detour_slack_mm. A path over them is searched again inside the ellipse
-    // the length bound draws round the pads, fewest vias first, then at a via cost; with none there, the
-    // optimistic grid inside the ellipse proves no path within the limits exists
+    // the quality limits, judged as the gate judges a laid way: from the island's nearest pad along its
+    // copper to the path, the path, and on along the other island's copper to its nearest pad (vias and
+    // length), against max_detour times the straight way between those two pads plus detour_slack_mm. A
+    // path over them is searched again with the islands' ways as its ends' costs, fewest vias first, then
+    // at a via cost; on bare pads, with none within, the optimistic grid inside the ellipse the length
+    // bound draws round them proves that no path within the limits exists
     if( !aWindow && out.value( "verdict", std::string() ) == "routable" && out.contains( "path" )
         && ( aArgs.contains( "max_vias" ) || aArgs.contains( "max_detour" ) ) )
     {
-        const int      maxVias = aArgs.value( "max_vias", std::numeric_limits<int>::max() );
-        const double   maxDetour = aArgs.value( "max_detour", 0.0 );
-        const double   slack = pcbIUScale.mmToIU( aArgs.value( "detour_slack_mm", 5.0 ) );
-        const nlohmann::json& found = out["path"];
-        auto           atOf = []( const nlohmann::json& aP ) { return VECTOR2D( aP["at"][0].get<double>(), aP["at"][1].get<double>() ); };
-        const VECTOR2D a = to ? VECTOR2D( pcbIUScale.IUTomm( from->GetPosition().x ), pcbIUScale.IUTomm( from->GetPosition().y ) )
-                              : atOf( found.front() );
-        const VECTOR2D b = to ? VECTOR2D( pcbIUScale.IUTomm( to->GetPosition().x ), pcbIUScale.IUTomm( to->GetPosition().y ) )
-                              : atOf( found.back() );
-        const double   straight = ( b - a ).EuclideanNorm();
-        const double   most = maxDetour > 0 ? maxDetour * straight + pcbIUScale.IUTomm( slack ) : std::numeric_limits<double>::max();
+        const int    maxVias = aArgs.value( "max_vias", std::numeric_limits<int>::max() );
+        const double maxDetour = aArgs.value( "max_detour", 0.0 );
+        const double slack = aArgs.value( "detour_slack_mm", 5.0 );
+        const double cellMm = pcbIUScale.IUTomm( grid.cell );
 
-        auto measure = []( const nlohmann::json& aPath, int& aVias, double& aLength )
+        // per state of an island's cells: the way to its nearest pad along its copper (length in mm, vias,
+        // which pad); a layer changes only at a via or a hole pad of the island
+        struct FIELD
         {
-            aVias = 0;
-            aLength = 0;
+            std::vector<double>   len;
+            std::vector<uint8_t>  vias;
+            std::vector<int16_t>  pad;
+            std::vector<VECTOR2D> pads;   // mm
+            bool                  bare = true;   // the island is its pad alone
+        };
+
+        auto fieldOf = [&]( const std::set<const BOARD_ITEM*>& aIsland, uint8_t aBit ) -> FIELD
+        {
+            FIELD                fd;
+            std::vector<uint8_t> change( cells, 0 );
+            using ENTRY = std::tuple<double, int, size_t>;
+            std::priority_queue<ENTRY, std::vector<ENTRY>, std::greater<ENTRY>> open;
+
+            fd.len.assign( cells * L, std::numeric_limits<double>::max() );
+            fd.vias.assign( cells * L, 0 );
+            fd.pad.assign( cells * L, -1 );
+
+            auto cellOf = [&]( const VECTOR2I& aAt ) -> std::optional<size_t>
+            {
+                const VECTOR2I d = aAt - grid.origin;
+
+                if( d.x < 0 || d.y < 0 || d.x / grid.cell >= grid.nx || d.y / grid.cell >= grid.ny )
+                    return std::nullopt;
+
+                return (size_t) ( d.y / grid.cell ) * grid.nx + d.x / grid.cell;
+            };
+
+            for( const BOARD_ITEM* item : aIsland )
+            {
+                const bool hole = item->Type() == PCB_PAD_T && static_cast<const PAD*>( item )->HasHole();
+
+                if( item->Type() == PCB_VIA_T || hole )
+                {
+                    if( const auto c = cellOf( item->GetPosition() ) )
+                        change[*c] = 1;
+                }
+
+                if( item->Type() == PCB_TRACE_T || item->Type() == PCB_ARC_T || item->Type() == PCB_VIA_T )
+                    fd.bare = false;
+
+                if( item->Type() != PCB_PAD_T )
+                    continue;
+
+                if( item != from && item != to )
+                    fd.bare = false;
+
+                const int16_t idx = (int16_t) fd.pads.size();
+                fd.pads.emplace_back( pcbIUScale.IUTomm( item->GetPosition().x ), pcbIUScale.IUTomm( item->GetPosition().y ) );
+
+                if( const auto c = cellOf( item->GetPosition() ) )
+                {
+                    for( int l = 0; l < L; ++l )
+                    {
+                        const size_t k = (size_t) l * cells + *c;
+
+                        if( ( track[k] & aBit ) && fd.len[k] > 0 )
+                        {
+                            fd.len[k] = 0;
+                            fd.pad[k] = idx;
+                            open.emplace( 0.0, 0, k );
+                        }
+                    }
+                }
+            }
+
+            while( !open.empty() )
+            {
+                const auto [d, v, k] = open.top();
+                open.pop();
+
+                if( d > fd.len[k] || ( d == fd.len[k] && v > fd.vias[k] ) )
+                    continue;
+
+                const int    l = (int) ( k / cells );
+                const size_t i = k % cells;
+                const int    x = (int) ( i % grid.nx ), y = (int) ( i / grid.nx );
+
+                auto relax = [&]( size_t aN, double aD, int aV )
+                {
+                    if( aD < fd.len[aN] || ( aD == fd.len[aN] && aV < fd.vias[aN] ) )
+                    {
+                        fd.len[aN] = aD;
+                        fd.vias[aN] = (uint8_t) std::min( aV, 255 );
+                        fd.pad[aN] = fd.pad[k];
+                        open.emplace( aD, aV, aN );
+                    }
+                };
+
+                for( int dir = 0; dir < 8; ++dir )
+                {
+                    const int nx = x + DX[dir], ny = y + DY[dir];
+
+                    if( nx < 0 || ny < 0 || nx >= grid.nx || ny >= grid.ny )
+                        continue;
+
+                    const size_t n = (size_t) l * cells + (size_t) ny * grid.nx + nx;
+
+                    if( track[n] & aBit )
+                        relax( n, d + ( dir < 4 ? cellMm : cellMm * M_SQRT2 ), v );
+                }
+
+                if( change[i] )
+                {
+                    for( int m = 0; m < L; ++m )
+                    {
+                        const size_t n = (size_t) m * cells + i;
+
+                        if( m != l && ( track[n] & aBit ) )
+                            relax( n, d, v + 1 );
+                    }
+                }
+            }
+
+            // an island cell its copper does not reach on the grid (a track narrower than a cell): the
+            // straight way to its nearest pad, no via
+            for( size_t k = 0; k < cells * L; ++k )
+            {
+                if( !( track[k] & aBit ) || fd.len[k] != std::numeric_limits<double>::max() )
+                    continue;
+
+                const size_t   i = k % cells;
+                const VECTOR2I c = grid.Centre( (int) ( i % grid.nx ), (int) ( i / grid.nx ) );
+                const VECTOR2D m( pcbIUScale.IUTomm( c.x ), pcbIUScale.IUTomm( c.y ) );
+
+                for( size_t p = 0; p < fd.pads.size(); ++p )
+                {
+                    const double dist = ( m - fd.pads[p] ).EuclideanNorm();
+
+                    if( dist < fd.len[k] )
+                    {
+                        fd.len[k] = dist;
+                        fd.pad[k] = (int16_t) p;
+                    }
+                }
+            }
+
+            return fd;
+        };
+
+        const FIELD fa = fieldOf( islandA, START_PES );
+        const FIELD fb = fieldOf( islandB, GOAL_PES );
+
+        auto stateAt = [&]( const nlohmann::json& aP ) -> std::optional<size_t>
+        {
+            const VECTOR2I at( pcbIUScale.mmToIU( aP["at"][0].get<double>() ), pcbIUScale.mmToIU( aP["at"][1].get<double>() ) );
+            const VECTOR2I d = at - grid.origin;
+            const int      l = (int) ( std::find_if( layers.begin(), layers.end(), [&]( PCB_LAYER_ID aL )
+                                                     { return str( board->GetLayerName( aL ) ) == aP["layer"].get<std::string>(); } )
+                                       - layers.begin() );
+
+            if( l >= L || d.x < 0 || d.y < 0 || d.x / grid.cell >= grid.nx || d.y / grid.cell >= grid.ny )
+                return std::nullopt;
+
+            return (size_t) l * cells + (size_t) ( d.y / grid.cell ) * grid.nx + d.x / grid.cell;
+        };
+
+        struct WAY
+        {
+            int    vias = 0;
+            double length = 0, straight = 0, most = 0;
+        };
+
+        // the whole way of a path: its own vias and length plus both islands' ways to their nearest pads
+        auto wayOf = [&]( const nlohmann::json& aPath ) -> WAY
+        {
+            WAY w;
 
             for( size_t j = 1; j < aPath.size(); ++j )
             {
                 if( aPath[j]["layer"] != aPath[j - 1]["layer"] )
-                    aVias++;
+                    w.vias++;
 
-                aLength += std::hypot( aPath[j]["at"][0].get<double>() - aPath[j - 1]["at"][0].get<double>(),
-                                       aPath[j]["at"][1].get<double>() - aPath[j - 1]["at"][1].get<double>() );
+                w.length += std::hypot( aPath[j]["at"][0].get<double>() - aPath[j - 1]["at"][0].get<double>(),
+                                        aPath[j]["at"][1].get<double>() - aPath[j - 1]["at"][1].get<double>() );
             }
+
+            VECTOR2D pa = fa.pads.empty() ? VECTOR2D() : fa.pads.front(), pb = fb.pads.empty() ? VECTOR2D() : fb.pads.front();
+            const std::optional<size_t> s = aPath.empty() ? std::nullopt : stateAt( aPath.front() );
+            const std::optional<size_t> e = aPath.empty() ? std::nullopt : stateAt( aPath.back() );
+
+            if( s && fa.pad[*s] >= 0 )
+            {
+                w.length += fa.len[*s];
+                w.vias += fa.vias[*s];
+                pa = fa.pads[fa.pad[*s]];
+            }
+
+            if( e && fb.pad[*e] >= 0 )
+            {
+                w.length += fb.len[*e];
+                w.vias += fb.vias[*e];
+                pb = fb.pads[fb.pad[*e]];
+            }
+
+            if( fb.pads.empty() && !aPath.empty() )
+                pb = VECTOR2D( aPath.back()["at"][0].get<double>(), aPath.back()["at"][1].get<double>() );
+
+            w.straight = ( pb - pa ).EuclideanNorm();
+            w.most = maxDetour > 0 ? maxDetour * w.straight + slack : std::numeric_limits<double>::max();
+            return w;
         };
 
-        int    vias = 0;
-        double length = 0;
-        measure( found, vias, length );
-        nlohmann::json limits = { { "max_vias", maxVias == std::numeric_limits<int>::max() ? nlohmann::json() : nlohmann::json( maxVias ) },
-                                  { "most_mm", maxDetour > 0 ? nlohmann::json( most ) : nlohmann::json() },
-                                  { "straight_mm", straight } };
-        bool within = vias <= maxVias && length <= most;
-        std::string how = "first";
+        auto withinOf = [&]( const WAY& aWay ) { return aWay.vias <= maxVias && aWay.length <= aWay.most + 1e-9; };
+
+        // the least cost from the start island's ways to the goal island's: a step its length, a via aViaMm,
+        // each end its island's way to its pad
+        auto costed = [&]( uint8_t aMode, uint8_t aStart, uint8_t aGoal, double aViaMm ) -> SEARCH
+        {
+            SEARCH              s;
+            std::vector<double> g( cells * L, std::numeric_limits<double>::max() );
+            using ENTRY = std::pair<double, size_t>;
+            std::priority_queue<ENTRY, std::vector<ENTRY>, std::greater<ENTRY>> open;
+            double best = std::numeric_limits<double>::max();
+            s.from.assign( cells * L, 0 );
+
+            for( size_t k = 0; k < cells * L; ++k )
+            {
+                if( ( track[k] & aStart ) && !( track[k] & aMode ) )
+                {
+                    g[k] = ( fa.pad[k] >= 0 ? fa.len[k] + aViaMm * fa.vias[k] : 0.0 );
+                    s.from[k] = 10;
+                    open.emplace( g[k], k );
+                }
+            }
+
+            while( !open.empty() )
+            {
+                const auto [d, k] = open.top();
+                open.pop();
+
+                if( d > g[k] )
+                    continue;
+
+                if( d >= best )
+                    break;
+
+                s.reached++;
+
+                if( track[k] & aGoal )
+                {
+                    const double total = d + ( fb.pad[k] >= 0 ? fb.len[k] + aViaMm * fb.vias[k] : 0.0 );
+
+                    if( total < best )
+                    {
+                        best = total;
+                        s.found = true;
+                        s.goalState = k;
+                    }
+                }
+
+                const int    l = (int) ( k / cells );
+                const size_t i = k % cells;
+                const int    x = (int) ( i % grid.nx ), y = (int) ( i / grid.nx );
+
+                for( int dir = 0; dir < 8; ++dir )
+                {
+                    const int nx = x + DX[dir], ny = y + DY[dir];
+
+                    if( nx < 0 || ny < 0 || nx >= grid.nx || ny >= grid.ny )
+                        continue;
+
+                    const size_t n = (size_t) l * cells + (size_t) ny * grid.nx + nx;
+                    const double nd = d + ( dir < 4 ? cellMm : cellMm * M_SQRT2 );
+
+                    if( !( track[n] & aMode ) && ( bound.empty() || bound[n % cells] ) && nd < g[n] && s.from[n] != 10 )
+                    {
+                        g[n] = nd;
+                        s.from[n] = (uint8_t) ( dir + 1 );
+                        open.emplace( nd, n );
+                    }
+                }
+
+                if( vias && !( via[i] & aMode ) )
+                {
+                    for( int m = 0; m < L; ++m )
+                    {
+                        const size_t n = (size_t) m * cells + i;
+
+                        if( m != l && !( track[n] & aMode ) && d + aViaMm < g[n] && s.from[n] != 10 )
+                        {
+                            g[n] = d + aViaMm;
+                            s.from[n] = (uint8_t) ( 11 + l );
+                            open.emplace( g[n], n );
+                        }
+                    }
+                }
+            }
+
+            return s;
+        };
+
+        WAY            way = wayOf( out["path"] );
+        bool           within = withinOf( way );
+        std::string    how = "first";
+        nlohmann::json limits;
 
         if( !within )
         {
-            if( maxDetour > 0 )
+            const bool bare = fa.bare && fb.bare && to;
+
+            // on bare pads every way within the length bound lies in the ellipse round them
+            if( maxDetour > 0 && bare )
             {
-                // a cell whose centre lies inside the ellipse, widened by a cell's reach
-                const double reach = most + 2 * pcbIUScale.IUTomm( diag );
+                const double reach = way.most + 2 * pcbIUScale.IUTomm( diag );
+                const VECTOR2D a = fa.pads.front(), b = fb.pads.front();
                 bound.assign( cells, 0 );
 
                 for( int y = 0; y < grid.ny; ++y )
@@ -1711,27 +1986,24 @@ static KOPENAPI_RESULT oracleRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
                 }
             }
 
-            const std::pair<const char*, double> tries[] = { { "fewest_vias", -1 }, { "via_cost_10mm", 10 },
-                                                             { "via_cost_3mm", 3 }, { "via_cost_1mm", 1 } };
+            const std::pair<const char*, double> tries[] = { { "fewest_vias", 1e4 }, { "via_cost_10mm", 10 },
+                                                             { "via_cost_3mm", 3 }, { "via_cost_1mm", 1 },
+                                                             { "shortest", 0.01 } };
 
-            for( const auto& [name, mm] : tries )
+            for( const auto& [name, viaMm] : tries )
             {
-                const int    cost = mm < 0 ? -1 : (int) std::lround( pcbIUScale.mmToIU( mm ) / grid.cell * 5 );
-                const SEARCH again = search( PES, START_PES, GOAL_PES, mm < 0, cost );
+                const SEARCH again = costed( PES, START_PES, GOAL_PES, viaMm );
 
                 if( !again.found )
                     break;
 
                 const nlohmann::json path = pathJson( trace( again, again.goalState ) );
-                int    v = 0;
-                double len = 0;
-                measure( path, v, len );
+                const WAY            w = wayOf( path );
 
-                if( v <= maxVias && len <= most )
+                if( withinOf( w ) )
                 {
                     out["path"] = path;
-                    vias = v;
-                    length = len;
+                    way = w;
                     within = true;
                     how = name;
                     break;
@@ -1740,32 +2012,45 @@ static KOPENAPI_RESULT oracleRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
 
             if( !within )
             {
-                const SEARCH fewest = search( OPT, START_OPT, GOAL_OPT, true );
-                int          least = -1;
+                limits["proven"] = false;
 
-                if( fewest.found )
+                if( bare )
                 {
-                    const std::vector<std::pair<VECTOR2I, int>> pts = trace( fewest, fewest.goalState );
-                    least = 0;
+                    const SEARCH fewest = search( OPT, START_OPT, GOAL_OPT, true );
+                    int          least = -1;
 
-                    for( size_t j = 1; j < pts.size(); ++j )
-                        least += pts[j].second != pts[j - 1].second && pts[j].first == pts[j - 1].first;
+                    if( fewest.found )
+                    {
+                        const std::vector<std::pair<VECTOR2I, int>> pts = trace( fewest, fewest.goalState );
+                        least = 0;
+
+                        for( size_t j = 1; j < pts.size(); ++j )
+                            least += pts[j].second != pts[j - 1].second && pts[j].first == pts[j - 1].first;
+                    }
+
+                    limits["proven"] = !fewest.found || least > maxVias;
+                    limits["fewest_vias_in_bound"] = fewest.found ? nlohmann::json( least ) : nlohmann::json();
+                    limits["why"] = !fewest.found ? "no way inside the length bound even on the optimistic grid"
+                                    : least > maxVias ? "every way inside the length bound takes more vias than max_vias"
+                                                      : "a way inside the bound with few enough vias exists on the optimistic grid; "
+                                                        "none found on the pessimistic one within both limits";
                 }
-
-                limits["proven"] = !fewest.found || least > maxVias;
-                limits["fewest_vias_in_bound"] = fewest.found ? nlohmann::json( least ) : nlohmann::json();
-                limits["why"] = !fewest.found ? "no way inside the length bound even on the optimistic grid"
-                                : least > maxVias ? "every way inside the length bound takes more vias than max_vias"
-                                                  : "a way inside the bound with few enough vias exists on the optimistic grid; "
-                                                    "none found on the pessimistic one within both limits";
+                else
+                {
+                    limits["why"] = "no path found within both limits counting the islands' copper; not proven (the "
+                                    "islands are more than their pads)";
+                }
             }
 
             bound.clear();
         }
 
+        limits["max_vias"] = maxVias == std::numeric_limits<int>::max() ? nlohmann::json() : nlohmann::json( maxVias );
+        limits["most_mm"] = maxDetour > 0 ? nlohmann::json( way.most ) : nlohmann::json();
+        limits["straight_mm"] = way.straight;
         limits["within"] = within;
-        limits["vias"] = vias;
-        limits["length_mm"] = length;
+        limits["vias"] = way.vias;
+        limits["length_mm"] = way.length;
 
         if( within )
             limits["path"] = how;
@@ -1804,12 +2089,14 @@ KOPENAPI_REGISTER( "pcb_route_oracle",
                    "sum of theirs}), connected. Other copper of the net is no obstacle; with zones_yield (default) a zone fill shuts no "
                    "via, as a refill clears round it; "
                    "rules_width_mm: the rules' min and opt width for the net; with max_vias or max_detour a routable "
-                   "verdict has limits {within, vias, length_mm, straight_mm (pad to pad), most_mm, path: which "
-                   "search found the path within them; else proven (no path within them exists: none inside the "
-                   "ellipse the length bound draws round the pads on the optimistic grid, or every one there takes "
-                   "more vias), fewest_vias_in_bound, why}: a path over them is searched again inside that ellipse, "
-                   "fewest vias first, then at a via cost of 10, 3 and 1 mm; the path's own vias and length, the "
-                   "net's copper already laid not counted",
+                   "verdict has limits {within, vias, length_mm, straight_mm, most_mm, path: which search found the "
+                   "path within them; else proven, fewest_vias_in_bound, why}, the way judged as the quality gate "
+                   "judges a laid one: from the start island's nearest pad along its copper to the path, the path, "
+                   "and on along the target island's copper to its nearest pad, straight_mm between those two pads. "
+                   "A path over them is searched again with the islands' ways as its ends' costs, fewest vias first, "
+                   "then at a via cost of 10, 3, 1 mm and shortest; between bare pads inside the ellipse the length "
+                   "bound draws round them, and proven: none there on the optimistic grid, or every one there takes "
+                   "more vias (islands with copper are never proven)",
                    R"json({"type":"object","properties":{
                         "from":{"type":"string","description":"pad REF.NUMBER"},
                         "max_vias":{"type":"integer","minimum":0},
