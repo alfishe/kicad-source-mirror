@@ -17323,7 +17323,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
         for( size_t index = 0; index < jobs.size(); ++index )
         {
-            if( !done[index] || rowOf[index] < 0 || jobs[index].trunk )
+            if( !done[index] || rowOf[index] < 0 )
                 continue;
 
             nlohmann::json& row = results[rowOf[index]];
@@ -17342,6 +17342,13 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 row["reason"] = aBy;
                 row["reopened"] = true;
                 reopened++;
+
+                // a pair's trunk parted: its coupling is gone, the connection is an airwire of its net now
+                if( jobs[index].trunk )
+                {
+                    jobs[index].trunk = false;
+                    row["uncoupled"] = true;
+                }
             }
         }
 
@@ -17361,7 +17368,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
         for( size_t index = 0; index < jobs.size(); ++index )
         {
-            if( rowOf[index] < 0 || jobs[index].trunk || results[rowOf[index]].contains( "cut_by" )
+            if( rowOf[index] < 0 || results[rowOf[index]].contains( "cut_by" )
                 || !results[rowOf[index]].value( "routed", false ) )
             {
                 continue;
@@ -17416,11 +17423,17 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 job.from = dynamic_cast<PAD*>( board->ResolveItem( job.fromId, true ) );
                 job.to = dynamic_cast<BOARD_CONNECTED_ITEM*>( board->ResolveItem( job.toId, true ) );
 
-                if( !job.from || !job.to || padName( job.from ).empty() || pairNet( job.from ) )
+                // a pair's line is not taken but its trunk a later step parted (uncoupled), at the pair's width
+                const bool pair = job.from && pairNet( job.from );
+
+                if( !job.from || !job.to || padName( job.from ).empty()
+                    || ( pair && !( rowOf[index] >= 0 && results[rowOf[index]].value( "uncoupled", false ) ) ) )
+                {
                     continue;
+                }
 
                 auto       neckIt = neckPerNet.find( job.from->GetNetname() );
-                const bool neck = neckIt == neckPerNet.end() ? neckDefault : neckIt->second;
+                const bool neck = !pair && ( neckIt == neckPerNet.end() ? neckDefault : neckIt->second );
                 const int  classWidth = classWidthOf( job.from );
                 const int  width = neck ? std::min( narrowestFor( job ), classWidth ) : classWidth;
 
@@ -19255,6 +19268,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
     if( !dryRun )
     {
         std::shared_ptr<CONNECTIVITY_DATA> conn = board->GetConnectivity();
+        conn->RecalculateRatsnest();
 
         for( size_t index = 0; index < jobs.size(); ++index )
         {
@@ -19265,11 +19279,43 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             BOARD_ITEM*     from = board->ResolveItem( jobs[index].fromId, true );
             BOARD_ITEM*     to = board->ResolveItem( jobs[index].toId, true );
 
-            if( jobs[index].trunk || !from || !to || from->Type() != PCB_PAD_T || to->Type() != PCB_PAD_T )
+            if( jobs[index].trunk || !from || from->Type() != PCB_PAD_T )
                 continue;
 
             const auto joined = conn->GetConnectedItems( static_cast<BOARD_CONNECTED_ITEM*>( from ) );
-            const bool isJoined = std::find( joined.begin(), joined.end(), to ) != joined.end();
+            bool       isJoined = false;
+
+            if( to && to->Type() == PCB_PAD_T )
+            {
+                isJoined = std::find( joined.begin(), joined.end(), to ) != joined.end();
+            }
+            else if( !row.value( "routed", false ) )
+            {
+                // to the net's copper (no target pad): joined when no open connection of the net leaves the
+                // start's island
+                const int                   code = static_cast<BOARD_CONNECTED_ITEM*>( from )->GetNetCode();
+                std::set<const BOARD_ITEM*> island( joined.begin(), joined.end() );
+                RN_NET*                     rn = conn->GetRatsnestForNet( code );
+
+                island.insert( from );
+                isJoined = rn != nullptr;
+
+                const auto in = [&]( const std::shared_ptr<const CN_ANCHOR>& aNode )
+                { return aNode && aNode->Parent() && island.count( aNode->Parent() ); };
+
+                if( rn )
+                {
+                    for( const CN_EDGE& e : rn->GetEdges() )
+                    {
+                        if( in( e.GetSourceNode() ) || in( e.GetTargetNode() ) )
+                            isJoined = false;
+                    }
+                }
+            }
+            else
+            {
+                continue;
+            }
 
             if( row.value( "routed", false ) && !isJoined )
             {
