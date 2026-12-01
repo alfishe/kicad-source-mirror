@@ -17307,7 +17307,79 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
     std::vector<BOX2I>       changedAt;
     std::map<size_t, size_t> triedUpTo;
 
-    for( int keptBefore = -1; repairPass < repairPasses && repairKept != keptBefore; ++repairPass )
+    // a connection laid earlier whose pads a later step parted (a rip-up, the gate taking up shared copper,
+    // a repair kept because its nets have no more open connections, though another one of them opened) is
+    // open again: the oracle's pass and the repair take it like any other
+    auto reopenParted = [&]( const std::string& aBy ) -> int
+    {
+        int reopened = 0;
+
+        if( dryRun )
+            return reopened;
+
+        board->BuildConnectivity();
+        std::shared_ptr<CONNECTIVITY_DATA> conn = board->GetConnectivity();
+
+        for( size_t index = 0; index < jobs.size(); ++index )
+        {
+            if( !done[index] || rowOf[index] < 0 || jobs[index].trunk )
+                continue;
+
+            nlohmann::json& row = results[rowOf[index]];
+            BOARD_ITEM*     from = board->ResolveItem( jobs[index].fromId, true );
+            BOARD_ITEM*     to = board->ResolveItem( jobs[index].toId, true );
+
+            if( !row.value( "routed", false ) || !from || !to || from->Type() != PCB_PAD_T || to->Type() != PCB_PAD_T )
+                continue;
+
+            const auto joined = conn->GetConnectedItems( static_cast<BOARD_CONNECTED_ITEM*>( from ) );
+
+            if( std::find( joined.begin(), joined.end(), to ) == joined.end() )
+            {
+                done[index] = false;
+                row["routed"] = false;
+                row["reason"] = aBy;
+                row["reopened"] = true;
+                reopened++;
+            }
+        }
+
+        return reopened;
+    };
+
+    int reopened = reopenParted( "cut by a later rip-up" );
+
+    // after the passes: the step that parts a laid connection's pads names it (row cut_by)
+    auto markParted = [&]( const char* aStep )
+    {
+        if( dryRun )
+            return;
+
+        board->BuildConnectivity();
+        std::shared_ptr<CONNECTIVITY_DATA> conn = board->GetConnectivity();
+
+        for( size_t index = 0; index < jobs.size(); ++index )
+        {
+            if( rowOf[index] < 0 || jobs[index].trunk || results[rowOf[index]].contains( "cut_by" )
+                || !results[rowOf[index]].value( "routed", false ) )
+            {
+                continue;
+            }
+
+            BOARD_ITEM* from = board->ResolveItem( jobs[index].fromId, true );
+            BOARD_ITEM* to = board->ResolveItem( jobs[index].toId, true );
+
+            if( !from || !to || from->Type() != PCB_PAD_T || to->Type() != PCB_PAD_T )
+                continue;
+
+            const auto joined = conn->GetConnectedItems( static_cast<BOARD_CONNECTED_ITEM*>( from ) );
+
+            if( std::find( joined.begin(), joined.end(), to ) == joined.end() )
+                results[rowOf[index]]["cut_by"] = aStep;
+        }
+    };
+
+    for( int keptBefore = -1; repairPass < repairPasses && ( repairKept != keptBefore || reopened ); ++repairPass )
     {
         keptBefore = repairKept;
 
@@ -17366,6 +17438,14 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                 if( !padName( job.to ).empty() )
                     args["to"] = padName( job.to );
+
+                // the gate's limits: the oracle looks for a path within them before offering one over
+                if( qualityGate )
+                {
+                    args["max_vias"] = qualityMaxVias;
+                    args["max_detour"] = qualityMaxDetour;
+                    args["detour_slack_mm"] = pcbIUScale.IUTomm( qualitySlack );
+                }
 
                 // no via in a chip's ring of pins (as the plan): an end inside the ring or a part the call opens
                 // (inward_escapes) keeps it open
@@ -17457,6 +17537,21 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 }
 
                 row["oracle_verdict"] = said;
+
+                if( const nlohmann::json& limits = verdict.body.value( "limits", nlohmann::json() ); limits.is_object() && !limits.value( "within", true ) )
+                {
+                    // the gate refuses it before it is laid: the row says so and the answer counts it
+                    const std::string fault = std::string( "over the quality limits: the oracle's path has " )
+                                              + std::to_string( limits.value( "vias", 0 ) ) + " vias, "
+                                              + mmText( limits.value( "length_mm", 0.0 ) ) + " mm"
+                                              + ( limits.value( "proven", false ) ? "; no path within them exists" : "" );
+                    row["oracle_reason"] = fault;
+                    row["quality"] = fault;
+                    row["quality_engine"] = "oracle";
+                    row["reason"] = fault;
+                    qualityRefused++;
+                    continue;
+                }
 
                 std::vector<std::pair<VECTOR2I, PCB_LAYER_ID>> path;
                 bool                                           offLayers = false;
@@ -18596,9 +18691,12 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         }
 
         profile.repairMs += msSince( repairStarted );
+        reopened = reopenParted( "cut by the oracle's pass or a repair of another connection" );
     }
 
+    markParted( "the oracle's pass or a repair of another connection" );
     gateLaid();
+    markParted( "the quality gate taking up a route over the limits" );
 
     // a plateau that ran out with the pass's last turns (skipped ones try nothing) still counts
     plateauCheck( clockNow() );
@@ -18706,6 +18804,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
     }
 
     tryDeadline.reset();
+
+    markParted( "the gaps' joins" );
 
     // Clean-up: a routed connection with vias or a detour is routed again alone on a layer both
     // ends are on (walkaround: it moves nothing else); kept when it has fewer vias, or as many and
@@ -19022,6 +19122,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         board->BuildConnectivity();
     }
 
+    markParted( "the clean-up" );
+
     // a segment of this call laid over another one end to end (two routes of a net, or a rip-up's
     // way back, over the same piece): one copy stays
     int            twins = 0;
@@ -19086,7 +19188,9 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             drop.Revert();
     }
 
+    markParted( "the doubled copper's removal" );
     sweepStubs( true );
+    markParted( "the dangling copper's removal" );
 
     // the rows as the copper is now: a routed one still joined (a later rip-up can cut a chain it
     // shared), a failed one perhaps joined by a later route
@@ -19112,7 +19216,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             if( row.value( "routed", false ) && !isJoined )
             {
                 row["routed"] = false;
-                row["reason"] = "cut by a later rip-up";
+                row["reason"] = row.contains( "cut_by" ) ? "cut by " + row["cut_by"].get<std::string>() : std::string( "cut by a later rip-up" );
             }
             else if( !row.value( "routed", false ) && isJoined )
             {
