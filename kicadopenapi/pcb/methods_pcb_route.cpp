@@ -1969,6 +1969,7 @@ struct ROUTE_PROFILE
     double planMs = 0;
     double oraclePassMs = 0;   ///< the oracle's pass, every repair pass
     double repairMs = 0;       ///< the repair windows, every repair pass
+    int    gateTailRows = 0;   ///< connections the gate's take-up parted, tried again after the passes
     nlohmann::json repairTries = nlohmann::json::array();   ///< per joint try: the net, its width, ms
     double syncMs = 0;    ///< the router's world built from the board
     double moveMs = 0;    ///< the router's path search (every Move of the head)
@@ -17379,6 +17380,12 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         }
     };
 
+    // after the passes the gate judges the whole board; what it takes up and the connections that parts
+    // get one more oracle's pass (within the limits, no repair) and the gate again
+    bool gateTail = false;
+
+    for( ;; )
+    {
     for( int keptBefore = -1; repairPass < repairPasses && ( repairKept != keptBefore || reopened ); ++repairPass )
     {
         keptBefore = repairKept;
@@ -17802,7 +17809,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         profile.oraclePassMs += msSince( oracleStarted );
         const auto repairStarted = std::chrono::steady_clock::now();
 
-        if( aArgs.value( "repair", true ) && !KopenapiJobCancelled() && !plateauPassCut && !dryRun && !rail )
+        if( aArgs.value( "repair", true ) && !gateTail && !KopenapiJobCancelled() && !plateauPassCut && !dryRun && !rail )
         {
             std::optional<KOPENAPI_METHOD> joint = KOPENAPI_REGISTRY::Get().Find( "pcb_route_oracle_joint" );
             std::optional<KOPENAPI_METHOD> lay = KOPENAPI_REGISTRY::Get().Find( "pcb_track_add" );
@@ -18736,8 +18743,18 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
     }
 
     markParted( "the oracle's pass or a repair of another connection" );
+    const int refusedBefore = qualityRefused;
     gateLaid();
     markParted( "the quality gate taking up a route over the limits" );
+
+    if( gateTail || qualityRefused == refusedBefore || !aArgs.value( "oracle_pass", true ) || KopenapiJobCancelled() || dryRun )
+        break;
+
+    gateTail = true;
+    profile.gateTailRows = reopenParted( "cut by the quality gate taking up a route over the limits" );
+    reopened = 1;
+    repairPass = repairPasses - 1;
+    }
 
     // a plateau that ran out with the pass's last turns (skipped ones try nothing) still counts
     plateauCheck( clockNow() );
@@ -19573,6 +19590,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                                              { "plan_ms", std::round( profile.planMs ) },
                                              { "oracle_pass_ms", std::round( profile.oraclePassMs ) },
                                              { "repair_ms", std::round( profile.repairMs ) },
+                                             { "gate_tail_rows", profile.gateTailRows },
                                              { "repair_tries", profile.repairTries },
                                              { "sync_ms", std::round( profile.syncMs ) },
                                              { "move_ms", std::round( profile.moveMs ) },
@@ -27028,7 +27046,7 @@ KOPENAPI_REGISTER( "pcb_route",
                         "plane_layers":{"type":"boolean","default":false,"description":"route on plane layers too (type power in the stack-up, or an inner layer more than half of which one net's pours cover): skipped by default, a track would cut the plane; the answer lists plane_layers_skipped"},
                         "under_parts":{"type":"string","enum":["allow","avoid"],"default":"allow","description":"avoid: no track or via of this call (grid and pns) inside the ring of pads of a quad package (QFP / QFN / LGA, pads on four sides) on its side - tracks there can wall its other pins in (blocked_by names them); with an exposed pad the ring between the pad rows and the exposed pad is kept out (the exposed pad and its clearance stay open); BGAs stay open; the answer lists kept_out_under. Costs routes on a crowded board (TC-13: 77 -> 70 of 81)"},
                         "repair":{"type":"boolean","default":true,"description":"a connection still open after the oracle's pass is solved again with its neighbours: in a window round its ends (repair_margin_mm, default 3) the movable copper (this call's; any unlocked with rip_up_scope unlocked; never locked, a pair laid coupled or a zone net's) is taken up, cut at the window's edge, and pcb_route_oracle_joint solves those nets together (repair_cell_mm 0.025, repair_rounds 80, repair_max_work_m 2000, claim slack 0; a window of more than repair_max_nets 60 nets narrows to 2/3, 1/2, 1/3 of the margin, then becomes a corridor of 0.5 mm tiles along a guide path the oracle finds with the movable copper no obstacle and round the ends, narrowing the same way; row repair_window margin_mm, corridor, boxes; not tried when still over); a net it cannot join again gets its copper back and the rest is solved round it; the converged paths are laid through the guard (at the rules' width, else the oracle's), solved again at the default claim slack when the guard refuses one, copper they leave dangling goes. Kept only when the connection joins and no net of the window has more open connections, else all goes back. Row engine repair, repair_nets_moved; or repair (why not); answer repair {tried, kept, passes, windows[]}; at most repair_max windows (50); it writes, so a grid dry run has none"},
-                        "repair_margin_mm":{"type":"number","default":3},"repair_cell_mm":{"type":"number","default":0.025},"repair_rounds":{"type":"integer","default":80},"repair_patience":{"type":"integer","default":25,"description":"the joint oracle's patience: rounds with no better solution before they end"},"repair_max_nets":{"type":"integer","default":60},"repair_max_work_m":{"type":"number","default":2000},"repair_max":{"type":"integer","default":50},"quality_gate":{"type":"boolean","default":true,"description":"a connection laid by any engine (not a differential pair's) whose way through its net's copper has more than quality_max_vias vias or is longer than quality_max_detour times the straight distance between its ends plus quality_detour_slack_mm (a way through other pads of the net judged leg by leg between them) is taken up again (the copper no other pad needs) and stays open: row quality (why), reason, quality_engine; the oracle's pass and the repair refuse such a way before keeping it (a repair also when it makes a laid connection of its window's nets so); every routed row has way_length_mm, way_vias; a row laid again within the limits after a refusal keeps the refusal as quality_refused; the grid search steps only where a leg can stay within the limits and looks once in a window as wide as that bound when its path runs through room another net holds; answer quality {refused, relaid, kept_over: laid over the limits because the way is other pads' too}"},"quality_max_vias":{"type":"integer","default":4},"quality_max_detour":{"type":"number","default":2},"quality_detour_slack_mm":{"type":"number","default":5},"repair_passes":{"type":"integer","default":3,"description":"the oracle's pass and the repair run again while a repair was kept (the copper it moved may free a connection given up before), at most this many times; a window is tried again only when a kept repair's window or a route the oracle's pass laid since its last try touches it"},
+                        "repair_margin_mm":{"type":"number","default":3},"repair_cell_mm":{"type":"number","default":0.025},"repair_rounds":{"type":"integer","default":80},"repair_patience":{"type":"integer","default":25,"description":"the joint oracle's patience: rounds with no better solution before they end"},"repair_max_nets":{"type":"integer","default":60},"repair_max_work_m":{"type":"number","default":2000},"repair_max":{"type":"integer","default":50},"quality_gate":{"type":"boolean","default":true,"description":"a connection laid by any engine (not a differential pair's) whose way through its net's copper has more than quality_max_vias vias or is longer than quality_max_detour times the straight distance between its ends plus quality_detour_slack_mm (a way through other pads of the net judged leg by leg between them) is taken up again (the copper no other pad needs) and stays open: row quality (why), reason, quality_engine; the oracle's pass and the repair refuse such a way before keeping it (a repair also when it makes a laid connection of its window's nets so); what the gate takes up after the passes, and the connections that parts, get one more oracle's pass within the limits (profile gate_tail_rows); every routed row has way_length_mm, way_vias; a row laid again within the limits after a refusal keeps the refusal as quality_refused; the grid search steps only where a leg can stay within the limits and looks once in a window as wide as that bound when its path runs through room another net holds; answer quality {refused, relaid, kept_over: laid over the limits because the way is other pads' too}"},"quality_max_vias":{"type":"integer","default":4},"quality_max_detour":{"type":"number","default":2},"quality_detour_slack_mm":{"type":"number","default":5},"repair_passes":{"type":"integer","default":3,"description":"the oracle's pass and the repair run again while a repair was kept (the copper it moved may free a connection given up before), at most this many times; a window is tried again only when a kept repair's window or a route the oracle's pass laid since its last try touches it"},
                         "oracle_pass":{"type":"boolean","default":true,"description":"a connection still open after every pass, the grid engine's too (not a differential pair's nets) gets a last try along the path pcb_route_oracle proves at the narrowest track the rules allow the net at either end (the class width with neck_down off): smoothed to lines at 0/45/90 degrees where the guard lets them, laid by the router through those corners and widened back as the narrowest try is (profile.pass oracle); the oracle's path has the fewest vias, on the call's layers, none in a chip's ring of pins (as the plan). The row says engine oracle when it routes; oracle_verdict (routable, unknown, unroutable) and oracle_reason when not; oracle_args, the arguments it asked pcb_route_oracle with; oracle_refused, why the guard refused the path's line on from where it stopped (walls_way_out_of a pad, or the guard's violations)"},
                         "oracle_exact":{"type":"boolean","default":false,"description":"the oracle's pass lays its smoothed path as it is (tracks through its corners, a through via at each layer change), not through the router first; the router's line is laid that way anyway when the guard rejects it"},
                         "oracle_via_cost_mm":{"type":"number","minimum":0,"default":2,"description":"the oracle's pass asks for the path of the least length plus this per via"},
