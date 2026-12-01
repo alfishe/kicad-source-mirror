@@ -2398,6 +2398,8 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         return KOPENAPI_RESULT::Error( 400, "width: min or opt" );
 
     const bool optWidth = widthMode == "opt";
+    // every net's width is its minimum one (opt asked, the rules' preferred widths no wider)
+    bool widthsAsMin = true;
     std::map<std::tuple<std::string, int, int, int>, int>     classOf;
     std::vector<ORACLE_PROBE>                                 classes;
 
@@ -2488,6 +2490,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         job.probe.width = ds.m_TrackMinWidth;
         job.probe.vias = vias;
         bool viaSet = false;
+        int  minWidth = ds.m_TrackMinWidth;
 
         for( BOARD_CONNECTED_ITEM* item : items )
         {
@@ -2499,6 +2502,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             PAD* pad = static_cast<PAD*>( item );
             const KOPENAPI_RULE_TRACK rt = KopenapiRuleTrack( board, code, pad->GetPosition(), pad->GetPrincipalLayer() );
             job.probe.width = std::max( job.probe.width, optWidth ? std::max( rt.min, rt.opt ) : rt.min );
+            minWidth = std::max( minWidth, rt.min );
 
             if( !viaSet )
             {
@@ -2515,6 +2519,8 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             job.probe.viaDia = rv.dia;
             job.probe.viaDrill = rv.drill;
         }
+
+        widthsAsMin &= job.probe.width == minWidth;
 
         const NETCLASS* nc = info->GetNetClass();
         job.clearance = std::max( ds.m_MinClearance, nc ? nc->GetClearance() : 0 );
@@ -4042,6 +4048,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
     if( blind )
         out["stopped_blind"] = true;
     out["best_round"] = bestRound;
+    out["widths_as_min"] = widthsAsMin;
 
     // a proof that not all fit: a rectangle round a hot square whose boundary more nets must cross (copper
     // inside and outside, none of it on the boundary) than tracks fit along it. The room is an upper
@@ -4251,7 +4258,7 @@ KOPENAPI_REGISTER( "pcb_route_oracle_joint",
                    "clearances (lay them and run DRC to prove it). Otherwise per net: joined, cells_shared. "
                    "result[]: net, islands, joined, cells_shared, islands_without_cells (an island with no cell a track centre of the net may take on the pessimistic grid, named by its pad: never joined at this cell), width_mm, via_mm, paths (per joined island: "
                    "[{at, layer}], a layer change is a via), paths_over_limits (max_vias / max_detour); rounds[]: nets_sharing, cells_shared, nets_unjoined, nets_over_limits, length_mm; "
-                   "nets_over_limits: converged needs none; stopped_blind (stop_blind); stalled (no net shares, those over the "
+                   "nets_over_limits: converged needs none; stopped_blind (stop_blind); widths_as_min (every net solved at its minimum width); stalled (no net shares, those over the "
                    "limits no better for 3 rounds with their vias as dear as they get: the rounds end); "
                    "build_ms (the grids), negotiate_ms",
                    R"json({"type":"object","properties":{

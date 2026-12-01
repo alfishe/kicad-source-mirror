@@ -18350,7 +18350,18 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                     tries.push_back( { { "nets", solving.size() }, { "unjoined", unjoined }, { "sharing", sharing },
                                        { "ends_without_cells", blind }, { "converged", solved }, { "slack", aSlack }, { "width", aWidth }, { "grid_align", aAlign } } );
-                    profile.repairTries.push_back( { { "net", job.net }, { "width", aWidth }, { "ms", std::round( tryMs ) } } );
+                    {
+                        // per round: nets sharing, cells shared, nets unjoined, nets over the limits
+                        nlohmann::json trail = nlohmann::json::array();
+
+                        for( const nlohmann::json& r : answer.body.value( "rounds", nlohmann::json::array() ) )
+                            trail.push_back( { r.value( "nets_sharing", 0 ), r.value( "cells_shared", 0 ), r.value( "nets_unjoined", 0 ),
+                                               r.value( "nets_over_limits", 0 ) } );
+
+                        profile.repairTries.push_back( { { "net", job.net }, { "width", aWidth }, { "ms", std::round( tryMs ) },
+                                                         { "best_round", answer.body.value( "best_round", -1 ) },
+                                                         { "converged", solved }, { "rounds", trail } } );
+                    }
 
                     if( !solved )
                     {
@@ -18524,6 +18535,13 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                     if( t.afterRefusal && !wasRefused )
                         break;
+
+                    // the minimum width the same as the preferred one tried: the same solve again
+                    if( !t.afterRefusal && std::string( t.width ) == "min" && answer.status < 400
+                        && answer.body.value( "widths_as_min", false ) && !answer.body.value( "stopped_blind", false ) )
+                    {
+                        continue;
+                    }
 
                     if( refused )
                     {
