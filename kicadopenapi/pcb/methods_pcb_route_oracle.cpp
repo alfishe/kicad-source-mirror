@@ -3080,6 +3080,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         return pcbIUScale.IUTomm( grid.cell ) * cellSteps;
     };
     int                           bestRound = -1;
+    bool                          stalled = false;
 
     // the first round: every net alone in its window, the whole board where the window is too small
     for( size_t j = 0; j < jobs.size() && !stopped; ++j )
@@ -3166,6 +3167,17 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         if( !nets && !overNets )
         {
             converged = unjoined == 0;
+            break;
+        }
+
+        // nothing shared, the vias of every net over the limits as dear as they get, and no better for
+        // a few rounds: the paths left over the limits stay so
+        const bool escalating = std::any_of( jobs.begin(), jobs.end(), []( const JOB& aJob )
+                                             { return aJob.over && aJob.overVias && aJob.viaPenalty < 64.f; } );
+
+        if( !nets && !escalating && round - bestRound >= 3 )
+        {
+            stalled = true;
             break;
         }
 
@@ -3656,6 +3668,9 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
     out["nets_sharing"] = sharing;
     out["rounds"] = rounds;
     out["stopped"] = stopped;
+
+    if( stalled )
+        out["stalled"] = true;
     out["work_m"] = work / 1e6;
     out["result"] = nets;
     out["ms"] = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - started ).count();
@@ -3678,7 +3693,8 @@ KOPENAPI_REGISTER( "pcb_route_oracle_joint",
                    "clearances (lay them and run DRC to prove it). Otherwise per net: joined, cells_shared. "
                    "result[]: net, islands, joined, cells_shared, islands_without_cells (an island with no cell a track centre of the net may take on the pessimistic grid, named by its pad: never joined at this cell), width_mm, via_mm, paths (per joined island: "
                    "[{at, layer}], a layer change is a via), paths_over_limits (max_vias / max_detour); rounds[]: nets_sharing, cells_shared, nets_unjoined, nets_over_limits, length_mm; "
-                   "nets_over_limits: converged needs none; stopped_blind (stop_blind); "
+                   "nets_over_limits: converged needs none; stopped_blind (stop_blind); stalled (no net shares, those over the "
+                   "limits no better for 3 rounds with their vias as dear as they get: the rounds end); "
                    "build_ms (the grids), negotiate_ms",
                    R"json({"type":"object","properties":{
                         "nets":{"type":"array","items":{"type":"string"},"description":"only these nets (default every net with more than one island)"},
