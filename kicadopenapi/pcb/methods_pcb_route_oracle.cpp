@@ -2640,6 +2640,45 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             }
         }
 
+        // with max_vias: where the net's copper changes layer (its vias, its pads with a hole) and its pads'
+        // centres, to count the vias on its copper from a joint to the nearest pad as the gate does
+        std::vector<uint8_t> layerChange;
+        std::vector<size_t>  padStates;
+
+        if( qMaxVias > 0 )
+        {
+            layerChange.assign( wc, 0 );
+
+            auto localCell = [&]( const VECTOR2I& aAt ) -> int64_t
+            {
+                const int x = ( aAt.x - grid.origin.x ) / grid.cell - x0, y = ( aAt.y - grid.origin.y ) / grid.cell - y0;
+                return x < 0 || y < 0 || x >= wx || y >= wy ? -1 : (int64_t) y * wx + x;
+            };
+
+            for( size_t k = 0; k < aJob.islands.size(); ++k )
+            {
+                for( BOARD_CONNECTED_ITEM* item : aJob.islands[k] )
+                {
+                    const int64_t c = localCell( item->GetPosition() );
+
+                    if( c < 0 )
+                        continue;
+
+                    if( item->Type() == PCB_VIA_T || ( item->Type() == PCB_PAD_T && static_cast<PAD*>( item )->HasHole() ) )
+                        layerChange[c] = 1;
+
+                    if( item->Type() != PCB_PAD_T )
+                        continue;
+
+                    for( int l = 0; l < L; ++l )
+                    {
+                        if( island[(size_t) l * wc + c] == (int16_t) k )
+                            padStates.push_back( (size_t) l * wc + c );
+                    }
+                }
+            }
+        }
+
         aJob.exitEnds.clear();
 
         for( const EXIT& e : exitsOf[(size_t) ( &aJob - jobs.data() )] )
@@ -2777,6 +2816,76 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 return false;
             };
 
+            // per state of the net's copper: the fewest vias on it to a pad (the tree and each island apart)
+            constexpr int16_t NO_PAD = std::numeric_limits<int16_t>::max();
+            std::vector<int16_t> padVias;
+
+            if( qMaxVias > 0 )
+            {
+                padVias.assign( wc * L, NO_PAD );
+                std::deque<size_t> todo;
+
+                auto group = [&]( size_t aS ) -> int { return tree[aS] ? -2 : island[aS]; };
+
+                for( size_t st : padStates )
+                {
+                    if( group( st ) != -1 && padVias[st] != 0 )
+                    {
+                        padVias[st] = 0;
+                        todo.push_front( st );
+                    }
+                }
+
+                while( !todo.empty() )
+                {
+                    const size_t st = todo.front();
+                    todo.pop_front();
+                    const int    gr = group( st ), l = (int) ( st / wc );
+                    const size_t i = st % wc;
+                    const int    x = (int) ( i % wx ), y = (int) ( i / wx );
+
+                    for( int d = 0; d < 8; ++d )
+                    {
+                        const int nx = x + DX[d], ny = y + DY[d];
+
+                        if( nx < 0 || ny < 0 || nx >= wx || ny >= wy )
+                            continue;
+
+                        const size_t n = (size_t) l * wc + (size_t) ny * wx + nx;
+
+                        if( group( n ) == gr && padVias[n] > padVias[st] )
+                        {
+                            padVias[n] = padVias[st];
+                            todo.push_front( n );
+                        }
+                    }
+
+                    if( !layerChange[i] )
+                        continue;
+
+                    for( int m = 0; m < L; ++m )
+                    {
+                        const size_t n = (size_t) m * wc + i;
+
+                        if( m != l && group( n ) == gr && padVias[n] > padVias[st] + 1 )
+                        {
+                            padVias[n] = padVias[st] + 1;
+                            todo.push_back( n );
+                        }
+                    }
+                }
+            }
+
+            auto viasToPad = [&]( size_t aS, int aIsland ) -> int
+            {
+                if( padVias.empty() )
+                    return 0;
+
+                return padVias[aS] != NO_PAD ? padVias[aS] : aJob.islandVias[aIsland];
+            };
+
+            const float onCopperVia = viaCost * aJob.viaPenalty;
+
             // a path whose own vias come nearer each other than hole to hole is searched again with no
             // other via round the first of them
             const int           viaGap = ( aJob.probe.viaDrill + h2h + slack + grid.cell - 1 ) / grid.cell;
@@ -2803,25 +2912,44 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 {
                     if( tree[s] )
                     {
-                        g[s] = 0;
-                        open.push( h( s ), (uint32_t) s );
+                        g[s] = onCopperVia * viasToPad( s, 0 );
+                        open.push( g[s] + h( s ), (uint32_t) s );
                     }
                 }
 
                 reached = -1;
+
+                // an end on an island whose copper still has vias to its pad: the search goes on while a
+                // cheaper end may come
+                float   endCost = std::numeric_limits<float>::max();
+                int64_t endState = -1;
 
                 while( !open.empty() )
                 {
                     const auto [f, s] = open.pop();
                     work++;
 
+                    if( endState >= 0 && f >= endCost )
+                        break;
+
                     if( f - h( s ) > g[s] + 1e-3f )
                         continue;
 
                     if( island[s] >= 0 && !joined[island[s]] )
                     {
-                        reached = s;
-                        break;
+                        const float extra = onCopperVia * viasToPad( s, island[s] );
+
+                        if( extra <= 0 && g[s] < endCost )
+                        {
+                            endState = s;
+                            break;
+                        }
+
+                        if( g[s] + extra < endCost )
+                        {
+                            endCost = g[s] + extra;
+                            endState = s;
+                        }
                     }
 
                     const int    l = (int) ( s / wc );
@@ -2888,6 +3016,8 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                         }
                     }
                 }
+
+                reached = endState;
 
                 if( reached < 0 )
                     break;
@@ -2971,7 +3101,8 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 }
 
                 const int16_t from = island[local( path.front() )];
-                const int     onWay = pathVias + ( from >= 0 ? aJob.islandVias[from] : 0 ) + aJob.islandVias[island[reached]];
+                const int     onWay = pathVias + viasToPad( local( path.front() ), from >= 0 ? from : 0 )
+                                      + viasToPad( (size_t) reached, island[reached] );
                 const size_t  a = path.front() % cells, b = path.back() % cells;
                 const double  straight = std::hypot( (double) (int) ( b % grid.nx ) - (int) ( a % grid.nx ),
                                                      (double) (int) ( b / grid.nx ) - (int) ( a / grid.nx ) );
@@ -2997,6 +3128,9 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                     aJob.viaCells.push_back( path[j] % cells );
 
                     const size_t li = local( path[j] ) % wc;
+
+                    if( !layerChange.empty() )
+                        layerChange[li] = 1;
                     const int    vx = (int) ( li % wx ), vy = (int) ( li / wx );
 
                     for( const auto& [dx, dy] : disc( aJob.probe.viaDrill + h2h + slack ) )
