@@ -17862,6 +17862,9 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
             auto netName = [&]( int aNet ) { return str( UnescapeString( board->FindNet( aNet )->GetNetname() ) ); };
 
+            // per connection: nets whose copper its window keeps as it is (laid again, they went over the limits)
+            std::map<size_t, std::set<int>> keepOwn;
+
             for( size_t index = 0; joint && lay && index < jobs.size() && !KopenapiJobCancelled(); ++index )
             {
                 JOB& job = jobs[index];
@@ -17944,7 +17947,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     {
                         const int n = t->GetNetCode();
 
-                        if( t->IsLocked() || n <= 0 || zoneNets.count( n ) || coupledNets.count( n ) || ( !anyUnlocked && !mine.count( t->m_Uuid ) )
+                        if( t->IsLocked() || n <= 0 || zoneNets.count( n ) || coupledNets.count( n ) || keepOwn[index].count( n )
+                            || ( !anyUnlocked && !mine.count( t->m_Uuid ) )
                             || !std::any_of( boxes.begin(), boxes.end(), [&]( const BOX2I& b ) { return t->HitTest( b, false, 0 ); } ) )
                         {
                             continue;
@@ -18172,6 +18176,97 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                         overBefore[k] = { path.length, path.vias };
                 }
 
+                // the other nets' joined pads (pairs of a shortest tree over each net's pads) and their ways
+                // before: a net the window moves keeps within the limits, or no worse than it was
+                struct PAD_WAY
+                {
+                    int         net;
+                    const PAD*  a;
+                    const PAD*  b;
+                    double      length;
+                    int         vias;
+                    bool        over;
+                };
+
+                std::vector<PAD_WAY> padWays;
+
+                auto wayOver = [&]( const COPPER_PATH& aPath, std::string* aWhy ) -> bool
+                {
+                    for( const COPPER_PATH::LEG& leg : aPath.legs )
+                    {
+                        const double straight = ( VECTOR2D( leg.to->GetPosition() ) - VECTOR2D( leg.from->GetPosition() ) ).EuclideanNorm();
+                        const double most = qualityMaxDetour * straight + qualitySlack;
+
+                        if( leg.vias > qualityMaxVias || leg.length > most )
+                        {
+                            if( aWhy )
+                            {
+                                *aWhy = leg.vias > qualityMaxVias ? std::to_string( leg.vias ) + " vias on its way"
+                                                                  : std::to_string( (int) std::lround( pcbIUScale.IUTomm( leg.length ) ) ) + " mm long, at most "
+                                                                            + std::to_string( (int) std::lround( pcbIUScale.IUTomm( most ) ) );
+                            }
+
+                            return true;
+                        }
+                    }
+
+                    return false;
+                };
+
+                if( qualityGate )
+                {
+                    std::map<int, std::vector<const PAD*>> padsOf;
+
+                    for( FOOTPRINT* fp : board->Footprints() )
+                    {
+                        for( PAD* pad : fp->Pads() )
+                        {
+                            if( pad->GetNetCode() > 0 && pad->GetNetCode() != netCode && nets.count( pad->GetNetCode() ) )
+                                padsOf[pad->GetNetCode()].push_back( pad );
+                        }
+                    }
+
+                    for( const auto& [n, pads] : padsOf )
+                    {
+                        if( pads.size() < 2 || pads.size() > 16 )
+                            continue;
+
+                        std::vector<bool>   in( pads.size(), false );
+                        std::vector<double> dist( pads.size(), std::numeric_limits<double>::max() );
+                        std::vector<size_t> near( pads.size(), 0 );
+                        dist[0] = 0;
+
+                        for( size_t step = 0; step < pads.size(); ++step )
+                        {
+                            size_t u = SIZE_MAX;
+
+                            for( size_t i = 0; i < pads.size(); ++i )
+                            {
+                                if( !in[i] && ( u == SIZE_MAX || dist[i] < dist[u] ) )
+                                    u = i;
+                            }
+
+                            in[u] = true;
+
+                            if( step > 0 )
+                            {
+                                const COPPER_PATH path = copperPath( board, pads[near[u]], pads[u] );
+
+                                if( path.joined )
+                                    padWays.push_back( { n, pads[near[u]], pads[u], path.length, path.vias, wayOver( path, nullptr ) } );
+                            }
+
+                            for( size_t i = 0; i < pads.size(); ++i )
+                            {
+                                const double d = ( VECTOR2D( pads[i]->GetPosition() ) - VECTOR2D( pads[u]->GetPosition() ) ).EuclideanNorm();
+
+                                if( !in[i] && d < dist[i] )
+                                    dist[i] = d, near[i] = u;
+                            }
+                        }
+                    }
+                }
+
                 for( PCB_TRACK* t : board->Tracks() )
                 {
                     if( !nets.count( t->GetNetCode() ) )
@@ -18306,7 +18401,6 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 auto solve = [&]( bool aSlack, const char* aWidth, const char* aAlign ) -> bool
                 {
                 solved = false;
-
                 for( int round = 0; round < 4 && !solved; ++round )
                 {
                     nlohmann::json names = nlohmann::json::array();
@@ -18356,10 +18450,16 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     bool          shut = false;
                     nlohmann::json unjoined = nlohmann::json::array(), sharing = nlohmann::json::array();
 
-                    nlohmann::json blind = nlohmann::json::array();
+                    nlohmann::json blind = nlohmann::json::array(), overNets = nlohmann::json::array();
 
                     for( const nlohmann::json& n : answer.body.value( "result", nlohmann::json::array() ) )
                     {
+                        if( n.value( "paths_over_limits", 0 ) > 0 )
+                        {
+                            overNets.push_back( { { "net", n.value( "net", std::string() ) }, { "by", n.value( "over_by", nlohmann::json() ) },
+                                                  { "worst", n.value( "over_worst", nlohmann::json() ) } } );
+                        }
+
                         for( const nlohmann::json& end : n.value( "islands_without_cells", nlohmann::json::array() ) )
                             blind.push_back( end );
 
@@ -18371,6 +18471,9 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                     tries.push_back( { { "nets", solving.size() }, { "unjoined", unjoined }, { "sharing", sharing },
                                        { "ends_without_cells", blind }, { "converged", solved }, { "slack", aSlack }, { "width", aWidth }, { "grid_align", aAlign } } );
+
+                    if( !overNets.empty() )
+                        tries.back()["over"] = overNets;
                     {
                         // per round: nets sharing, cells shared, nets unjoined, nets over the limits
                         nlohmann::json trail = nlohmann::json::array();
@@ -18381,7 +18484,10 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                         profile.repairTries.push_back( { { "net", job.net }, { "width", aWidth }, { "ms", std::round( tryMs ) },
                                                          { "best_round", answer.body.value( "best_round", -1 ) },
-                                                         { "converged", solved }, { "rounds", trail } } );
+                                                         { "converged", solved }, { "rounds", trail },
+                                                         { "stop", answer.body.value( "stalled", false ) ? "stalled"
+                                                                   : answer.body.value( "stopped_no_better", false ) ? "no_better"
+                                                                   : solved ? "converged" : "rounds" } } );
                     }
 
                     if( !solved )
@@ -18425,6 +18531,32 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     if( solved )
                         break;
 
+                    // all joined, the connection clear, at the last width: a few nets still sharing keep their
+                    // own copper as well (many sharing: the window does not fit, holding them only takes time)
+                    const bool lastWidth = std::string( aWidth ) == "min" || answer.body.value( "widths_as_min", false );
+
+                    if( !shut && back.empty() && lastWidth )
+                    {
+                        std::set<int> crowded;
+                        bool          mine = false;
+
+                        for( const nlohmann::json& n : answer.body.value( "result", nlohmann::json::array() ) )
+                        {
+                            NETINFO_ITEM* info = KopenapiFindNet( board, n.value( "net", std::string() ) );
+
+                            if( !info || n.value( "cells_shared", 0 ) == 0 )
+                                continue;
+
+                            if( info->GetNetCode() == netCode )
+                                mine = true;
+                            else
+                                crowded.insert( info->GetNetCode() );
+                        }
+
+                        if( !mine && crowded.size() <= std::max<size_t>( 2, solving.size() / 10 ) )
+                            back = crowded;
+                    }
+
                     if( shut || back.empty() )
                     {
                         why = shut ? "the joint oracle joins it in no way with the window's copper taken up"
@@ -18450,6 +18582,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 // the converged paths laid through the guard
                 std::vector<KIID> laidNow;
                 bool              refused = false;
+                int               overNeighbour = -1;
 
                 auto layAll = [&]() -> bool
                 {
@@ -18700,12 +18833,35 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                             ok = false;
                             why = "laid, " + ( k == index ? std::string( "the connection" ) : jobs[k].net ) + " " + fault;
                             qualityRefused++;
+
+                            if( k != index && jobs[k].from )
+                                overNeighbour = jobs[k].from->GetNetCode();
                         }
                         else if( k == index && path.joined )
                         {
                             row["way_length_mm"] = std::round( pcbIUScale.IUTomm( path.length ) * 1000.0 ) / 1000.0;
                             row["way_vias"] = path.vias;
                         }
+                    }
+
+                    for( const PAD_WAY& w : padWays )
+                    {
+                        if( !ok )
+                            break;
+
+                        const COPPER_PATH path = copperPath( board, w.a, w.b );
+                        std::string       fault;
+
+                        if( !path.joined || !wayOver( path, &fault ) )
+                            continue;
+
+                        if( w.over && path.length <= w.length + pcbIUScale.mmToIU( 0.01 ) && path.vias <= w.vias )
+                            continue;
+
+                        ok = false;
+                        why = "laid, " + netName( w.net ) + " over the quality limits: " + fault;
+                        qualityRefused++;
+                        overNeighbour = w.net;
                     }
                 }
 
@@ -18730,6 +18886,17 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     row["repair"] = why;
                     row["repair_window"] = note;
                     repairNotes.push_back( note );
+
+                    // a neighbour laid again over the limits: the window once more with its copper as it was
+                    if( overNeighbour > 0 && overNeighbour != netCode && keepOwn[index].size() < 3
+                        && keepOwn[index].insert( overNeighbour ).second )
+                    {
+                        note["kept_as_is"] = netName( overNeighbour );
+                        repairNotes.back() = note;
+                        triedUpTo.erase( index );
+                        --index;
+                    }
+
                     continue;
                 }
 
@@ -27091,7 +27258,7 @@ KOPENAPI_REGISTER( "pcb_route",
                         "variants":{"type":"integer","default":0,"description":"grid: how many of the built-in variants (pcb_route_strategies) run in parallel; 0 one per two cores, as many as half the available memory holds (grid.lane_mb, grid.lanes_memory_allows)"},
                         "plane_layers":{"type":"boolean","default":false,"description":"route on plane layers too (type power in the stack-up, or an inner layer more than half of which one net's pours cover): skipped by default, a track would cut the plane; the answer lists plane_layers_skipped"},
                         "under_parts":{"type":"string","enum":["allow","avoid"],"default":"allow","description":"avoid: no track or via of this call (grid and pns) inside the ring of pads of a quad package (QFP / QFN / LGA, pads on four sides) on its side - tracks there can wall its other pins in (blocked_by names them); with an exposed pad the ring between the pad rows and the exposed pad is kept out (the exposed pad and its clearance stay open); BGAs stay open; the answer lists kept_out_under. Costs routes on a crowded board (TC-13: 77 -> 70 of 81)"},
-                        "repair":{"type":"boolean","default":true,"description":"a connection still open after the oracle's pass is solved again with its neighbours: in a window round its ends (repair_margin_mm, default 3) the movable copper (this call's; any unlocked with rip_up_scope unlocked; never locked, a pair laid coupled or a zone net's) is taken up, cut at the window's edge, and pcb_route_oracle_joint solves those nets together (repair_cell_mm 0.025, repair_rounds 80, repair_max_work_m 2000, claim slack 0; a window of more than repair_max_nets 60 nets narrows to 2/3, 1/2, 1/3 of the margin, then becomes a corridor of 0.5 mm tiles along a guide path the oracle finds with the movable copper no obstacle and round the ends, narrowing the same way; row repair_window margin_mm, corridor, boxes; not tried when still over); a net it cannot join again gets its copper back and the rest is solved round it; the converged paths are laid through the guard (at the rules' width, else the oracle's), solved again at the default claim slack when the guard refuses one, copper they leave dangling goes. Kept only when the connection joins and no net of the window has more open connections, else all goes back. Row engine repair, repair_nets_moved; or repair (why not); answer repair {tried, kept, passes, windows[]}; at most repair_max windows (50); it writes, so a grid dry run has none"},
+                        "repair":{"type":"boolean","default":true,"description":"a connection still open after the oracle's pass is solved again with its neighbours: in a window round its ends (repair_margin_mm, default 3) the movable copper (this call's; any unlocked with rip_up_scope unlocked; never locked, a pair laid coupled or a zone net's) is taken up, cut at the window's edge, and pcb_route_oracle_joint solves those nets together (repair_cell_mm 0.025, repair_rounds 80, repair_max_work_m 2000, claim slack 0; a window of more than repair_max_nets 60 nets narrows to 2/3, 1/2, 1/3 of the margin, then becomes a corridor of 0.5 mm tiles along a guide path the oracle finds with the movable copper no obstacle and round the ends, narrowing the same way; row repair_window margin_mm, corridor, boxes; not tried when still over); a net it cannot join again gets its copper back and the rest is solved round it; the converged paths are laid through the guard (at the rules' width, else the oracle's), solved again at the default claim slack when the guard refuses one, copper they leave dangling goes. Kept only when the connection joins and no net of the window has more open connections, else all goes back. Row engine repair, repair_nets_moved; or repair (why not); answer repair {tried, kept, passes, windows[]: tries[] with over [{net, by, worst}] for nets left over the limits}; at most repair_max windows (50); it writes, so a grid dry run has none"},
                         "repair_margin_mm":{"type":"number","default":3},"repair_cell_mm":{"type":"number","default":0.025},"repair_rounds":{"type":"integer","default":80},"repair_patience":{"type":"integer","default":25,"description":"the joint oracle's patience: rounds with no better solution before they end"},"repair_max_nets":{"type":"integer","default":60},"repair_max_work_m":{"type":"number","default":2000},"repair_max":{"type":"integer","default":50},"quality_gate":{"type":"boolean","default":true,"description":"a connection laid by any engine (not a differential pair's) whose way through its net's copper has more than quality_max_vias vias or is longer than quality_max_detour times the straight distance between its ends plus quality_detour_slack_mm (a way through other pads of the net judged leg by leg between them) is taken up again (the copper no other pad needs) and stays open: row quality (why), reason, quality_engine; the oracle's pass and the repair refuse such a way before keeping it (a repair also when it makes a laid connection of its window's nets so); what the gate takes up after the passes, and the connections that parts, get one more oracle's pass within the limits (profile gate_tail_rows); every routed row has way_length_mm, way_vias; a row laid again within the limits after a refusal keeps the refusal as quality_refused; the grid search steps only where a leg can stay within the limits and looks once in a window as wide as that bound when its path runs through room another net holds; answer quality {refused, relaid, kept_over: laid over the limits because the way is other pads' too}"},"quality_max_vias":{"type":"integer","default":4},"quality_max_detour":{"type":"number","default":2},"quality_detour_slack_mm":{"type":"number","default":5},"repair_passes":{"type":"integer","default":3,"description":"the oracle's pass and the repair run again while a repair was kept (the copper it moved may free a connection given up before), at most this many times; a window is tried again only when a kept repair's window or a route the oracle's pass laid since its last try touches it"},
                         "oracle_pass":{"type":"boolean","default":true,"description":"a connection still open after every pass, the grid engine's too (not a differential pair's nets) gets a last try along the path pcb_route_oracle proves at the narrowest track the rules allow the net at either end (the class width with neck_down off): smoothed to lines at 0/45/90 degrees where the guard lets them, laid by the router through those corners and widened back as the narrowest try is (profile.pass oracle); the oracle's path has the fewest vias, on the call's layers, none in a chip's ring of pins (as the plan). The row says engine oracle when it routes; oracle_verdict (routable, unknown, unroutable) and oracle_reason when not; oracle_args, the arguments it asked pcb_route_oracle with; oracle_refused, why the guard refused the path's line on from where it stopped (walls_way_out_of a pad, or the guard's violations)"},
                         "oracle_exact":{"type":"boolean","default":false,"description":"the oracle's pass lays its smoothed path as it is (tracks through its corners, a through via at each layer change), not through the router first; the router's line is laid that way anyway when the guard rejects it"},
