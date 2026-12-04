@@ -2391,6 +2391,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         std::vector<std::vector<BOARD_CONNECTED_ITEM*>> islands;
         BOX2I                                           box;
         bool                                            wide = false;    // searched over the whole board
+        bool                                            cut = false;     // its last search reached its window's edge inside the board
         std::vector<std::vector<size_t>>                paths;           // per joined island: layer * cells + cell
         std::vector<size_t>                             trackStates;
         std::vector<size_t>                             viaCells;
@@ -2406,6 +2407,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         bool                                            overVias = false;
         bool                                            overLength = false;
         nlohmann::json                                  overWorst;       // the path most over: vias, length_mm, most_mm
+        uint32_t                                        routedAt = 0;    // the step of its last route (0: none)
     };
 
     std::vector<JOB>                                          jobs;
@@ -3020,6 +3022,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
     const int    margin = std::max( 1, (int) ( pcbIUScale.mmToIU( aArgs.value( "margin_mm", 3.0 ) ) / grid.cell ) );
     const double workCap = aArgs.value( "max_work_m", 20000.0 ) * 1e6;
     double       work = 0;
+    int          searches = 0;   // searches started (per join, again when a path's vias come too near or past the bound)
 
     COST_QUEUE open;
 
@@ -3033,6 +3036,8 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         const std::vector<uint8_t>&  claimV = claimVia[aJob.cls];
 
         int x0 = 0, y0 = 0, x1 = grid.nx - 1, y1 = grid.ny - 1;
+
+        aJob.cut = false;
 
         if( !aJob.wide )
         {
@@ -3273,15 +3278,28 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                     foci.clear();
             }
 
+            // per cell of the window: 0 not judged yet, 1 inside, 2 outside (the search steps into a cell many times)
+            std::vector<uint8_t> boundSeen( foci.empty() ? 0 : wc, 0 );
+
             auto inBound = [&]( int aX, int aY )
             {
+                uint8_t& seen = boundSeen[(size_t) aY * wx + aX];
+
+                if( seen )
+                    return seen == 1;
+
+                seen = 2;
+
                 for( const FOCUS& f : foci )
                 {
                     if( std::hypot( aX - f.ax, aY - f.ay ) + std::hypot( aX - f.bx, aY - f.by ) <= f.most )
-                        return true;
+                    {
+                        seen = 1;
+                        break;
+                    }
                 }
 
-                return false;
+                return seen == 1;
             };
 
             // per state of the net's copper: the fewest vias on it to a pad (the tree and each island apart)
@@ -3393,6 +3411,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 };
 
                 open.clear();
+                searches++;
 
                 auto h = [&]( size_t s )
                 {
@@ -3454,6 +3473,13 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                     const int    l = (int) ( s / wc );
                     const size_t i = s % wc;
                     const int    x = (int) ( i % wx ), y = (int) ( i / wx );
+
+                    // a cell on the window's edge taken before the end: a way past the edge may cost less
+                    if( ( x == 0 && x0 > 0 ) || ( y == 0 && y0 > 0 ) || ( x == wx - 1 && x1 < grid.nx - 1 )
+                        || ( y == wy - 1 && y1 < grid.ny - 1 ) )
+                    {
+                        aJob.cut = true;
+                    }
 
                     for( int d = 0; d < 8; ++d )
                     {
@@ -3708,7 +3734,11 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         present = std::clamp( warmPresent, present, presentMax );
     const float historyStep = (float) aArgs.value( "history", 1.0 );
     // every net each round, so one in the way of another moves too; else only the nets that share
-    const bool  rerouteAll = aArgs.value( "reroute", std::string( "all" ) ) == "all";
+    const std::string rerouteMode = aArgs.value( "reroute", std::string( "all" ) );
+    const bool  rerouteAll = rerouteMode != "sharing";
+    // "all" passes a net by whose path costs no more than when it was routed and in whose search window
+    // no copper was taken away since: its search would find the same way
+    const bool  skipUnchanged = rerouteMode == "all";
 
     nlohmann::json rounds = nlohmann::json::array();
     bool           converged = false;
@@ -3755,6 +3785,82 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
     bool                          stalled = false;
     bool                          impatient = false;
 
+    // per route a step; where copper was taken away (a cell) and history raised (a state), the step it happened
+    uint32_t              step = 0, lastRelease = 0, lastRaise = 0;
+    std::vector<uint32_t> released( cells, 0 ), raised( history.size(), 0 ), raisedVia( historyVia.size(), 0 );
+    int                   claimReach = 0;
+
+    for( size_t c = 0; c < C; ++c )
+        claimReach = std::max( { claimReach, classes[c].width, classes[c].viaDia, classes[c].viaDrill } );
+
+    for( const JOB& job : jobs )
+        claimReach = std::max( { claimReach, job.probe.width, job.probe.viaDia, job.probe.viaDrill } );
+
+    claimReach = ( claimReach + *std::max_element( classClearance.begin(), classClearance.end() ) + std::max( holeClr, h2h )
+                   + slack ) / grid.cell + 2;
+
+    auto statesOf = [&]( const JOB& aJob )
+    {
+        std::vector<size_t> out( aJob.trackStates );
+
+        for( const std::vector<size_t>& p : aJob.paths )
+            out.insert( out.end(), p.begin(), p.end() );
+
+        return out;
+    };
+
+    auto unchanged = [&]( const JOB& aJob )
+    {
+        if( !aJob.routedAt || aJob.over || aJob.joined < (int) aJob.islands.size() || conflicts( aJob, nullptr, nullptr ) )
+            return false;
+
+        if( lastRaise > aJob.routedAt )
+        {
+            for( size_t k : statesOf( aJob ) )
+            {
+                if( raised[k] > aJob.routedAt )
+                    return false;
+            }
+
+            for( size_t i : aJob.viaCells )
+            {
+                if( raisedVia[i] > aJob.routedAt )
+                    return false;
+            }
+        }
+
+        if( lastRelease <= aJob.routedAt )
+            return true;
+
+        int x0 = 0, y0 = 0, x1 = grid.nx - 1, y1 = grid.ny - 1;
+
+        if( !aJob.wide )
+        {
+            x0 = std::max( 0, ( aJob.box.GetLeft() - grid.origin.x ) / grid.cell - margin - claimReach );
+            y0 = std::max( 0, ( aJob.box.GetTop() - grid.origin.y ) / grid.cell - margin - claimReach );
+            x1 = std::min( grid.nx - 1, ( aJob.box.GetRight() - grid.origin.x ) / grid.cell + margin + claimReach );
+            y1 = std::min( grid.ny - 1, ( aJob.box.GetBottom() - grid.origin.y ) / grid.cell + margin + claimReach );
+        }
+
+        for( int y = y0; y <= y1; ++y )
+        {
+            const uint32_t* row = released.data() + (size_t) y * grid.nx;
+
+            for( int x = x0; x <= x1; ++x )
+            {
+                if( row[x] > aJob.routedAt )
+                    return false;
+            }
+        }
+
+        return true;
+    };
+
+    int  routedLast = 0;
+    double         slowestMs = 0;
+    nlohmann::json slowest;
+    auto roundStarted = std::chrono::steady_clock::now();
+
     // the first round: every net alone in its window, the whole board where the window is too small
     for( size_t j = 0; j < jobs.size() && !stopped; ++j )
     {
@@ -3775,6 +3881,8 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         }
 
         claim( job, 1 );
+        job.routedAt = ++step;
+        routedLast++;
     }
 
     // stop_blind: an island with no cell a track centre of its net may take is never joined at this width
@@ -3789,6 +3897,10 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         // near), its vias dearer when they were the fault
         for( JOB& job : jobs )
         {
+            // a net still sharing whose search reached its window's edge: the way round may lie past it
+            if( job.conflicts && job.cut )
+                job.wide = true;
+
             if( !job.over )
                 continue;
 
@@ -3811,10 +3923,19 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             nets++;
 
             for( size_t k : t )
+            {
                 history[k] += historyStep;
+                raised[k] = step + 1;
+            }
 
             for( size_t i : v )
+            {
                 historyVia[i] += historyStep;
+                raisedVia[i] = step + 1;
+            }
+
+            if( !t.empty() || !v.empty() )
+                lastRaise = step + 1;
         }
 
         size_t unjoined = 0;
@@ -3825,8 +3946,14 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         const double length = lengthMm();
 
         rounds.push_back( { { "round", round }, { "nets_sharing", nets }, { "cells_shared", shared }, { "nets_unjoined", unjoined },
-                            { "nets_over_limits", overNets },
+                            { "nets_over_limits", overNets }, { "nets_routed", routedLast },
+                            { "ms", std::round( std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - roundStarted ).count() ) },
+                            { "slowest", slowest },
                             { "length_mm", std::round( length * 1000 ) / 1000 }, { "work_m", work / 1e6 } } );
+        routedLast = 0;
+        slowestMs = 0;
+        slowest = nlohmann::json();
+        roundStarted = std::chrono::steady_clock::now();
 
         if( std::make_pair( unjoined + overNets, shared + length ) < bestScore )
         {
@@ -3873,6 +4000,9 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             if( !job.conflicts && !job.over && !rerouteAll )
                 continue;
 
+            if( skipUnchanged && unchanged( job ) )
+                continue;
+
             if( !KopenapiJobStep( "round " + std::to_string( round + 1 ), done++, todo,
                                   str( UnescapeString( board->FindNet( job.net )->GetNetname() ) ),
                                   { { "cells_shared", lastShared }, { "work_m", work / 1e6 } } ) )
@@ -3881,9 +4011,48 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 break;
             }
 
+            std::vector<size_t> before = statesOf( job ), viasBefore = job.viaCells;
             claim( job, -1 );
+            const auto   netStarted = std::chrono::steady_clock::now();
+            const double workBefore = work;
+            const int    searchesBefore = searches;
             route( job, present );
+            const double netMs = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - netStarted ).count();
+
+            if( netMs > slowestMs )
+            {
+                slowestMs = netMs;
+                slowest = { { "net", str( UnescapeString( board->FindNet( job.net )->GetNetname() ) ) }, { "ms", std::round( netMs ) },
+                            { "work_m", std::round( ( work - workBefore ) / 1e3 ) / 1e3 }, { "wide", job.wide }, { "over", job.over },
+                            { "islands", job.islands.size() }, { "searches", searches - searchesBefore },
+                            { "sharing", job.conflicts } };
+            }
+
             claim( job, 1 );
+            job.routedAt = ++step;
+            routedLast++;
+
+            // the cells this net's copper left: other nets' searches there may find a better way now
+            const std::vector<size_t>        after = statesOf( job );
+            const std::unordered_set<size_t> now( after.begin(), after.end() ), nowVias( job.viaCells.begin(), job.viaCells.end() );
+
+            for( size_t k : before )
+            {
+                if( !now.count( k ) )
+                {
+                    released[k % cells] = step;
+                    lastRelease = step;
+                }
+            }
+
+            for( size_t i : viasBefore )
+            {
+                if( !nowVias.count( i ) )
+                {
+                    released[i] = step;
+                    lastRelease = step;
+                }
+            }
         }
 
         // finite: an infinite factor times a free cell's zero claim is NaN, and no step would be taken
@@ -4387,7 +4556,7 @@ KOPENAPI_REGISTER( "pcb_route_oracle_joint",
                    "converged: every net joined and no cell shared, so the paths laid together keep the rules' "
                    "clearances (lay them and run DRC to prove it). Otherwise per net: joined, cells_shared. "
                    "result[]: net, islands, joined, cells_shared, islands_without_cells (an island with no cell a track centre of the net may take on the pessimistic grid, named by its pad: never joined at this cell), width_mm, via_mm, paths (per joined island: "
-                   "[{at, layer}], a layer change is a via), paths_over_limits (max_vias / max_detour), over_by (vias, length or both), over_worst {vias, length_mm, most_mm} of the path most over; rounds[]: nets_sharing, cells_shared, nets_unjoined, nets_over_limits, length_mm; "
+                   "[{at, layer}], a layer change is a via), paths_over_limits (max_vias / max_detour), over_by (vias, length or both), over_worst {vias, length_mm, most_mm} of the path most over; rounds[]: nets_sharing, cells_shared, nets_unjoined, nets_over_limits, nets_routed, ms and slowest {net, ms, work_m, wide, over, sharing} (of the round before), length_mm; "
                    "nets_over_limits: converged needs none; stopped_blind (stop_blind); widths_as_min (every net solved at its minimum width); stalled (no net shares, those over the "
                    "limits no better for 3 rounds with their vias as dear as they get: the rounds end); "
                    "build_ms (the grids), negotiate_ms",
@@ -4401,7 +4570,7 @@ KOPENAPI_REGISTER( "pcb_route_oracle_joint",
                         "grid_align":{"type":"string","enum":["board","pads"],"default":"board","description":"board: the cells anchored at the board outline (a region's cells are the board's); pads: shifted so the pins with no room to spare (neighbours of other nets whose pitch leaves less than a cell over two tracks side by side) have their centre on a cell centre: their tracks run on the pins' axes"},
                         "width":{"type":"string","enum":["min","opt"],"default":"min","description":"the track width each net is solved at: the rules' minimum, or their preferred width (as pcb_track_add lays a track without width_mm)"},
                         "max_cells_m":{"type":"number","default":6,"description":"millions of cells per layer at most: the cell grows to fit"},
-                        "margin_mm":{"type":"number","default":3,"description":"a net's search window round its copper (the whole board when it fails)"},
+                        "margin_mm":{"type":"number","default":3,"description":"a net's search window round its copper (the whole board when it fails, and for a net still sharing whose search took a cell on the window's edge: a way round may lie past it)"},
                         "via_cost_mm":{"type":"number","default":1},
                         "rounds":{"type":"integer","default":40},
                         "present":{"type":"number","default":0.5},
@@ -4414,7 +4583,7 @@ KOPENAPI_REGISTER( "pcb_route_oracle_joint",
                         "stop_blind":{"type":"boolean","default":false,"description":"stop after the first round when an island has no cell a track of its net may take (it is never joined at this width): answer stopped_blind"},
                         "history":{"type":"number","default":1},
                         "warm":{"type":"string","description":"a key: the cell histories this solve ends with are kept under it, and a later solve with the same key on the same grid starts from them and from its last price of a shared cell (answer warm true) instead of from none; one key is kept at a time"},
-                        "reroute":{"type":"string","enum":["all","sharing"],"default":"all","description":"each round reroute every net, or only those that share"},
+                        "reroute":{"type":"string","enum":["all","every","sharing"],"default":"all","description":"each round reroute every net (all: passing a net whose path costs no more than when it was routed and in whose search window no copper was taken away since, its search would find the same way; every: none passed), or only those that share"},
                         "max_work_m":{"type":"number","default":20000,"description":"millions of search steps at most"},
                         "paths":{"type":"boolean","default":true},
                         "pull":{"type":"boolean","default":true,"description":"a path of a net no other net shares with: its staircases pulled into a straight and a diagonal leg over cells it may take"},
