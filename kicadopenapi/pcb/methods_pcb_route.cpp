@@ -18565,6 +18565,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     {
                         std::set<int> crowded;
                         bool          mine = false;
+                        const size_t  few = std::max<size_t>( 2, solving.size() / 10 );
 
                         for( const nlohmann::json& n : answer.body.value( "result", nlohmann::json::array() ) )
                         {
@@ -18579,7 +18580,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                                 crowded.insert( info->GetNetCode() );
                         }
 
-                        if( !mine && crowded.size() <= std::max<size_t>( 2, solving.size() / 10 ) )
+                        if( !mine && crowded.size() <= few )
                             back = crowded;
                     }
 
@@ -18609,6 +18610,11 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 std::vector<KIID> laidNow;
                 bool              refused = false;
                 int               overNeighbour = -1;
+                auto              itemName = []( const BOARD_ITEM* aEnd ) -> std::string
+                {
+                    const PAD* pad = dynamic_cast<const PAD*>( aEnd );
+                    return pad ? str( pad->GetParentFootprint()->GetReference() ) + "." + str( pad->GetNumber() ) : std::string( "copper" );
+                };
 
                 auto layAll = [&]() -> bool
                 {
@@ -18865,6 +18871,16 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                             if( k != index && jobs[k].from )
                                 overNeighbour = jobs[k].from->GetNetCode();
+
+                            for( const nlohmann::json& n : answer.body.value( "result", nlohmann::json::array() ) )
+                            {
+                                if( jobs[k].from && n.value( "net", "" ) == netName( jobs[k].from->GetNetCode() ) )
+                                    tries.back()["oracle_saw"] = { { "net", n.value( "net", "" ) }, { "way_vias_most", n.value( "way_vias_most", 0 ) },
+                                                                   { "paths_over_limits", n.value( "paths_over_limits", 0 ) },
+                                                                   { "islands", n.value( "islands", 0 ) },
+                                                                   { "pair", { itemName( jobs[k].from ), itemName( jobs[k].to ) } },
+                                                                   { "guard_vias", path.vias } };
+                            }
                         }
                         else if( k == index && path.joined )
                         {
@@ -18891,6 +18907,17 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                         why = "laid, " + netName( w.net ) + " over the quality limits: " + fault;
                         qualityRefused++;
                         overNeighbour = w.net;
+
+                        // how the oracle saw that net's ways
+                        for( const nlohmann::json& n : answer.body.value( "result", nlohmann::json::array() ) )
+                        {
+                            if( n.value( "net", "" ) == netName( w.net ) )
+                                tries.back()["oracle_saw"] = { { "net", netName( w.net ) }, { "way_vias_most", n.value( "way_vias_most", 0 ) },
+                                                               { "paths_over_limits", n.value( "paths_over_limits", 0 ) },
+                                                               { "islands", n.value( "islands", 0 ) },
+                                                               { "pair", { itemName( w.a ), itemName( w.b ) } },
+                                                               { "guard_vias", path.vias } };
+                        }
                     }
                 }
 

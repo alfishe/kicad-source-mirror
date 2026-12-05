@@ -15,6 +15,7 @@
 #include <board.h>
 #include <string_utils.h>
 #include <board_design_settings.h>
+#include <connectivity/connectivity_algo.h>
 #include <connectivity/connectivity_data.h>
 #include <drc/drc_engine.h>
 #include <drc/drc_rule.h>
@@ -2407,6 +2408,18 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         bool                                            overVias = false;
         bool                                            overLength = false;
         nlohmann::json                                  overWorst;       // the path most over: vias, length_mm, most_mm
+        int                                             wayViasMost = 0; // the most vias a path's way to its pads has
+
+        /// a pad of the net and where its island's copper lies, with the fewest vias from the pad on the
+        /// board's copper (off the window too): the gate's pairs are judged from these
+        struct PAD_REACH
+        {
+            VECTOR2I                                at;
+            int                                     island = 0;
+            std::vector<std::pair<VECTOR2I, int>>   anchors;
+        };
+
+        std::vector<PAD_REACH>                          padReach;
         uint32_t                                        routedAt = 0;    // the step of its last route (0: none)
     };
 
@@ -3010,6 +3023,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
     };
 
     const int    DX[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+    constexpr int16_t NO_WAY = std::numeric_limits<int16_t>::max();
     const int    DY[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
     const float  STEP[8] = { 1.f, 1.f, 1.f, 1.f, (float) M_SQRT2, (float) M_SQRT2, (float) M_SQRT2, (float) M_SQRT2 };
     const float  viaCost = (float) ( pcbIUScale.mmToIU( aArgs.value( "via_cost_mm", 1.0 ) ) / (double) grid.cell );
@@ -3193,6 +3207,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         aJob.overVias = false;
         aJob.overLength = false;
         aJob.overWorst = nlohmann::json();
+        aJob.wayViasMost = 0;
         aJob.trackStates.clear();
         aJob.viaCells.clear();
         aJob.joined = 1;
@@ -3653,6 +3668,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 const double  straight = std::hypot( (double) (int) ( b % grid.nx ) - (int) ( a % grid.nx ),
                                                      (double) (int) ( b / grid.nx ) - (int) ( a / grid.nx ) );
                 const bool    viasOver = qMaxVias > 0 && onWay > qMaxVias;
+                aJob.wayViasMost = std::max( aJob.wayViasMost, onWay );
 
                 const bool lengthOver = qDetour > 0 && steps > qDetour * straight + qSlack;
 
@@ -3716,6 +3732,263 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             {
                 all = aJob.joined == (int) aJob.islands.size();
                 break;
+            }
+        }
+
+        // the net whole: its pads paired as the gate pairs them (a shortest tree over their places), each
+        // pair of two islands judged by the fewest vias on the net's copper between them; a way through
+        // several new paths is one way
+        if( all && qMaxVias > 0 && aJob.joined == (int) aJob.islands.size() && aJob.islands.size() > 1 )
+        {
+            if( aJob.padReach.empty() )
+            {
+                std::shared_ptr<CN_CONNECTIVITY_ALGO> algo = conn->GetConnectivityAlgo();
+
+                for( size_t k = 0; algo && k < aJob.islands.size(); ++k )
+                {
+                    const std::vector<BOARD_CONNECTED_ITEM*>& items = aJob.islands[k];
+                    std::map<const BOARD_CONNECTED_ITEM*, size_t> idOf;
+
+                    for( size_t i = 0; i < items.size(); ++i )
+                        idOf[items[i]] = i;
+
+                    std::vector<std::vector<size_t>> next( items.size() );
+
+                    for( size_t i = 0; i < items.size(); ++i )
+                    {
+                        if( !algo->ItemExists( items[i] ) )
+                            continue;
+
+                        for( CN_ITEM* cn : algo->ItemEntry( items[i] ).GetItems() )
+                        {
+                            for( CN_ITEM* other : cn->ConnectedItems() )
+                            {
+                                auto it = other->Valid() ? idOf.find( other->Parent() ) : idOf.end();
+
+                                if( it != idOf.end() && it->second != i )
+                                    next[i].push_back( it->second );
+                            }
+                        }
+                    }
+
+                    for( size_t p = 0; p < items.size(); ++p )
+                    {
+                        if( items[p]->Type() != PCB_PAD_T )
+                            continue;
+
+                        std::vector<int>   vias( items.size(), std::numeric_limits<int>::max() );
+                        std::deque<size_t> todo{ p };
+                        vias[p] = 0;
+
+                        while( !todo.empty() )
+                        {
+                            const size_t i = todo.front();
+                            todo.pop_front();
+
+                            // a way through another pad is two legs, each judged from its pad
+                            if( i != p && items[i]->Type() == PCB_PAD_T )
+                                continue;
+
+                            for( size_t n : next[i] )
+                            {
+                                const int v = vias[i] + ( items[n]->Type() == PCB_VIA_T ? 1 : 0 );
+
+                                if( v < vias[n] )
+                                {
+                                    vias[n] = v;
+
+                                    if( v == vias[i] )
+                                        todo.push_front( n );
+                                    else
+                                        todo.push_back( n );
+                                }
+                            }
+                        }
+
+                        JOB::PAD_REACH reach{ items[p]->GetPosition(), (int) k, {} };
+
+                        for( size_t i = 0; i < items.size(); ++i )
+                        {
+                            if( vias[i] == std::numeric_limits<int>::max() )
+                                continue;
+
+                            if( items[i]->Type() == PCB_TRACE_T || items[i]->Type() == PCB_ARC_T )
+                            {
+                                reach.anchors.push_back( { static_cast<PCB_TRACK*>( items[i] )->GetStart(), vias[i] } );
+                                reach.anchors.push_back( { static_cast<PCB_TRACK*>( items[i] )->GetEnd(), vias[i] } );
+                            }
+                            else if( items[i]->Type() != PCB_ZONE_T )
+                            {
+                                reach.anchors.push_back( { items[i]->GetPosition(), vias[i] } );
+                            }
+                        }
+
+                        aJob.padReach.push_back( std::move( reach ) );
+                    }
+                }
+            }
+
+            // a point of an island's copper as the window's states of that island there
+            auto statesAt = [&]( const VECTOR2I& aAt, int aIsland, auto&& aEach )
+            {
+                const int x = ( aAt.x - grid.origin.x ) / grid.cell - x0, y = ( aAt.y - grid.origin.y ) / grid.cell - y0;
+
+                if( x < 0 || y < 0 || x >= wx || y >= wy )
+                    return;
+
+                for( int l = 0; l < L; ++l )
+                {
+                    const size_t st = (size_t) l * wc + (size_t) y * wx + x;
+
+                    if( island[st] == (int16_t) aIsland && tree[st] )
+                        aEach( st );
+                }
+            };
+
+            const std::vector<JOB::PAD_REACH>& ends = aJob.padReach;
+            std::vector<int16_t> dist( wc * L, NO_WAY );
+            std::vector<size_t>  touched;
+            std::vector<uint8_t> isPad( wc * L, 0 );
+
+            for( size_t st : padStates )
+                isPad[st] = 1;
+
+            auto viasBetween = [&]( const JOB::PAD_REACH& aFrom, const JOB::PAD_REACH& aTo ) -> int
+            {
+                for( size_t st : touched )
+                    dist[st] = NO_WAY;
+
+                touched.clear();
+                std::deque<size_t> todo;
+
+                auto seed = [&]( size_t aS, int16_t aVias )
+                {
+                    if( tree[aS] && dist[aS] > aVias )
+                    {
+                        if( dist[aS] == NO_WAY )
+                            touched.push_back( aS );
+
+                        dist[aS] = aVias;
+                        todo.push_back( aS );
+                    }
+                };
+
+                for( const auto& [at, v] : aFrom.anchors )
+                    statesAt( at, aFrom.island, [&]( size_t aS ) { seed( aS, (int16_t) v ); } );
+
+                // the way ends at its pad: no new leg from there back into it
+                std::vector<std::pair<size_t, uint8_t>> toPad;
+                statesAt( aTo.at, aTo.island, [&]( size_t aS ) { toPad.emplace_back( aS, isPad[aS] ); } );
+
+                for( const auto& [st, was] : toPad )
+                    isPad[st] = 0;
+
+                while( !todo.empty() )
+                {
+                    const size_t  st = todo.front();
+                    todo.pop_front();
+                    const int     l = (int) ( st / wc );
+                    const size_t  i = st % wc;
+                    const int     x = (int) ( i % wx ), y = (int) ( i / wx );
+                    // past a pad the way is a new leg
+                    const int16_t base = isPad[st] ? 0 : dist[st];
+
+                    auto step = [&]( size_t aN, int16_t aVias, bool aFront )
+                    {
+                        if( !tree[aN] || dist[aN] <= aVias )
+                            return;
+
+                        if( dist[aN] == NO_WAY )
+                            touched.push_back( aN );
+
+                        dist[aN] = aVias;
+
+                        if( aFront )
+                            todo.push_front( aN );
+                        else
+                            todo.push_back( aN );
+                    };
+
+                    for( int d = 0; d < 8; ++d )
+                    {
+                        const int nx = x + DX[d], ny = y + DY[d];
+
+                        if( nx >= 0 && ny >= 0 && nx < wx && ny < wy )
+                            step( (size_t) l * wc + (size_t) ny * wx + nx, base, true );
+                    }
+
+                    if( layerChange[i] )
+                    {
+                        for( int m = 0; m < L; ++m )
+                        {
+                            if( m != l )
+                                step( (size_t) m * wc + i, (int16_t) ( base + 1 ), false );
+                        }
+                    }
+                }
+
+                for( const auto& [st, was] : toPad )
+                    isPad[st] = was;
+
+                int most = NO_WAY;
+
+                for( const auto& [at, v] : aTo.anchors )
+                {
+                    statesAt( at, aTo.island, [&]( size_t aS )
+                              {
+                                  if( dist[aS] != NO_WAY )
+                                      most = std::min( most, dist[aS] + v );
+                              } );
+                }
+
+                return most;
+            };
+
+            std::vector<bool>   in( ends.size(), false );
+            std::vector<double> near( ends.size(), std::numeric_limits<double>::max() );
+            std::vector<size_t> nearOf( ends.size(), 0 );
+
+            if( !ends.empty() )
+                near[0] = 0;
+
+            for( size_t n = 0; n < ends.size(); ++n )
+            {
+                size_t u = SIZE_MAX;
+
+                for( size_t i = 0; i < ends.size(); ++i )
+                {
+                    if( !in[i] && ( u == SIZE_MAX || near[i] < near[u] ) )
+                        u = i;
+                }
+
+                in[u] = true;
+
+                if( n > 0 && ends[u].island != ends[nearOf[u]].island )
+                {
+                    const int v = viasBetween( ends[nearOf[u]], ends[u] );
+
+                    if( v != NO_WAY )
+                    {
+                        aJob.wayViasMost = std::max( aJob.wayViasMost, v );
+
+                        if( v > qMaxVias )
+                        {
+                            aJob.over++;
+                            aJob.overVias = true;
+
+                            if( aJob.overWorst.is_null() || v > aJob.overWorst.value( "vias", 0 ) )
+                                aJob.overWorst = { { "vias", v }, { "length_mm", nlohmann::json() }, { "most_mm", nlohmann::json() } };
+                        }
+                    }
+                }
+
+                for( size_t i = 0; i < ends.size(); ++i )
+                {
+                    const double d = ( VECTOR2D( ends[i].at ) - VECTOR2D( ends[u].at ) ).EuclideanNorm();
+
+                    if( !in[i] && d < near[i] )
+                        near[i] = d, nearOf[i] = u;
+                }
             }
         }
 
@@ -4270,6 +4543,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                              { "paths_over_limits", job.over },
                              { "over_by", job.over ? nlohmann::json( job.overVias && job.overLength ? "both" : job.overVias ? "vias" : "length" ) : nlohmann::json() },
                              { "over_worst", job.overWorst },
+                             { "way_vias_most", job.wayViasMost },
                              { "width_mm", pcbIUScale.IUTomm( job.probe.width ) },
                              { "via_mm", vias ? nlohmann::json( { pcbIUScale.IUTomm( job.probe.viaDia ), pcbIUScale.IUTomm( job.probe.viaDrill ) } )
                                               : nlohmann::json() } };
