@@ -5133,12 +5133,174 @@ static KOPENAPI_RESULT pnsDryRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
 }
 
 
+/// @brief The buses among the call's nets laid as rivers before any other route: four nets or more, each
+/// still open and without copper, joining one pad on each of the same two parts, their pads a run of their
+/// own on each part (no other net's pad among them) and on one of the call's layers. A bus the river does
+/// not lay is left to the router as it was
+static nlohmann::json riverPass( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
+{
+    nlohmann::json               out = nlohmann::json::array();
+    std::shared_ptr<PCB_CONTEXT> context = KopenapiPcbContext( aCtx );
+    std::optional<KOPENAPI_METHOD> river = KOPENAPI_REGISTRY::Get().Find( "pcb_route_bus" );
+
+    if( !context || !river )
+        return out;
+
+    BOARD* board = context->GetBoard();
+    board->BuildConnectivity();
+    std::shared_ptr<CONNECTIVITY_DATA> conn = board->GetConnectivity();
+    conn->RecalculateRatsnest();
+
+    std::set<int> asked;
+
+    for( const nlohmann::json& n : aArgs.value( "nets", nlohmann::json::array() ) )
+    {
+        if( const NETINFO_ITEM* info = n.is_string() ? KopenapiFindNet( board, n.get<std::string>() ) : nullptr )
+            asked.insert( info->GetNetCode() );
+    }
+
+    std::map<int, std::vector<PAD*>> padsOf;
+
+    for( FOOTPRINT* fp : board->Footprints() )
+    {
+        for( PAD* pad : fp->Pads() )
+        {
+            if( pad->GetNetCode() > 0 )
+                padsOf[pad->GetNetCode()].push_back( pad );
+        }
+    }
+
+    std::set<int> withCopper;
+
+    for( PCB_TRACK* t : board->Tracks() )
+        withCopper.insert( t->GetNetCode() );
+
+    std::map<std::pair<FOOTPRINT*, FOOTPRINT*>, std::vector<int>> groups;
+
+    for( const auto& [net, pads] : padsOf )
+    {
+        if( ( !asked.empty() && !asked.count( net ) ) || pads.size() != 2 || withCopper.count( net ) )
+            continue;
+
+        FOOTPRINT* a = pads[0]->GetParentFootprint();
+        FOOTPRINT* b = pads[1]->GetParentFootprint();
+        RN_NET*    rn = conn->GetRatsnestForNet( net );
+
+        if( a == b || !rn || rn->GetEdges().empty() )
+            continue;
+
+        groups[a < b ? std::make_pair( a, b ) : std::make_pair( b, a )].push_back( net );
+    }
+
+    std::vector<PCB_LAYER_ID> layers;
+
+    for( const nlohmann::json& l : aArgs.value( "layers", nlohmann::json::array( { "F.Cu", "B.Cu" } ) ) )
+    {
+        if( std::optional<PCB_LAYER_ID> layer = l.is_string() ? parseLayer( board, l.get<std::string>() ) : std::nullopt )
+            layers.push_back( *layer );
+    }
+
+    for( const auto& [parts, nets] : groups )
+    {
+        if( nets.size() < 4 )
+            continue;
+
+        const std::set<int> members( nets.begin(), nets.end() );
+        bool                own = true;
+
+        for( FOOTPRINT* fp : { parts.first, parts.second } )
+        {
+            BOX2I box;
+            bool  first = true;
+
+            for( int net : nets )
+            {
+                for( PAD* pad : padsOf[net] )
+                {
+                    if( pad->GetParentFootprint() != fp )
+                        continue;
+
+                    if( first )
+                        box = BOX2I( pad->GetPosition(), VECTOR2I( 1, 1 ) );
+                    else
+                        box.Merge( pad->GetPosition() );
+
+                    first = false;
+                }
+            }
+
+            for( PAD* pad : fp->Pads() )
+            {
+                if( pad->GetNetCode() > 0 && !members.count( pad->GetNetCode() ) && box.Contains( pad->GetPosition() ) )
+                    own = false;
+            }
+        }
+
+        if( !own )
+            continue;
+
+        std::optional<PCB_LAYER_ID> layer;
+
+        for( PCB_LAYER_ID l : layers )
+        {
+            if( !layer && std::all_of( nets.begin(), nets.end(), [&]( int net )
+                                       { return std::all_of( padsOf[net].begin(), padsOf[net].end(),
+                                                             [&]( PAD* p ) { return p->IsOnLayer( l ); } ); } ) )
+            {
+                layer = l;
+            }
+        }
+
+        if( !layer )
+            continue;
+
+        nlohmann::json names = nlohmann::json::array();
+
+        for( int net : nets )
+            names.push_back( str( board->FindNet( net )->GetNetname() ) );
+
+        KOPENAPI_RESULT r = river->handler( aCtx, { { "nets", names }, { "layer", str( board->GetLayerName( *layer ) ) } } );
+        out.push_back( { { "parts", { str( parts.first->GetReference() ), str( parts.second->GetReference() ) } },
+                         { "nets", names },
+                         { "layer", str( board->GetLayerName( *layer ) ) },
+                         { "laid", r.status == 200 && r.body.value( "laid", false ) },
+                         { "reason", r.status == 200 ? r.body.value( "reason", nlohmann::json() )
+                                                     : r.body.value( "error", nlohmann::json::object() ).value( "message", nlohmann::json() ) },
+                         { "ms", r.body.value( "ms", nlohmann::json() ) } } );
+    }
+
+    return out;
+}
+
+
 static KOPENAPI_RESULT h_pcb_route( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
 {
     if( aArgs.value( "dry_run", false ) && aArgs.value( "engine", std::string( "pns" ) ) == "pns" && !aArgs.contains( "from" ) )
         return pnsDryRun( aCtx, aArgs );
 
+    nlohmann::json rivers;
+
+    // a call with its own plan for the buses (bus, bus_paths, ports, lanes) keeps it
+    auto planned = [&]( const char* aKey )
+    {
+        if( !aArgs.contains( aKey ) )
+            return false;
+
+        const nlohmann::json& v = aArgs[aKey];
+        return !( v.is_boolean() && !v.get<bool>() ) && !( v.is_string() && v.get<std::string>() == "off" ) && !v.is_null();
+    };
+
+    if( !aArgs.contains( "from" ) && !aArgs.value( "dry_run", false ) && aArgs.value( "rivers", true )
+        && aArgs.value( "engine", std::string( "pns" ) ) == "pns" && !planned( "bus" ) && !planned( "bus_paths" )
+        && !planned( "ports" ) && !planned( "lanes" ) )
+    {
+        rivers = riverPass( aCtx, aArgs );
+    }
+
     KOPENAPI_RESULT result = routeOrBranch( aCtx, aArgs );
+
+    if( result.status == 200 && rivers.is_array() && !rivers.empty() )
+        result.body["rivers"] = rivers;
 
     // job_cancel {apply: false} / {keep: true}: what was laid so far goes, whichever pass laid it (pair
     // trunks and pns passes write as they go, around a grid stage that wrote nothing)
@@ -27445,6 +27607,7 @@ KOPENAPI_REGISTER( "pcb_route",
                         "max_tries":{"type":"integer","default":120,"minimum":1,"description":"router attempts per connection and pass (layers x modes x escape spots); a big board pays about a second per attempt"},
                         "style":{"type":"string","enum":["direct","rail"],"default":"direct","description":"rail (power nets): every connection leaves its pads through a via next to them and runs on the second layer"},
                         "step_ms":{"type":"integer","default":0,"description":"GUI: draw each route and wait this long before the next (for watching / recording)"},
+                        "rivers":{"type":"boolean","default":true,"description":"pns, a call without bus, bus_paths, ports or lanes: before any route, each bus among the call's nets (four nets or more, still open and without copper, each joining one pad on each of the same two parts, their pads a run of their own on each part) is laid by pcb_route_bus on the first of the call's layers all its pads are on; one it does not lay is routed as any other (answer rivers: parts, nets, layer, laid, reason, ms)"},
                         "dry_run":{"type":"boolean","default":false,"description":"pns: the whole call (first pass, retries, rip-up, clean-up, stubs, refill) is routed on the board and taken back - rows and totals are what applying gives (409 when no copy of the board could be made); grid: the search and guard, nothing put on the board"}}})json"_json, ROUTE_LIST_CAP ),
                    false, h_pcb_route, 600 );
 
