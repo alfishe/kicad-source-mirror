@@ -47,6 +47,7 @@
 #include <optional>
 #include <functional>
 #include <queue>
+#include <unordered_map>
 #include <set>
 #include <unordered_set>
 
@@ -4847,6 +4848,14 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
     if( !IsCopperLayer( layer ) )
         return KOPENAPI_RESULT::Error( 400, "layer: a copper layer" );
 
+    const double maxDetour = aArgs.value( "quality_max_detour", 2.0 );
+    const double detourSlack = pcbIUScale.mmToIU( aArgs.value( "quality_detour_slack_mm", 5.0 ) );
+    const std::string secondName = aArgs.value( "second_layer", std::string( layer == F_Cu ? "B.Cu" : "F.Cu" ) );
+    const PCB_LAYER_ID second = secondName.empty() ? UNDEFINED_LAYER : board->GetLayerID( wxString::FromUTF8( secondName ) );
+
+    if( !secondName.empty() && ( !IsCopperLayer( second ) || second == layer || !board->IsLayerEnabled( second ) ) )
+        return KOPENAPI_RESULT::Error( 400, "second_layer: another enabled copper layer, or \"\" for one layer" );
+
     // the members: each net with exactly two pads, one on each of the bus's two parts
     struct MEMBER
     {
@@ -4856,6 +4865,7 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
         double   side = 0;    // across the way at its start
         double   sideFar = 0; // across the way at its end
         int      lane = 0;
+        std::vector<VECTOR2D> points;   // the lane, start to end
     };
 
     std::vector<MEMBER> members;
@@ -4901,7 +4911,6 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
     if( members.size() < 2 )
         return KOPENAPI_RESULT::Error( 400, "nets: two or more" );
 
-    const int n = (int) members.size();
     int       width = 0, clearance = 0;
 
     for( const MEMBER& m : members )
@@ -4916,414 +4925,774 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
     // rounding on the right side
     const int pitch = width + clearance + pcbIUScale.mmToIU( 0.005 );
 
-    // the wire: the members side by side
-    const int wire = width + ( n - 1 ) * pitch;
-
-    // the ends of the way: in front of each part's pins, far enough out for the fan-in to the lanes
-    auto endOf = [&]( bool aNear, VECTOR2D& aDir, int aCell ) -> VECTOR2D
+    // one river: the members' way planned as one wire on aLayer, each member's lane; false with out's reason
+    auto planRiver = [&]( std::vector<MEMBER>& members, PCB_LAYER_ID layer, nlohmann::json& out ) -> bool
     {
-        VECTOR2D c( 0, 0 ), other( 0, 0 );
-        double   reach = 0;
+        const int n = (int) members.size();
 
-        for( const MEMBER& m : members )
+        // the wire: the members side by side
+        const int wire = width + ( n - 1 ) * pitch;
+
+        // the ends of the way: in front of each part's pins, far enough out for the fan-in to the lanes
+        auto endOf = [&]( bool aNear, VECTOR2D& aDir, int aCell ) -> VECTOR2D
         {
-            PAD* p = aNear ? m.near : m.far;
-            c += VECTOR2D( p->GetPosition() ) / n;
-            other += VECTOR2D( ( aNear ? m.far : m.near )->GetPosition() ) / n;
-            reach = std::max( reach, (double) std::max( p->GetBoundingBox().GetWidth(), p->GetBoundingBox().GetHeight() ) / 2 );
+            VECTOR2D c( 0, 0 ), other( 0, 0 );
+            double   reach = 0;
+
+            for( const MEMBER& m : members )
+            {
+                PAD* p = aNear ? m.near : m.far;
+                c += VECTOR2D( p->GetPosition() ) / n;
+                other += VECTOR2D( ( aNear ? m.far : m.near )->GetPosition() ) / n;
+                reach = std::max( reach, (double) std::max( p->GetBoundingBox().GetWidth(), p->GetBoundingBox().GetHeight() ) / 2 );
+            }
+
+            const FOOTPRINT* fp = aNear ? partA : partB;
+            VECTOR2D         out = c - VECTOR2D( fp->GetPosition() );
+
+            if( out.EuclideanNorm() < 1 )
+                out = other - c;
+
+            aDir = out.Resize( 1.0 );
+
+            // each pin's sideways way to its lane (pins and lanes paired in order across the bus): a fan-in at
+            // 45 degrees needs as much room out of the pins, and a pitch more to pass its neighbours' pads
+            const VECTOR2D      side( -aDir.y, aDir.x );
+            std::vector<double> across;
+
+            for( const MEMBER& m : members )
+                across.push_back( ( VECTOR2D( ( aNear ? m.near : m.far )->GetPosition() ) - c ).Dot( side ) );
+
+            std::sort( across.begin(), across.end() );
+            double shift = 0;
+
+            for( int k = 0; k < n; ++k )
+                shift = std::max( shift, std::abs( across[k] - ( k - ( n - 1 ) / 2.0 ) * pitch ) );
+
+            // the wire's end clear of the pins; the router joins each pin to its lane's end
+            return c + aDir * ( reach + clearance + std::max( wire / 2.0, shift + pitch ) + 2.0 * aCell );
+        };
+
+        SHAPE_POLY_SET outline;
+
+        if( !board->GetBoardPolygonOutlines( outline, true ) || outline.OutlineCount() == 0 )
+        {
+            out["reason"] = "the board has no outline";
+            return false;
         }
 
-        const FOOTPRINT* fp = aNear ? partA : partB;
-        VECTOR2D         out = c - VECTOR2D( fp->GetPosition() );
+        ORACLE_GRID grid;
+        BOX2I       edges = outline.BBox();
+        grid.cell = pcbIUScale.mmToIU( std::max( 0.01, aArgs.value( "cell_mm", 0.05 ) ) );
 
-        if( out.EuclideanNorm() < 1 )
-            out = other - c;
+        while( (double) edges.GetWidth() / grid.cell * edges.GetHeight() / grid.cell > 4e6 )
+            grid.cell = grid.cell * 5 / 4 + 1;
 
-        aDir = out.Resize( 1.0 );
+        grid.origin = edges.GetOrigin();
+        grid.nx = edges.GetWidth() / grid.cell + 1;
+        grid.ny = edges.GetHeight() / grid.cell + 1;
 
-        // the wire's end clear of the pins; the router joins each pin to its lane's end
-        return c + aDir * ( reach + clearance + wire / 2.0 + 2.0 * aCell );
-    };
+        const size_t cells = grid.Cells();
+        const int    maxError = std::max( 1, grid.cell / 8 );
+        const int    diag = (int) std::ceil( grid.cell * M_SQRT1_2 ) + maxError + 1;
 
-    SHAPE_POLY_SET outline;
+        VECTOR2D       dirA, dirB;
+        const VECTOR2D startAt = endOf( true, dirA, grid.cell );
+        const VECTOR2D endAt = endOf( false, dirB, grid.cell );
 
-    if( !board->GetBoardPolygonOutlines( outline, true ) || outline.OutlineCount() == 0 )
-        return KOPENAPI_RESULT::Error( 422, "the board has no outline" );
+        ORACLE_PROBE probe;
+        probe.net = members[0].net;
+        probe.width = wire;
+        probe.vias = false;
 
-    ORACLE_GRID grid;
-    BOX2I       edges = outline.BBox();
-    grid.cell = pcbIUScale.mmToIU( std::max( 0.01, aArgs.value( "cell_mm", 0.05 ) ) );
+        std::vector<uint8_t> shut( cells, 0 );
+        const std::vector<PCB_LAYER_ID> layers = { layer };
+        rasteriseObstacles( board, layers, grid, outline, diag, maxError, probe, 0, { PES }, true,
+                            [&]( int, int aLayer, size_t aCell, uint8_t )
+                            {
+                                if( aLayer == 0 )
+                                    shut[aCell] = 1;
+                            } );
 
-    while( (double) edges.GetWidth() / grid.cell * edges.GetHeight() / grid.cell > 4e6 )
-        grid.cell = grid.cell * 5 / 4 + 1;
-
-    grid.origin = edges.GetOrigin();
-    grid.nx = edges.GetWidth() / grid.cell + 1;
-    grid.ny = edges.GetHeight() / grid.cell + 1;
-
-    const size_t cells = grid.Cells();
-    const int    maxError = std::max( 1, grid.cell / 8 );
-    const int    diag = (int) std::ceil( grid.cell * M_SQRT1_2 ) + maxError + 1;
-
-    VECTOR2D       dirA, dirB;
-    const VECTOR2D startAt = endOf( true, dirA, grid.cell );
-    const VECTOR2D endAt = endOf( false, dirB, grid.cell );
-
-    ORACLE_PROBE probe;
-    probe.net = members[0].net;
-    probe.width = wire;
-    probe.vias = false;
-
-    std::vector<uint8_t> shut( cells, 0 );
-    const std::vector<PCB_LAYER_ID> layers = { layer };
-    rasteriseObstacles( board, layers, grid, outline, diag, maxError, probe, 0, { PES }, true,
-                        [&]( int, int aLayer, size_t aCell, uint8_t )
-                        {
-                            if( aLayer == 0 )
-                                shut[aCell] = 1;
-                        } );
-
-    // the way leaves each part straight out from its pins and arrives straight in, over a run long enough
-    // that the lanes turn without folding back (an inner lane at a 45-degree corner gives up its offset
-    // times tan 22.5 on each side)
-    auto heading = [&]( const VECTOR2D& aDir )
-    {
-        const double a = std::atan2( aDir.y, aDir.x );
-        return ( (int) std::lround( a / ( M_PI / 4 ) ) + 8 ) % 8;
-    };
-
-    const int   DX[8] = { 1, 1, 0, -1, -1, -1, 0, 1 };
-    const int   DY[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
-    const int   leave = heading( dirA ), arrive = heading( -dirB );
-    auto        unit = [&]( int aHeading ) { return VECTOR2D( DX[aHeading], DY[aHeading] ).Resize( 1.0 ); };
-    const double run = std::tan( M_PI / 8 ) * ( n - 1 ) * pitch / 2.0 + 2.0 * grid.cell;
-    VECTOR2D       firstAt = startAt + unit( leave ) * run;
-    VECTOR2D       lastAt = endAt - unit( arrive ) * run;
-
-    auto cellOf = [&]( const VECTOR2D& aAt ) -> long
-    {
-        const long x = std::lround( ( aAt.x - grid.origin.x - grid.cell / 2.0 ) / grid.cell );
-        const long y = std::lround( ( aAt.y - grid.origin.y - grid.cell / 2.0 ) / grid.cell );
-        return x < 0 || y < 0 || x >= grid.nx || y >= grid.ny ? -1 : y * grid.nx + x;
-    };
-
-    // a straight run of the wire: every cell along it open
-    auto clear = [&]( const VECTOR2D& aA, const VECTOR2D& aB )
-    {
-        const double length = ( aB - aA ).EuclideanNorm();
-        const int    steps = std::max( 1, (int) std::ceil( length / ( grid.cell / 2.0 ) ) );
-
-        for( int k = 0; k <= steps; ++k )
+        // the way leaves each part straight out from its pins and arrives straight in, over a run long enough
+        // that the lanes turn without folding back (an inner lane at a 45-degree corner gives up its offset
+        // times tan 22.5 on each side)
+        auto heading = [&]( const VECTOR2D& aDir )
         {
-            const long c = cellOf( aA + ( aB - aA ) * ( (double) k / steps ) );
+            const double a = std::atan2( aDir.y, aDir.x );
+            return ( (int) std::lround( a / ( M_PI / 4 ) ) + 8 ) % 8;
+        };
 
-            if( c < 0 || shut[c] )
+        const int   DX[8] = { 1, 1, 0, -1, -1, -1, 0, 1 };
+        const int   DY[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
+        const int   leave = heading( dirA ), arrive = heading( -dirB );
+        auto        unit = [&]( int aHeading ) { return VECTOR2D( DX[aHeading], DY[aHeading] ).Resize( 1.0 ); };
+        const double run = std::tan( M_PI / 8 ) * ( n - 1 ) * pitch / 2.0 + 2.0 * grid.cell;
+
+        auto cellOf = [&]( const VECTOR2D& aAt ) -> long
+        {
+            const long x = std::lround( ( aAt.x - grid.origin.x - grid.cell / 2.0 ) / grid.cell );
+            const long y = std::lround( ( aAt.y - grid.origin.y - grid.cell / 2.0 ) / grid.cell );
+            return x < 0 || y < 0 || x >= grid.nx || y >= grid.ny ? -1 : y * grid.nx + x;
+        };
+
+        // a straight run of the wire: every cell along it open
+        auto clear = [&]( const VECTOR2D& aA, const VECTOR2D& aB )
+        {
+            const double length = ( aB - aA ).EuclideanNorm();
+            const int    steps = std::max( 1, (int) std::ceil( length / ( grid.cell / 2.0 ) ) );
+
+            for( int k = 0; k <= steps; ++k )
+            {
+                const long c = cellOf( aA + ( aB - aA ) * ( (double) k / steps ) );
+
+                if( c < 0 || shut[c] )
+                    return false;
+            }
+
+            return true;
+        };
+
+        out = { { "nets", n }, { "width_mm", toMm( width ) }, { "pitch_mm", toMm( pitch ) },
+                               { "wire_mm", toMm( wire ) }, { "cell_mm", toMm( grid.cell ) } };
+
+        // the wire's seats at each end: its tip within `reachMore` of the spot straight out of the pins, heading
+        // straight out, its first run open. The pins fan in to wherever it sits; every mm the tip lies
+        // off the spot costs `seatCost` mm of way
+        const double reachMore = std::max( (double) pcbIUScale.mmToIU( 2.0 ), 2.0 * wire );
+        const float  seatCost = 2.f;
+
+        struct SEAT
+        {
+            size_t   state;   // cell * 8 + heading at the run's inner end
+            VECTOR2D tip;
+            float    cost;
+        };
+
+        auto seatsAt = [&]( const VECTOR2D& aSpot, int aHeading, bool aStart )
+        {
+            std::vector<SEAT> seats;
+            const int         r = (int) std::ceil( ( reachMore + run ) / grid.cell ) + 1;
+            const int         x0 = (int) std::lround( ( aSpot.x - grid.origin.x - grid.cell / 2.0 ) / grid.cell );
+            const int         y0 = (int) std::lround( ( aSpot.y - grid.origin.y - grid.cell / 2.0 ) / grid.cell );
+
+            for( int y = std::max( 0, y0 - r ); y <= std::min( grid.ny - 1, y0 + r ); ++y )
+            {
+                for( int x = std::max( 0, x0 - r ); x <= std::min( grid.nx - 1, x0 + r ); ++x )
+                {
+                    const size_t c = (size_t) y * grid.nx + x;
+
+                    if( shut[c] )
+                        continue;
+
+                    const VECTOR2D at( grid.Centre( x, y ) );
+
+                    {
+                        const int      d = aHeading;
+                        const VECTOR2D tip = aStart ? at - unit( d ) * run : at + unit( d ) * run;
+                        const double   off = ( tip - aSpot ).EuclideanNorm();
+
+                        // the tip no nearer the pins than the spot: the fan-in needs that room
+                        if( off > reachMore || ( tip - aSpot ).Dot( aStart ? dirA : dirB ) < -grid.cell )
+                            continue;
+
+                        if( aStart ? clear( tip, at ) : clear( at, tip ) )
+                            seats.push_back( { c * 8 + d, tip, seatCost * (float) ( off / grid.cell ) } );
+                    }
+                }
+            }
+
+            return seats;
+        };
+
+        const std::vector<SEAT> starts = seatsAt( startAt, leave, true );
+        const std::vector<SEAT> ends = seatsAt( endAt, arrive, false );
+
+        if( starts.empty() || ends.empty() )
+        {
+            out["laid"] = false;
+            out["reason"] = cellOf( startAt ) < 0 || cellOf( endAt ) < 0 ? "an end of the way lies off the board"
+                                                                         : "no room for the bus's wire in front of its pins";
+            out["start"] = { toMm( startAt.x ), toMm( startAt.y ) };
+            out["end"] = { toMm( endAt.x ), toMm( endAt.y ) };
+            return false;
+        }
+
+        // the wire's way: cells and eight headings, a turn of 45 degrees at most per step, a turn costs
+        const float turnCost = 4.f;
+        const int   turnRun = std::max( 1, (int) std::ceil( 2 * std::tan( M_PI / 8 ) * ( n - 1 ) * pitch / 2.0 / grid.cell ) + 1 );
+        std::vector<float>   g( cells * 8, std::numeric_limits<float>::max() );
+        std::vector<int32_t> prev( cells * 8, -1 );
+        std::unordered_map<size_t, size_t> endSeat;   // state -> index in ends
+        using OPEN = std::pair<float, size_t>;
+        std::priority_queue<OPEN, std::vector<OPEN>, std::greater<OPEN>> open;
+
+        for( size_t k = 0; k < ends.size(); ++k )
+        {
+            auto [it, fresh] = endSeat.emplace( ends[k].state, k );
+
+            if( !fresh && ends[k].cost < ends[it->second].cost )
+                it->second = k;
+        }
+
+        const double endRing = std::max( 0.0, reachMore / grid.cell - 1 );
+
+        auto h = [&]( size_t aCell )
+        {
+            const VECTOR2D at( grid.Centre( (int) ( aCell % grid.nx ), (int) ( aCell / grid.nx ) ) );
+            return (float) std::max( 0.0, ( at - endAt ).EuclideanNorm() / grid.cell - endRing - run / grid.cell );
+        };
+
+        for( const SEAT& seat : starts )
+        {
+            if( seat.cost < g[seat.state] )
+            {
+                g[seat.state] = seat.cost;
+                open.emplace( seat.cost + h( seat.state / 8 ), seat.state );
+            }
+        }
+
+        size_t reached = SIZE_MAX;
+        float  best = std::numeric_limits<float>::max();
+
+        auto atEnd = [&]( size_t aState, float aG )
+        {
+            auto it = endSeat.find( aState );
+
+            if( it != endSeat.end() && aG + ends[it->second].cost < best )
+            {
+                best = aG + ends[it->second].cost;
+                reached = aState;
+            }
+        };
+
+        while( !open.empty() )
+        {
+            const auto [f, s] = open.top();
+            open.pop();
+
+            if( f >= best )
+                break;
+
+            const size_t c = s / 8;
+            const int    d = (int) ( s % 8 );
+
+            if( f - h( c ) > g[s] + 1e-3f )
+                continue;
+
+            atEnd( s, g[s] );
+            const int x = (int) ( c % grid.nx ), y = (int) ( c / grid.nx );
+
+            // straight on one cell, or a turn of 45 degrees followed by a run of `turnRun` cells: every run
+            // between two corners is long enough for the lanes to turn
+            for( int t = -1; t <= 1; ++t )
+            {
+                const int nd = ( d + t + 8 ) % 8;
+                const int steps = t ? turnRun : 1;
+                int       nx = x, ny = y;
+                bool      open1 = true;
+                float     step = t ? turnCost : 0.f;
+
+                for( int k = 0; k < steps && open1; ++k )
+                {
+                    nx += DX[nd];
+                    ny += DY[nd];
+                    step += nd % 2 ? (float) M_SQRT2 : 1.f;
+
+                    if( nx < 0 || ny < 0 || nx >= grid.nx || ny >= grid.ny || shut[(size_t) ny * grid.nx + nx] )
+                    {
+                        open1 = false;
+                    }
+                    else if( k + 1 < steps )
+                    {
+                        // the run after a seat continues the turn's run: a seat met on the way ends it
+                        const size_t ms = ( (size_t) ny * grid.nx + nx ) * 8 + nd;
+
+                        if( endSeat.count( ms ) && g[s] + step < g[ms] )
+                        {
+                            g[ms] = g[s] + step;
+                            prev[ms] = (int32_t) s;
+                            atEnd( ms, g[ms] );
+                        }
+                    }
+                }
+
+                if( !open1 )
+                    continue;
+
+                const size_t nc = (size_t) ny * grid.nx + nx;
+                const size_t ns = nc * 8 + nd;
+
+                if( g[s] + step < g[ns] )
+                {
+                    g[ns] = g[s] + step;
+                    prev[ns] = (int32_t) s;
+                    open.emplace( g[ns] + h( nc ), ns );
+                }
+            }
+        }
+
+        out["plan_ms"] = std::round( std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - started ).count() );
+
+        if( reached == SIZE_MAX )
+        {
+            out["laid"] = false;
+            out["reason"] = "no way for the bus's wire between its parts";
+            return false;
+        }
+
+        // the way's corners, the exact ends before and after the runs
+        std::vector<size_t> states;
+
+        for( size_t s = reached; s != SIZE_MAX; s = prev[s] < 0 ? SIZE_MAX : (size_t) prev[s] )
+            states.push_back( s );
+
+        std::reverse( states.begin(), states.end() );
+
+        auto centreOf = [&]( size_t aState )
+        {
+            const size_t c = aState / 8;
+            return VECTOR2D( grid.Centre( (int) ( c % grid.nx ), (int) ( c / grid.nx ) ) );
+        };
+
+        const VECTOR2D firstAt = centreOf( states.front() ), lastAt = centreOf( states.back() );
+        const VECTOR2D wayStart = firstAt - unit( (int) ( states.front() % 8 ) ) * run;
+        const VECTOR2D wayEnd = lastAt + unit( (int) ( states.back() % 8 ) ) * run;
+        out["start"] = { toMm( wayStart.x ), toMm( wayStart.y ) };
+        out["end"] = { toMm( wayEnd.x ), toMm( wayEnd.y ) };
+        std::vector<VECTOR2D> way = { wayStart, firstAt };
+
+        for( size_t k = 0; k + 1 < states.size(); ++k )
+        {
+            if( states[k] % 8 != states[k + 1] % 8 && k > 0 )
+                way.push_back( centreOf( states[k] ) );
+        }
+
+        way.push_back( lastAt );
+        way.push_back( wayEnd );
+
+        // the turn at a corner of the way (radians)
+        auto turnAt = [&]( const std::vector<VECTOR2D>& aWay, size_t aK )
+        {
+            if( aK == 0 || aK + 1 >= aWay.size() )
+                return 0.0;
+
+            const VECTOR2D a = ( aWay[aK] - aWay[aK - 1] ).Resize( 1.0 ), b = ( aWay[aK + 1] - aWay[aK] ).Resize( 1.0 );
+            return std::acos( std::clamp( a.Dot( b ), -1.0, 1.0 ) );
+        };
+
+        // corners closer than the run merged, while the wire's straight between them stays open and no turn
+        // grows past 45 degrees
+        for( bool merged = true; merged && way.size() > 4; )
+        {
+            merged = false;
+
+            for( size_t k = 2; k + 2 < way.size() && !merged; ++k )
+            {
+                if( ( way[k] - way[k - 1] ).EuclideanNorm() >= run && ( way[k + 1] - way[k] ).EuclideanNorm() >= run )
+                    continue;
+
+                std::vector<VECTOR2D> shorter = way;
+                shorter.erase( shorter.begin() + k );
+
+                if( turnAt( shorter, k - 1 ) <= M_PI / 4 + 1e-3 && turnAt( shorter, k ) <= M_PI / 4 + 1e-3 && clear( way[k - 1], way[k + 1] ) )
+                {
+                    way = std::move( shorter );
+                    merged = true;
+                }
+            }
+        }
+
+        // straight runs one after another are one
+        for( size_t k = 1; k + 1 < way.size(); )
+        {
+            const VECTOR2D a = ( way[k] - way[k - 1] ).Resize( 1.0 ), b = ( way[k + 1] - way[k] ).Resize( 1.0 );
+
+            if( a.Dot( b ) > 0.99999 )
+                way.erase( way.begin() + k );
+            else
+                ++k;
+        }
+
+        out["way"] = nlohmann::json::array();
+
+        for( const VECTOR2D& p : way )
+            out["way"].push_back( { toMm( p.x ), toMm( p.y ) } );
+
+        // the outer lanes give up their offset times tan(turn / 2) at each end of a run: a run shorter than that
+        // folds a lane back on itself
+        const double offsetMost = ( n - 1 ) * pitch / 2.0;
+
+        for( size_t k = 0; k + 1 < way.size(); ++k )
+        {
+            const double need = offsetMost * ( std::tan( turnAt( way, k ) / 2 ) + std::tan( turnAt( way, k + 1 ) / 2 ) );
+
+            if( ( way[k + 1] - way[k] ).EuclideanNorm() + 1 < need )
+            {
+                out["laid"] = false;
+                out["reason"] = "a run of the way is too short for the lanes to turn";
+                out["short_run"] = { { "at", { toMm( way[k].x ), toMm( way[k].y ) } }, { "length_mm", toMm( ( way[k + 1] - way[k] ).EuclideanNorm() ) },
+                                     { "need_mm", toMm( need ) } };
                 return false;
+            }
+        }
+
+        // a lane: the way offset by aBy (left of its heading positive), mitred at the corners
+        auto normalOf = [&]( size_t aSeg )
+        {
+            const VECTOR2D d = ( way[aSeg + 1] - way[aSeg] ).Resize( 1.0 );
+            return VECTOR2D( d.y, -d.x );
+        };
+
+        auto lane = [&]( double aBy )
+        {
+            std::vector<VECTOR2D> pts;
+            pts.push_back( way.front() + normalOf( 0 ) * aBy );
+
+            for( size_t k = 1; k + 1 < way.size(); ++k )
+            {
+                const VECTOR2D a = normalOf( k - 1 ), b = normalOf( k );
+                pts.push_back( way[k] + ( a + b ) * ( aBy / ( 1 + a.Dot( b ) ) ) );
+            }
+
+            pts.push_back( way.back() + normalOf( way.size() - 2 ) * aBy );
+            return pts;
+        };
+
+        // the lanes in the pins' order across the way, the same at both ends (else the members cross)
+        const VECTOR2D n0 = normalOf( 0 ), n1 = normalOf( way.size() - 2 );
+
+        for( MEMBER& m : members )
+        {
+            m.side = ( VECTOR2D( m.near->GetPosition() ) - way.front() ).Dot( n0 );
+            m.sideFar = ( VECTOR2D( m.far->GetPosition() ) - way.back() ).Dot( n1 );
+        }
+
+        std::vector<int> byNear( n ), byFar( n );
+
+        for( int i = 0; i < n; ++i )
+            byNear[i] = byFar[i] = i;
+
+        std::sort( byNear.begin(), byNear.end(), [&]( int a, int b ) { return members[a].side < members[b].side; } );
+        std::sort( byFar.begin(), byFar.end(), [&]( int a, int b ) { return members[a].sideFar < members[b].sideFar; } );
+
+        if( byNear != byFar )
+        {
+            out["laid"] = false;
+            out["reason"] = "the members' order across the bus changes between its ends: they cross on one layer";
+            return false;
+        }
+
+        for( int i = 0; i < n; ++i )
+            members[byNear[i]].lane = i;
+
+        for( MEMBER& m : members )
+            m.points = lane( ( m.lane - ( n - 1 ) / 2.0 ) * pitch );
+
+        // the route quality gate on each member's whole way (fan-in, lane, fan-in)
+        for( const MEMBER& m : members )
+        {
+            const VECTOR2D a( m.near->GetPosition() ), b( m.far->GetPosition() );
+            double         length = ( m.points.front() - a ).EuclideanNorm() + ( b - m.points.back() ).EuclideanNorm();
+
+            for( size_t k = 1; k < m.points.size(); ++k )
+                length += ( m.points[k] - m.points[k - 1] ).EuclideanNorm();
+
+            const double straight = ( b - a ).EuclideanNorm();
+
+            if( length > maxDetour * straight + detourSlack )
+            {
+                out["laid"] = false;
+                out["reason"] = "the way is over the route quality gate: " + str( board->FindNet( m.net )->GetNetname() ) + " "
+                                + std::to_string( (int) std::lround( toMm( length ) ) ) + " mm against "
+                                + std::to_string( (int) std::lround( toMm( straight ) ) ) + " mm straight";
+                return false;
+            }
         }
 
         return true;
     };
 
-    const long from = cellOf( firstAt ), to = cellOf( lastAt );
-
-    // the runs end on cell centres, so the way's cells continue them straight
-    if( from >= 0 && to >= 0 )
+    // the rivers: the longest run of members in the same order at both ends on the first layer, the longest
+    // of the rest on the second (a via at each end); a member in no river of two or more is left to the router
+    std::vector<int> order( members.size() );
     {
-        firstAt = VECTOR2D( grid.Centre( (int) ( from % grid.nx ), (int) ( from / grid.nx ) ) );
-        lastAt = VECTOR2D( grid.Centre( (int) ( to % grid.nx ), (int) ( to / grid.nx ) ) );
+        VECTOR2D cA( 0, 0 ), cB( 0, 0 );
+
+        for( const MEMBER& m : members )
+        {
+            cA += VECTOR2D( m.near->GetPosition() ) / (double) members.size();
+            cB += VECTOR2D( m.far->GetPosition() ) / (double) members.size();
+        }
+
+        VECTOR2D outA = cA - VECTOR2D( partA->GetPosition() ), outB = cB - VECTOR2D( partB->GetPosition() );
+
+        if( outA.EuclideanNorm() < 1 )
+            outA = cB - cA;
+
+        if( outB.EuclideanNorm() < 1 )
+            outB = cA - cB;
+
+        const VECTOR2D nA( outA.y, -outA.x ), nB( -outB.y, outB.x );
+
+        for( MEMBER& m : members )
+        {
+            m.side = VECTOR2D( m.near->GetPosition() ).Dot( nA.Resize( 1.0 ) );
+            m.sideFar = VECTOR2D( m.far->GetPosition() ).Dot( nB.Resize( 1.0 ) );
+        }
     }
 
-    const VECTOR2D wayStart = firstAt - unit( leave ) * run, wayEnd = lastAt + unit( arrive ) * run;
-    nlohmann::json out = { { "nets", n }, { "width_mm", toMm( width ) }, { "pitch_mm", toMm( pitch ) },
-                           { "wire_mm", toMm( wire ) }, { "cell_mm", toMm( grid.cell ) },
-                           { "start", { toMm( startAt.x ), toMm( startAt.y ) } }, { "end", { toMm( endAt.x ), toMm( endAt.y ) } } };
-
-    if( from < 0 || to < 0 || !clear( wayStart, firstAt ) || !clear( lastAt, wayEnd ) )
+    // the longest subsequence of aIdx (in near order) whose far order rises
+    auto longestInOrder = [&]( std::vector<int> aIdx )
     {
-        out["laid"] = false;
-        out["reason"] = from < 0 || to < 0 ? "an end of the way lies off the board" : "no room for the bus's wire in front of its pins";
-        return KOPENAPI_RESULT::Ok( out );
-    }
+        std::sort( aIdx.begin(), aIdx.end(), [&]( int a, int b ) { return members[a].side < members[b].side; } );
+        const size_t     k = aIdx.size();
+        std::vector<int> len( k, 1 ), from( k, -1 );
 
-    // the wire's way: cells and eight headings, a turn of 45 degrees at most per step, a turn costs
-    const float turnCost = 4.f;
-    const int   turnRun = std::max( 1, (int) std::ceil( 2 * std::tan( M_PI / 8 ) * ( n - 1 ) * pitch / 2.0 / grid.cell ) + 1 );
-    std::vector<float>   g( cells * 8, std::numeric_limits<float>::max() );
-    std::vector<int32_t> prev( cells * 8, -1 );
-    using OPEN = std::pair<float, size_t>;
-    std::priority_queue<OPEN, std::vector<OPEN>, std::greater<OPEN>> open;
-    const int tx = (int) ( to % grid.nx ), ty = (int) ( to / grid.nx );
+        for( size_t i = 0; i < k; ++i )
+        {
+            for( size_t j = 0; j < i; ++j )
+            {
+                if( members[aIdx[j]].sideFar < members[aIdx[i]].sideFar && len[j] + 1 > len[i] )
+                {
+                    len[i] = len[j] + 1;
+                    from[i] = (int) j;
+                }
+            }
+        }
 
-    auto h = [&]( size_t aCell )
-    {
-        const double dx = std::abs( (int) ( aCell % grid.nx ) - tx ), dy = std::abs( (int) ( aCell / grid.nx ) - ty );
-        return (float) ( std::max( dx, dy ) + ( M_SQRT2 - 1 ) * std::min( dx, dy ) );
+        std::vector<int> run;
+
+        for( int i = k ? (int) ( std::max_element( len.begin(), len.end() ) - len.begin() ) : -1; i >= 0; i = from[i] )
+            run.push_back( aIdx[i] );
+
+        std::reverse( run.begin(), run.end() );
+        return run;
     };
 
-    g[(size_t) from * 8 + leave] = 0;
-    open.emplace( h( from ), (size_t) from * 8 + leave );
-    size_t reached = SIZE_MAX;
-
-    while( !open.empty() )
+    struct RIVER
     {
-        const auto [f, s] = open.top();
-        open.pop();
-        const size_t c = s / 8;
-        const int    d = (int) ( s % 8 );
-
-        if( f - h( c ) > g[s] + 1e-3f )
-            continue;
-
-        if( (long) c == to && d == arrive )
-        {
-            reached = s;
-            break;
-        }
-
-        const int x = (int) ( c % grid.nx ), y = (int) ( c / grid.nx );
-
-        // straight on one cell, or a turn of 45 degrees followed by a run of `turnRun` cells: every run
-        // between two corners is long enough for the lanes to turn
-        for( int t = -1; t <= 1; ++t )
-        {
-            const int nd = ( d + t + 8 ) % 8;
-            const int steps = t ? turnRun : 1;
-            int       nx = x, ny = y;
-            bool      open1 = true;
-            float     step = t ? turnCost : 0.f;
-
-            for( int k = 0; k < steps && open1; ++k )
-            {
-                nx += DX[nd];
-                ny += DY[nd];
-                step += nd % 2 ? (float) M_SQRT2 : 1.f;
-
-                if( nx < 0 || ny < 0 || nx >= grid.nx || ny >= grid.ny || shut[(size_t) ny * grid.nx + nx] )
-                    open1 = false;
-                else if( (long) ( (size_t) ny * grid.nx + nx ) == to && nd == arrive )
-                    break;    // the run after the way's end continues it: it is long enough
-            }
-
-            if( !open1 )
-                continue;
-
-            const size_t nc = (size_t) ny * grid.nx + nx;
-            const size_t ns = nc * 8 + nd;
-
-            if( g[s] + step < g[ns] )
-            {
-                g[ns] = g[s] + step;
-                prev[ns] = (int32_t) s;
-                open.emplace( g[ns] + h( nc ), ns );
-            }
-        }
-    }
-
-    out["plan_ms"] = std::round( std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - started ).count() );
-
-    if( reached == SIZE_MAX )
-    {
-        out["laid"] = false;
-        out["reason"] = "no way for the bus's wire between its parts";
-        return KOPENAPI_RESULT::Ok( out );
-    }
-
-    // the way's corners, the exact ends before and after the runs
-    std::vector<size_t> states;
-
-    for( size_t s = reached; s != SIZE_MAX; s = prev[s] < 0 ? SIZE_MAX : (size_t) prev[s] )
-        states.push_back( s );
-
-    std::reverse( states.begin(), states.end() );
-    std::vector<VECTOR2D> way = { wayStart, firstAt };
-
-    for( size_t k = 1; k + 1 < states.size(); ++k )
-    {
-        if( states[k] % 8 != states[k + 1] % 8 )
-        {
-            const size_t c = states[k] / 8;
-            way.push_back( VECTOR2D( grid.Centre( (int) ( c % grid.nx ), (int) ( c / grid.nx ) ) ) );
-        }
-    }
-
-    way.push_back( lastAt );
-    way.push_back( wayEnd );
-
-    // the turn at a corner of the way (radians)
-    auto turnAt = [&]( const std::vector<VECTOR2D>& aWay, size_t aK )
-    {
-        if( aK == 0 || aK + 1 >= aWay.size() )
-            return 0.0;
-
-        const VECTOR2D a = ( aWay[aK] - aWay[aK - 1] ).Resize( 1.0 ), b = ( aWay[aK + 1] - aWay[aK] ).Resize( 1.0 );
-        return std::acos( std::clamp( a.Dot( b ), -1.0, 1.0 ) );
+        PCB_LAYER_ID        layer;
+        std::vector<MEMBER> members;
+        nlohmann::json      plan;
+        bool                planned = false;
+        bool                laid = false;
+        std::string         reason;
     };
 
-    // corners closer than the run merged, while the wire's straight between them stays open and no turn
-    // grows past 45 degrees
-    for( bool merged = true; merged && way.size() > 4; )
+    std::vector<RIVER> rivers;
     {
-        merged = false;
+        std::vector<int> left( members.size() );
 
-        for( size_t k = 2; k + 2 < way.size() && !merged; ++k )
+        for( size_t i = 0; i < members.size(); ++i )
+            left[i] = (int) i;
+
+        for( PCB_LAYER_ID l : { layer, second } )
         {
-            if( ( way[k] - way[k - 1] ).EuclideanNorm() >= run && ( way[k + 1] - way[k] ).EuclideanNorm() >= run )
-                continue;
+            if( l == UNDEFINED_LAYER || left.size() < 2 )
+                break;
 
-            std::vector<VECTOR2D> shorter = way;
-            shorter.erase( shorter.begin() + k );
+            const std::vector<int> run = longestInOrder( left );
 
-            if( turnAt( shorter, k - 1 ) <= M_PI / 4 + 1e-3 && turnAt( shorter, k ) <= M_PI / 4 + 1e-3 && clear( way[k - 1], way[k + 1] ) )
-            {
-                way = std::move( shorter );
-                merged = true;
-            }
+            if( run.size() < 2 )
+                break;
+
+            RIVER r{ l };
+
+            for( int i : run )
+                r.members.push_back( members[i] );
+
+            std::erase_if( left, [&]( int i ) { return std::find( run.begin(), run.end(), i ) != run.end(); } );
+            rivers.push_back( std::move( r ) );
         }
     }
 
-    // straight runs one after another are one
-    for( size_t k = 1; k + 1 < way.size(); )
-    {
-        const VECTOR2D a = ( way[k] - way[k - 1] ).Resize( 1.0 ), b = ( way[k + 1] - way[k] ).Resize( 1.0 );
+    nlohmann::json out;
 
-        if( a.Dot( b ) > 0.99999 )
-            way.erase( way.begin() + k );
+    auto riverJson = [&]( const RIVER& aRiver )
+    {
+        nlohmann::json nets = nlohmann::json::array();
+
+        for( const MEMBER& m : aRiver.members )
+            nets.push_back( str( board->FindNet( m.net )->GetNetname() ) );
+
+        nlohmann::json j = { { "layer", str( board->GetLayerName( aRiver.layer ) ) }, { "nets", nets }, { "laid", aRiver.laid } };
+
+        if( !aRiver.reason.empty() )
+            j["reason"] = aRiver.reason;
+
+        for( const char* key : { "way", "start", "end", "short_run", "wire_mm" } )
+        {
+            if( aRiver.plan.contains( key ) )
+                j[key] = aRiver.plan[key];
+        }
+
+        return j;
+    };
+
+    auto answer = [&]( bool aLaid, const std::string& aReason )
+    {
+        nlohmann::json list = nlohmann::json::array();
+        nlohmann::json left = nlohmann::json::array();
+        std::set<int>  inRiver;
+
+        for( const RIVER& r : rivers )
+        {
+            list.push_back( riverJson( r ) );
+
+            if( r.laid )
+            {
+                for( const MEMBER& m : r.members )
+                    inRiver.insert( m.net );
+            }
+        }
+
+        for( const MEMBER& m : members )
+        {
+            if( !inRiver.count( m.net ) )
+                left.push_back( str( board->FindNet( m.net )->GetNetname() ) );
+        }
+
+        // the first river's plan as the answer's own (way, start, end, width_mm, ...)
+        if( !rivers.empty() )
+        {
+            for( auto it = rivers[0].plan.begin(); it != rivers[0].plan.end(); ++it )
+            {
+                if( !out.contains( it.key() ) )
+                    out[it.key()] = it.value();
+            }
+        }
+
+        out["rivers"] = list;
+        out["left"] = left;
+        out["laid"] = aLaid;
+
+        if( !aLaid )
+            out["reason"] = aReason;
         else
-            ++k;
-    }
+            out.erase( "reason" );
 
-    out["way"] = nlohmann::json::array();
-
-    for( const VECTOR2D& p : way )
-        out["way"].push_back( { toMm( p.x ), toMm( p.y ) } );
-
-    // the outer lanes give up their offset times tan(turn / 2) at each end of a run: a run shorter than that
-    // folds a lane back on itself
-    const double offsetMost = ( n - 1 ) * pitch / 2.0;
-
-    for( size_t k = 0; k + 1 < way.size(); ++k )
-    {
-        const double need = offsetMost * ( std::tan( turnAt( way, k ) / 2 ) + std::tan( turnAt( way, k + 1 ) / 2 ) );
-
-        if( ( way[k + 1] - way[k] ).EuclideanNorm() + 1 < need )
-        {
-            out["laid"] = false;
-            out["reason"] = "a run of the way is too short for the lanes to turn";
-            out["short_run"] = { { "at", { toMm( way[k].x ), toMm( way[k].y ) } }, { "length_mm", toMm( ( way[k + 1] - way[k] ).EuclideanNorm() ) },
-                                 { "need_mm", toMm( need ) } };
-            return KOPENAPI_RESULT::Ok( out );
-        }
-    }
-
-    // a lane: the way offset by aBy (left of its heading positive), mitred at the corners
-    auto normalOf = [&]( size_t aSeg )
-    {
-        const VECTOR2D d = ( way[aSeg + 1] - way[aSeg] ).Resize( 1.0 );
-        return VECTOR2D( d.y, -d.x );
-    };
-
-    auto lane = [&]( double aBy )
-    {
-        std::vector<VECTOR2D> pts;
-        pts.push_back( way.front() + normalOf( 0 ) * aBy );
-
-        for( size_t k = 1; k + 1 < way.size(); ++k )
-        {
-            const VECTOR2D a = normalOf( k - 1 ), b = normalOf( k );
-            pts.push_back( way[k] + ( a + b ) * ( aBy / ( 1 + a.Dot( b ) ) ) );
-        }
-
-        pts.push_back( way.back() + normalOf( way.size() - 2 ) * aBy );
-        return pts;
-    };
-
-    // the lanes in the pins' order across the way, the same at both ends (else the members cross)
-    const VECTOR2D n0 = normalOf( 0 ), n1 = normalOf( way.size() - 2 );
-
-    for( MEMBER& m : members )
-    {
-        m.side = ( VECTOR2D( m.near->GetPosition() ) - way.front() ).Dot( n0 );
-        m.sideFar = ( VECTOR2D( m.far->GetPosition() ) - way.back() ).Dot( n1 );
-    }
-
-    std::vector<int> byNear( n ), byFar( n );
-
-    for( int i = 0; i < n; ++i )
-        byNear[i] = byFar[i] = i;
-
-    std::sort( byNear.begin(), byNear.end(), [&]( int a, int b ) { return members[a].side < members[b].side; } );
-    std::sort( byFar.begin(), byFar.end(), [&]( int a, int b ) { return members[a].sideFar < members[b].sideFar; } );
-
-    if( byNear != byFar )
-    {
-        out["laid"] = false;
-        out["reason"] = "the members' order across the bus changes between its ends: they cross on one layer";
+        out["ms"] = std::round( std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - started ).count() );
         return KOPENAPI_RESULT::Ok( out );
+    };
+
+    if( rivers.empty() )
+    {
+        out["nets"] = members.size();
+        return answer( false, "the members' order across the bus changes between its ends: they cross on one layer" );
     }
 
-    for( int i = 0; i < n; ++i )
-        members[byNear[i]].lane = i;
+    for( RIVER& r : rivers )
+    {
+        r.planned = planRiver( r.members, r.layer, r.plan );
+
+        if( !r.planned )
+            r.reason = r.plan.value( "reason", std::string( "not planned" ) );
+    }
+
+    if( !rivers[0].planned )
+        return answer( false, rivers[0].reason );
 
     if( aArgs.value( "dry_run", false ) )
-    {
-        out["laid"] = false;
-        out["reason"] = "dry run";
-        return KOPENAPI_RESULT::Ok( out );
-    }
-
-    std::set<int>  memberNets;
-    std::set<KIID> before;
-
-    for( const MEMBER& m : members )
-        memberNets.insert( m.net );
-
-    for( PCB_TRACK* t : board->Tracks() )
-    {
-        if( memberNets.count( t->GetNetCode() ) )
-            before.insert( t->m_Uuid );
-    }
+        return answer( false, "dry run" );
 
     std::optional<KOPENAPI_METHOD> lay = KOPENAPI_REGISTRY::Get().Find( "pcb_track_add" );
     std::optional<KOPENAPI_METHOD> drop = KOPENAPI_REGISTRY::Get().Find( "pcb_tracks_delete" );
-    nlohmann::json rows = nlohmann::json::array();
-    bool           ok = true;
+    std::optional<KOPENAPI_METHOD> route = KOPENAPI_REGISTRY::Get().Find( "pcb_route" );
+    std::set<KIID>                 before;
 
-    for( const MEMBER& m : members )
+    for( PCB_TRACK* t : board->Tracks() )
+        before.insert( t->m_Uuid );
+
+    auto netsOf = [&]( const RIVER& aRiver )
     {
-        const std::vector<VECTOR2D> pts = lane( ( m.lane - ( n - 1 ) / 2.0 ) * pitch );
-        nlohmann::json points = nlohmann::json::array();
+        std::set<int> nets;
 
-        for( const VECTOR2D& p : pts )
-            points.push_back( { toMm( p.x ), toMm( p.y ) } );
+        for( const MEMBER& m : aRiver.members )
+            nets.insert( m.net );
 
-        const std::string name = str( board->FindNet( m.net )->GetNetname() );
-        KOPENAPI_RESULT   laid = lay->handler( aCtx, { { "net", name }, { "layer", str( board->GetLayerName( layer ) ) },
-                                                       { "points", points }, { "width_mm", toMm( width ) }, { "zones", "keep" } } );
-        nlohmann::json row = { { "net", name }, { "lane", m.lane }, { "laid", laid.status == 200 } };
+        return nets;
+    };
 
-        if( laid.status != 200 )
+    // what this call laid for these nets taken up again
+    auto takeUp = [&]( const std::set<int>& aNets )
+    {
+        nlohmann::json added = nlohmann::json::array();
+
+        for( PCB_TRACK* t : board->Tracks() )
         {
-            ok = false;
-            row["refused"] = laid.body.value( "error", nlohmann::json::object() ).value( "message", laid.body.dump().substr( 0, 300 ) );
-            row["violations"] = laid.body.value( "violations", nlohmann::json::array() );
-            row["points"] = points;
-            rows.push_back( row );
-            break;
+            if( aNets.count( t->GetNetCode() ) && !before.count( t->m_Uuid ) )
+                added.push_back( str( t->m_Uuid.AsString() ) );
         }
 
-        rows.push_back( row );
+        if( !added.empty() && drop )
+            drop->handler( aCtx, { { "uuids", added } } );
+    };
+
+    nlohmann::json rows = nlohmann::json::array();
+
+    for( RIVER& r : rivers )
+    {
+        if( !r.planned )
+            continue;
+
+        r.laid = true;
+
+        for( const MEMBER& m : r.members )
+        {
+            nlohmann::json points = nlohmann::json::array();
+
+            for( const VECTOR2D& p : m.points )
+                points.push_back( { toMm( p.x ), toMm( p.y ) } );
+
+            const std::string name = str( board->FindNet( m.net )->GetNetname() );
+            KOPENAPI_RESULT   laid = lay->handler( aCtx, { { "net", name }, { "layer", str( board->GetLayerName( r.layer ) ) },
+                                                           { "points", points }, { "width_mm", toMm( width ) }, { "zones", "keep" } } );
+            nlohmann::json row = { { "net", name }, { "layer", str( board->GetLayerName( r.layer ) ) }, { "lane", m.lane },
+                                   { "laid", laid.status == 200 } };
+
+            if( laid.status != 200 )
+            {
+                r.laid = false;
+                r.reason = "the guard refuses a lane";
+                row["refused"] = laid.body.value( "error", nlohmann::json::object() ).value( "message", laid.body.dump().substr( 0, 300 ) );
+                row["violations"] = laid.body.value( "violations", nlohmann::json::array() );
+                row["points"] = points;
+                rows.push_back( row );
+                break;
+            }
+
+            rows.push_back( row );
+        }
+
+        if( !r.laid )
+            takeUp( netsOf( r ) );
     }
 
-    // the fan-ins: each pin to its lane's end, by the router, the lanes kept; a second pass for the nets
-    // the first left open (a connection whose end an earlier route replaced)
-    auto openNets = [&]()
+    out["members"] = rows;
+
+    if( !rivers[0].laid )
+    {
+        for( RIVER& r : rivers )
+        {
+            takeUp( netsOf( r ) );
+            r.laid = false;
+        }
+
+        return answer( false, rivers[0].reason );
+    }
+
+    // the fan-ins: each pin to its lane's end by the router, the lanes kept: the first river on its layer, then a
+    // river on another layer through a via at each end; a second pass for the nets the first left open (a
+    // connection whose end an earlier route replaced)
+    auto openOf = [&]( const RIVER& aRiver )
     {
         board->BuildConnectivity();
         std::shared_ptr<CONNECTIVITY_DATA> c = board->GetConnectivity();
         c->RecalculateRatsnest();
         nlohmann::json names = nlohmann::json::array();
 
-        for( const MEMBER& m : members )
+        for( const MEMBER& m : aRiver.members )
         {
             RN_NET* rn = c->GetRatsnestForNet( m.net );
 
@@ -5334,61 +5703,106 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
         return names;
     };
 
-    if( ok )
+    nlohmann::json fanIn = nlohmann::json::array();
+
+    for( size_t k = 0; k < rivers.size(); ++k )
     {
-        std::optional<KOPENAPI_METHOD> route = KOPENAPI_REGISTRY::Get().Find( "pcb_route" );
+        RIVER& r = rivers[k];
+
+        if( !r.laid )
+            continue;
+
+        const bool     own = r.layer == layer;
+        nlohmann::json layers = { str( board->GetLayerName( layer ) ) };
+
+        if( !own )
+            layers.push_back( str( board->GetLayerName( r.layer ) ) );
+
         nlohmann::json passes = nlohmann::json::array();
-        nlohmann::json left = openNets();
+        nlohmann::json left = openOf( r );
 
         for( int pass = 0; pass < 2 && !left.empty(); ++pass )
         {
-            KOPENAPI_RESULT fan = route->handler( aCtx, { { "nets", left }, { "rip_up", 0 }, { "vias", false }, { "rivers", false },
-                                                          { "layers", { str( board->GetLayerName( layer ) ) } } } );
+            KOPENAPI_RESULT fan = route->handler( aCtx, { { "nets", left }, { "rip_up", 0 }, { "vias", !own }, { "rivers", false },
+                                                          { "layers", layers } } );
             passes.push_back( { { "nets", left.size() }, { "status", fan.status }, { "routed", fan.body.value( "routed", 0 ) },
                                 { "connections", fan.body.value( "connections", 0 ) } } );
-            left = openNets();
+            left = openOf( r );
         }
 
-        out["fan_in"] = { { "passes", passes }, { "open", left } };
-        ok = left.empty();
-    }
+        fanIn.push_back( { { "layer", str( board->GetLayerName( r.layer ) ) }, { "passes", passes }, { "open", left } } );
 
-    // all or none: a refused lane or a pin left open takes up what this call laid
-    if( !ok && drop )
-    {
-        nlohmann::json added = nlohmann::json::array();
+        // the route quality gate on what was laid: each member's copper and vias
+        std::string over;
 
-        for( PCB_TRACK* t : board->Tracks() )
+        for( const MEMBER& m : r.members )
         {
-            if( memberNets.count( t->GetNetCode() ) && !before.count( t->m_Uuid ) )
-                added.push_back( str( t->m_Uuid.AsString() ) );
+            double length = 0;
+            int    vias = 0;
+
+            for( PCB_TRACK* t : board->Tracks() )
+            {
+                if( t->GetNetCode() != m.net || before.count( t->m_Uuid ) )
+                    continue;
+
+                if( t->Type() == PCB_VIA_T )
+                    ++vias;
+                else
+                    length += t->GetLength();
+            }
+
+            const double straight = ( VECTOR2D( m.far->GetPosition() ) - VECTOR2D( m.near->GetPosition() ) ).EuclideanNorm();
+
+            if( over.empty() && left.empty() && ( vias > 4 || length > maxDetour * straight + detourSlack ) )
+            {
+                over = "the laid way is over the route quality gate: " + str( board->FindNet( m.net )->GetNetname() ) + " "
+                       + std::to_string( (int) std::lround( toMm( length ) ) ) + " mm, " + std::to_string( vias )
+                       + " vias against " + std::to_string( (int) std::lround( toMm( straight ) ) ) + " mm straight";
+            }
         }
 
-        if( !added.empty() )
-            drop->handler( aCtx, { { "uuids", added } } );
+        if( !left.empty() || !over.empty() )
+        {
+            r.laid = false;
+            r.reason = over.empty() ? "a pin's fan-in to its lane did not route" : over;
+
+            // the first river's fan-ins failed: nothing of the call stays
+            if( k == 0 )
+            {
+                for( RIVER& q : rivers )
+                {
+                    takeUp( netsOf( q ) );
+                    q.laid = false;
+                }
+
+                break;
+            }
+
+            takeUp( netsOf( r ) );
+        }
     }
 
-    out["members"] = rows;
-    out["laid"] = ok;
-
-    if( !ok )
-        out["reason"] = rows.size() && !rows.back().value( "laid", false ) ? "the guard refuses a lane" : "a pin's fan-in to its lane did not route";
-
-    out["ms"] = std::round( std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - started ).count() );
-    return KOPENAPI_RESULT::Ok( out );
+    out["fan_in"] = fanIn.size() ? fanIn[0] : nlohmann::json();
+    out["fan_ins"] = fanIn;
+    return answer( rivers[0].laid, rivers[0].reason );
 }
 
 
 KOPENAPI_REGISTER( "pcb_route_bus",
-                   "A bus laid as a river on one layer: its way planned as one wire as wide as the members side by "
+                   "A bus laid as rivers: the longest run of members in the same order at both ends on layer, the "
+                   "longest of the rest on second_layer (a via at each end of each); each river's way planned as one wire as wide as its members side by "
                    "side (track width and clearance from the rules), the members on that way's parallel lanes in "
                    "the order their pins lie at both ends, each joined to its pins by a short fan-in and laid "
                    "through pcb_track_add's guard (all or none). Every net joins two pads, one on each of the "
                    "same two parts. Answer: laid, reason, way [[x, y]] (the wire's corners), start, end, width_mm, "
-                   "pitch_mm, wire_mm, members [{net, lane, laid, refused}], plan_ms, ms",
+                   "pitch_mm, wire_mm (the first river's), rivers [{layer, nets, laid, reason, way}], left (members no "
+                   "river laid: the router's), members [{net, layer, lane, laid, refused}], fan_ins, plan_ms, ms",
                    R"json({"type":"object","properties":{
                         "nets":{"type":"array","items":{"type":"string"},"minItems":2},
                         "layer":{"type":"string","default":"F.Cu"},
+                        "second_layer":{"type":"string","description":"the layer of a second river (default the other outer layer; \"\" none): members whose order changes between the ends go there, a via at each end"},
+                        "quality_max_detour":{"type":"number","default":2,"description":"the route quality gate: a river whose member's way (fan-ins and lane) is longer than this times its straight distance plus quality_detour_slack_mm is not laid"},
+                        "quality_detour_slack_mm":{"type":"number","default":5},
                         "cell_mm":{"type":"number","default":0.05,"minimum":0.01},
                         "dry_run":{"type":"boolean","default":false,"description":"plan the way and the lanes, lay nothing"}
                    },"required":["nets"],"additionalProperties":false})json"_json,
