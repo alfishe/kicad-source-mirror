@@ -5208,10 +5208,10 @@ static nlohmann::json riverPass( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         const std::set<int> members( nets.begin(), nets.end() );
         bool                own = true;
 
+        // on each part, the members' pads on each of its sides a run of their own
         for( FOOTPRINT* fp : { parts.first, parts.second } )
         {
-            BOX2I box;
-            bool  first = true;
+            std::map<int, BOX2I> boxOf;
 
             for( int net : nets )
             {
@@ -5220,19 +5220,26 @@ static nlohmann::json riverPass( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     if( pad->GetParentFootprint() != fp )
                         continue;
 
-                    if( first )
-                        box = BOX2I( pad->GetPosition(), VECTOR2I( 1, 1 ) );
-                    else
-                        box.Merge( pad->GetPosition() );
+                    const int side = KopenapiPadSide( pad );
+                    auto      it = boxOf.find( side );
 
-                    first = false;
+                    if( it == boxOf.end() )
+                        boxOf[side] = BOX2I( pad->GetPosition(), VECTOR2I( 1, 1 ) );
+                    else
+                        it->second.Merge( pad->GetPosition() );
                 }
             }
 
             for( PAD* pad : fp->Pads() )
             {
-                if( pad->GetNetCode() > 0 && !members.count( pad->GetNetCode() ) && box.Contains( pad->GetPosition() ) )
-                    own = false;
+                if( pad->GetNetCode() <= 0 || members.count( pad->GetNetCode() ) )
+                    continue;
+
+                for( const auto& [side, box] : boxOf )
+                {
+                    if( box.Contains( pad->GetPosition() ) )
+                        own = false;
+                }
             }
         }
 
@@ -5295,9 +5302,6 @@ static void riverAnswer( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aRivers, 
 
     for( const nlohmann::json& r : aRivers )
     {
-        if( !r.value( "laid", false ) )
-            continue;
-
         const nlohmann::json left = r.value( "left", nlohmann::json::array() );
 
         for( const nlohmann::json& n : r.value( "nets", nlohmann::json::array() ) )
@@ -5347,6 +5351,35 @@ static void riverAnswer( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aRivers, 
     body["routed"] = body.value( "routed", 0 ) + k;
     body["connections"] = body.value( "connections", 0 ) + k;
 
+    // their copper as it ends (a river net the rip-up routed again included) in the call's length and vias
+    if( std::shared_ptr<PCB_CONTEXT> context = KopenapiPcbContext( aCtx ) )
+    {
+        std::set<int> nets;
+
+        for( const std::string& n : laid )
+        {
+            if( const NETINFO_ITEM* info = KopenapiFindNet( context->GetBoard(), n ) )
+                nets.insert( info->GetNetCode() );
+        }
+
+        double length = 0;
+        int    vias = 0;
+
+        for( PCB_TRACK* t : context->GetBoard()->Tracks() )
+        {
+            if( !nets.count( t->GetNetCode() ) )
+                continue;
+
+            if( t->Type() == PCB_VIA_T )
+                ++vias;
+            else
+                length += t->GetLength();
+        }
+
+        body["length_mm"] = std::round( ( body.value( "length_mm", 0.0 ) + pcbIUScale.IUTomm( length ) ) * 1000.0 ) / 1000.0;
+        body["vias"] = body.value( "vias", 0 ) + vias;
+    }
+
     if( !body.contains( "results" ) || !body["results"].is_array() )
         return;
 
@@ -5379,7 +5412,26 @@ static KOPENAPI_RESULT h_pcb_route( KOPENAPI_CONTEXT& aCtx, const nlohmann::json
         rivers = riverPass( aCtx, aArgs );
     }
 
-    KOPENAPI_RESULT result = routeOrBranch( aCtx, aArgs );
+    nlohmann::json movable = nlohmann::json::array();
+
+    for( const nlohmann::json& r : rivers.is_array() ? rivers : nlohmann::json::array() )
+    {
+        const nlohmann::json left = r.value( "left", nlohmann::json::array() );
+
+        for( const nlohmann::json& n : r.value( "nets", nlohmann::json::array() ) )
+        {
+            if( std::find( left.begin(), left.end(), n ) == left.end() )
+                movable.push_back( n );
+        }
+    }
+
+    // the rivers are where the routes start, not walls: the rip-up may take their nets out and route them again
+    nlohmann::json args = aArgs;
+
+    if( !movable.empty() )
+        args["movable_nets"] = movable;
+
+    KOPENAPI_RESULT result = routeOrBranch( aCtx, args );
 
     if( rivers.is_array() && !rivers.empty() )
         riverAnswer( aCtx, rivers, result );
@@ -16084,10 +16136,20 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
     if( ripScope != "call" && ripScope != "unlocked" )
         return KOPENAPI_RESULT::Error( 400, "rip_up_scope: call (only this call's routes) or unlocked (any unlocked copper)" );
 
+    // movable_nets: their unlocked copper is movable as with unlocked, whatever the scope (the rivers this call
+    // laid before its routes)
+    std::set<int> movable;
+
+    for( const nlohmann::json& n : aArgs.value( "movable_nets", nlohmann::json::array() ) )
+    {
+        if( const NETINFO_ITEM* info = n.is_string() ? KopenapiFindNet( board, n.get<std::string>() ) : nullptr )
+            movable.insert( info->GetNetCode() );
+    }
+
     size_t         foreignJobs = 0;
     nlohmann::json foreignMoved = nlohmann::json::array();
 
-    if( ripScope == "unlocked" && ripRounds > 0 && !grid )
+    if( ( ripScope == "unlocked" || !movable.empty() ) && ripRounds > 0 && !grid )
     {
         BOX2I           leftArea;
         bool            anyLeft = false;
@@ -16119,8 +16181,11 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
             for( PCB_TRACK* t : board->Tracks() )
             {
-                if( t->GetNetCode() > 0 && !own.count( t->GetNetCode() ) && t->GetBoundingBox().Intersects( leftArea ) )
+                if( t->GetNetCode() > 0 && !own.count( t->GetNetCode() ) && t->GetBoundingBox().Intersects( leftArea )
+                    && ( ripScope == "unlocked" || movable.count( t->GetNetCode() ) ) )
+                {
                     closeNets.insert( t->GetNetCode() );
+                }
             }
 
             for( int code : closeNets )
@@ -27635,6 +27700,7 @@ KOPENAPI_REGISTER( "pcb_route",
                         "trace_last":{"type":"integer","minimum":0,"description":"debug: with trace_attempt, trace every try up to this one: traces [{attempt, from, to, ..., board_tracks_hash, pns_hash, pns_total, routed}] (no steps, no track list): the first try whose hashes differ between two runs is the one to trace alone"},
                         "work_per_s":{"type":"number","default":5000,"minimum":1,"description":"budgets work: the work counted as one second (5000: about what U18 routes a second on the Mac Studio under load 15..20)"},
                         "wall_cap_x":{"type":"number","default":10,"minimum":1,"description":"budgets work: a budget also ends after this many times its seconds on the wall clock (wall_caps counts them; a capped run is no longer load-independent)"},
+                        "movable_nets":{"type":"array","items":{"type":"string"},"description":"nets whose unlocked copper the rip-up may take out and route again as with rip_up_scope unlocked, whatever the scope (the river pass passes the nets it laid)"},
                         "rip_up_scope":{"type":"string","enum":["call","unlocked"],"default":"call","description":"call: the rip-up takes out only routes of this call; unlocked: also unlocked copper of other nets near the connections left (earlier calls, laid by hand; pairs and locked copper never), routed again after (rip_up.earlier_routes_rerouted, other_nets_moved) or all put back"},
                         "bus":{"description":"pns: \"off\", \"auto\" (pcb_net_roles' bundles) or [{name, nets}]: the members of a bus leaving the same side of a package are routed one after another in pin order, the pin on the inside of the turn first (answer bus: name, part, side, nets in order; row bus)","default":"off"},
                         "ports":{"oneOf":[{"type":"boolean"},{"type":"array","items":{"type":"string"}}],"description":"layout level 1 goals: the signal pins of these packages (true: every package with 8 SMD pads or more) follow their port from pcb_fanout_ports: the way out on the pin's side is kept open to past the courtyard on the pad's layer (a pin planned round_the_part: to the courtyard's edge, it turns right past it; layer other: to the via spot the plan's fan-out would lay, the spot kept free on every layer), and the pin's routes leave through it first (the tip as a corner, or the via), arriving through the far pin's port when the layers allow; a connection that does not route that way is routed as any other. Rows routed so name port (round_the_part when planned so); ports answers per package the pins and vias planned, spots (pad, at_mm, from fan_out, or past_tips: the first spot out along the way past the neighbours' tips a via keeps the rules' clearance from the other planned spots, their ways out and the board's copper, walking past vias, stopped by other copper, a keep-out, another part's courtyard or the board's edge) and no_spot (the pins left to plan their own), tries, won and ms"},
@@ -27689,7 +27755,7 @@ KOPENAPI_REGISTER( "pcb_route",
                         "max_tries":{"type":"integer","default":120,"minimum":1,"description":"router attempts per connection and pass (layers x modes x escape spots); a big board pays about a second per attempt"},
                         "style":{"type":"string","enum":["direct","rail"],"default":"direct","description":"rail (power nets): every connection leaves its pads through a via next to them and runs on the second layer"},
                         "step_ms":{"type":"integer","default":0,"description":"GUI: draw each route and wait this long before the next (for watching / recording)"},
-                        "rivers":{"type":"boolean","default":true,"description":"pns, a call without bus, bus_paths, ports, lanes or stage: before any route, each bus among the call's nets (four nets or more, still open and without copper, each joining one pad on each of the same two parts, their pads a run of their own on each part) is laid by pcb_route_bus on the first of the call's layers all its pads are on, the members whose order changes between the ends on the next layer (with vias); what it does not lay is routed as any other; each laid member counts in routed and connections, a row with engine river (answer rivers: parts, nets, layer, laid, reason, rivers, left, ms); a call that fails takes up what its rivers laid"},
+                        "rivers":{"type":"boolean","default":true,"description":"pns, a call without bus, bus_paths, ports, lanes or stage: before any route, each bus among the call's nets (four nets or more, still open and without copper, each joining one pad on each of the same two parts, their pads on each side of each part a run of their own) is laid by pcb_route_bus on the first of the call's layers all its pads are on: a river per side of the parts its pins leave from, the members whose order changes between the ends on the next layer (with vias); what it does not lay is routed as any other; each laid member counts in routed and connections, a row with engine river (answer rivers: parts, nets, layer, laid, reason, rivers, left, ms); a call that fails takes up what its rivers laid"},
                         "dry_run":{"type":"boolean","default":false,"description":"pns: the whole call (first pass, retries, rip-up, clean-up, stubs, refill) is routed on the board and taken back - rows and totals are what applying gives (409 when no copy of the board could be made); grid: the search and guard, nothing put on the board"}}})json"_json, ROUTE_LIST_CAP ),
                    false, h_pcb_route, 600 );
 

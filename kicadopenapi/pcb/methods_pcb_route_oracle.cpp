@@ -4925,6 +4925,66 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
     // rounding on the right side
     const int pitch = width + clearance + pcbIUScale.mmToIU( 0.005 );
 
+    // the ways out of other nets' open fine-pitch pads on a part's outer row (as pcb_route keeps them open):
+    // straight out of the pad as far as its escape reaches, as wide as its net's track. No river runs there
+    struct WAY_OUT
+    {
+        PAD*        pad;
+        SEG         seg;
+        int         width;
+        std::string at;
+    };
+
+    std::vector<WAY_OUT> waysOut;
+    {
+        std::set<int> busNets;
+
+        for( const MEMBER& m : members )
+            busNets.insert( m.net );
+
+        board->BuildConnectivity();
+        std::shared_ptr<CONNECTIVITY_DATA> c = board->GetConnectivity();
+        c->RecalculateRatsnest();
+
+        for( FOOTPRINT* fp : board->Footprints() )
+        {
+            if( fp->Pads().empty() )
+                continue;
+
+            BOX2I ring = fp->Pads().front()->GetBoundingBox();
+
+            for( PAD* q : fp->Pads() )
+                ring.Merge( q->GetBoundingBox() );
+
+            for( PAD* pad : fp->Pads() )
+            {
+                const int net = pad->GetNetCode();
+                RN_NET*   rn = net > 0 && !busNets.count( net ) ? c->GetRatsnestForNet( net ) : nullptr;
+
+                if( !rn || rn->GetEdges().empty() || !KopenapiPadFinePitch( board, pad ) )
+                    continue;
+
+                const BOX2I    box = pad->GetBoundingBox();
+                const VECTOR2I d = pad->GetPosition() - ring.Centre();
+                const bool     horizontal = (double) std::abs( d.x ) * ring.GetHeight() >= (double) std::abs( d.y ) * ring.GetWidth();
+                const VECTOR2I dir = horizontal ? VECTOR2I( d.x >= 0 ? 1 : -1, 0 ) : VECTOR2I( 0, d.y >= 0 ? 1 : -1 );
+                const int      half = horizontal ? box.GetWidth() / 2 : box.GetHeight() / 2;
+                const int      across = horizontal ? box.GetHeight() : box.GetWidth();
+                const int      toEdge = horizontal ? ( dir.x > 0 ? ring.GetRight() - box.GetRight() : box.GetLeft() - ring.GetLeft() )
+                                                   : ( dir.y > 0 ? ring.GetBottom() - box.GetBottom() : box.GetTop() - ring.GetTop() );
+                const int      depth = KopenapiPadEscapeDepth( board, pad );
+
+                if( toEdge > across || depth <= across )
+                    continue;
+
+                const VECTOR2I tip = box.Centre() + dir * half;
+                const int      w = std::min( across, KopenapiRuleTrack( board, net, tip, pad->GetPrincipalLayer() ).opt );
+                waysOut.push_back( { pad, SEG( tip + dir * ( w / 2 ), tip + dir * std::max( w / 2, depth - w / 2 ) ), w,
+                                     str( fp->GetReference() ) + "." + str( pad->GetNumber() ) } );
+            }
+        }
+    }
+
     // one river: the members' way planned as one wire on aLayer, each member's lane; false with out's reason
     auto planRiver = [&]( std::vector<MEMBER>& members, PCB_LAYER_ID layer, nlohmann::json& out ) -> bool
     {
@@ -5013,6 +5073,27 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
                                 if( aLayer == 0 )
                                     shut[aCell] = 1;
                             } );
+
+        for( const WAY_OUT& w : waysOut )
+        {
+            if( !w.pad->IsOnLayer( layer ) || !w.pad->FlashLayer( layer ) )
+                continue;
+
+            const double reach = wire / 2.0 + clearance + w.width / 2.0;
+            const int    x0 = std::max( 0, (int) ( ( std::min( w.seg.A.x, w.seg.B.x ) - reach - grid.origin.x ) / grid.cell ) - 1 );
+            const int    x1 = std::min( grid.nx - 1, (int) ( ( std::max( w.seg.A.x, w.seg.B.x ) + reach - grid.origin.x ) / grid.cell ) + 1 );
+            const int    y0 = std::max( 0, (int) ( ( std::min( w.seg.A.y, w.seg.B.y ) - reach - grid.origin.y ) / grid.cell ) - 1 );
+            const int    y1 = std::min( grid.ny - 1, (int) ( ( std::max( w.seg.A.y, w.seg.B.y ) + reach - grid.origin.y ) / grid.cell ) + 1 );
+
+            for( int y = y0; y <= y1; ++y )
+            {
+                for( int x = x0; x <= x1; ++x )
+                {
+                    if( w.seg.Distance( grid.Centre( x, y ) ) < reach )
+                        shut[(size_t) y * grid.nx + x] = 1;
+                }
+            }
+        }
 
         // the way leaves each part straight out from its pins and arrives straight in, over a run long enough
         // that the lanes turn without folding back (an inner lane at a 45-degree corner gives up its offset
@@ -5413,16 +5494,18 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
         return true;
     };
 
-    // the rivers: the longest run of members in the same order at both ends on the first layer, the longest
-    // of the rest on the second (a via at each end); a member in no river of two or more is left to the router
-    std::vector<int> order( members.size() );
+    // the rivers: the members grouped by the sides of the two parts their pins leave from (an end with two rows
+    // of pins is two groups); in each group the longest run of members in the same order at both ends on the
+    // first layer, the longest of the rest on the second (a via at each end); a member in no river of two or
+    // more is left to the router. Each member's place across the way at each end in its group's frame
+    auto frame = [&]( const std::vector<int>& aIdx )
     {
         VECTOR2D cA( 0, 0 ), cB( 0, 0 );
 
-        for( const MEMBER& m : members )
+        for( int i : aIdx )
         {
-            cA += VECTOR2D( m.near->GetPosition() ) / (double) members.size();
-            cB += VECTOR2D( m.far->GetPosition() ) / (double) members.size();
+            cA += VECTOR2D( members[i].near->GetPosition() ) / (double) aIdx.size();
+            cB += VECTOR2D( members[i].far->GetPosition() ) / (double) aIdx.size();
         }
 
         VECTOR2D outA = cA - VECTOR2D( partA->GetPosition() ), outB = cB - VECTOR2D( partB->GetPosition() );
@@ -5435,12 +5518,12 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
         const VECTOR2D nA( outA.y, -outA.x ), nB( -outB.y, outB.x );
 
-        for( MEMBER& m : members )
+        for( int i : aIdx )
         {
-            m.side = VECTOR2D( m.near->GetPosition() ).Dot( nA.Resize( 1.0 ) );
-            m.sideFar = VECTOR2D( m.far->GetPosition() ).Dot( nB.Resize( 1.0 ) );
+            members[i].side = VECTOR2D( members[i].near->GetPosition() ).Dot( nA.Resize( 1.0 ) );
+            members[i].sideFar = VECTOR2D( members[i].far->GetPosition() ).Dot( nB.Resize( 1.0 ) );
         }
-    }
+    };
 
     // the longest subsequence of aIdx (in near order) whose far order rises
     auto longestInOrder = [&]( std::vector<int> aIdx )
@@ -5482,28 +5565,40 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
     std::vector<RIVER> rivers;
     {
-        std::vector<int> left( members.size() );
+        std::map<std::pair<int, int>, std::vector<int>> groups;
 
         for( size_t i = 0; i < members.size(); ++i )
-            left[i] = (int) i;
+            groups[{ KopenapiPadSide( members[i].near ), KopenapiPadSide( members[i].far ) }].push_back( (int) i );
 
-        for( PCB_LAYER_ID l : { layer, second } )
+        std::vector<std::vector<int>> bySize;
+
+        for( auto& [sides, idx] : groups )
+            bySize.push_back( idx );
+
+        std::stable_sort( bySize.begin(), bySize.end(), []( const auto& a, const auto& b ) { return a.size() > b.size(); } );
+
+        for( std::vector<int>& left : bySize )
         {
-            if( l == UNDEFINED_LAYER || left.size() < 2 )
-                break;
+            frame( left );
 
-            const std::vector<int> run = longestInOrder( left );
+            for( PCB_LAYER_ID l : { layer, second } )
+            {
+                if( l == UNDEFINED_LAYER || left.size() < 2 )
+                    break;
 
-            if( run.size() < 2 )
-                break;
+                const std::vector<int> run = longestInOrder( left );
 
-            RIVER r{ l };
+                if( run.size() < 2 )
+                    break;
 
-            for( int i : run )
-                r.members.push_back( members[i] );
+                RIVER r{ l };
 
-            std::erase_if( left, [&]( int i ) { return std::find( run.begin(), run.end(), i ) != run.end(); } );
-            rivers.push_back( std::move( r ) );
+                for( int i : run )
+                    r.members.push_back( members[i] );
+
+                std::erase_if( left, [&]( int i ) { return std::find( run.begin(), run.end(), i ) != run.end(); } );
+                rivers.push_back( std::move( r ) );
+            }
         }
     }
 
@@ -5582,19 +5677,45 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
         return answer( false, "the members' order across the bus changes between its ends: they cross on one layer" );
     }
 
-    for( RIVER& r : rivers )
+    // what the call answers when not every member was laid: the first river's reason, else the members left over
+    auto why = [&]()
     {
-        r.planned = planRiver( r.members, r.layer, r.plan );
+        for( const RIVER& r : rivers )
+        {
+            if( !r.laid && !r.reason.empty() )
+                return r.reason;
+        }
 
-        if( !r.planned )
-            r.reason = r.plan.value( "reason", std::string( "not planned" ) );
-    }
+        return std::string( "members in no river of two or more: left to the router" );
+    };
 
-    if( !rivers[0].planned )
-        return answer( false, rivers[0].reason );
+    auto allLaid = [&]()
+    {
+        size_t in = 0;
+
+        for( const RIVER& r : rivers )
+        {
+            if( !r.laid )
+                return false;
+
+            in += r.members.size();
+        }
+
+        return in == members.size();
+    };
 
     if( aArgs.value( "dry_run", false ) )
-        return answer( false, "dry run" );
+    {
+        for( RIVER& r : rivers )
+        {
+            r.planned = planRiver( r.members, r.layer, r.plan );
+
+            if( !r.planned )
+                r.reason = r.plan.value( "reason", std::string( "not planned" ) );
+        }
+
+        return answer( false, rivers[0].planned ? "dry run" : rivers[0].reason );
+    }
 
     std::optional<KOPENAPI_METHOD> lay = KOPENAPI_REGISTRY::Get().Find( "pcb_track_add" );
     std::optional<KOPENAPI_METHOD> drop = KOPENAPI_REGISTRY::Get().Find( "pcb_tracks_delete" );
@@ -5604,24 +5725,19 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
     for( PCB_TRACK* t : board->Tracks() )
         before.insert( t->m_Uuid );
 
-    auto netsOf = [&]( const RIVER& aRiver )
+    // what this call laid for a river's nets taken up again
+    auto takeUp = [&]( const RIVER& aRiver )
     {
         std::set<int> nets;
 
         for( const MEMBER& m : aRiver.members )
             nets.insert( m.net );
 
-        return nets;
-    };
-
-    // what this call laid for these nets taken up again
-    auto takeUp = [&]( const std::set<int>& aNets )
-    {
         nlohmann::json added = nlohmann::json::array();
 
         for( PCB_TRACK* t : board->Tracks() )
         {
-            if( aNets.count( t->GetNetCode() ) && !before.count( t->m_Uuid ) )
+            if( nets.count( t->GetNetCode() ) && !before.count( t->m_Uuid ) )
                 added.push_back( str( t->m_Uuid.AsString() ) );
         }
 
@@ -5629,12 +5745,40 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
             drop->handler( aCtx, { { "uuids", added } } );
     };
 
-    nlohmann::json rows = nlohmann::json::array();
+    auto openOf = [&]( const RIVER& aRiver )
+    {
+        board->BuildConnectivity();
+        std::shared_ptr<CONNECTIVITY_DATA> c = board->GetConnectivity();
+        c->RecalculateRatsnest();
+        nlohmann::json names = nlohmann::json::array();
 
+        for( const MEMBER& m : aRiver.members )
+        {
+            RN_NET* rn = c->GetRatsnestForNet( m.net );
+
+            if( rn && !rn->GetEdges().empty() )
+                names.push_back( str( board->FindNet( m.net )->GetNetname() ) );
+        }
+
+        return names;
+    };
+
+    nlohmann::json rows = nlohmann::json::array();
+    nlohmann::json fanIn = nlohmann::json::array();
+
+    // each river in turn planned round what the ones before it laid, its lanes laid through the guard, each pin
+    // joined to its lane's end by the router (a river on the call's layer on that layer, another through a via
+    // at each end; a second pass for the nets the first left open), and its copper held to the route quality
+    // gate; a river that fails is taken up alone
     for( RIVER& r : rivers )
     {
+        r.planned = planRiver( r.members, r.layer, r.plan );
+
         if( !r.planned )
+        {
+            r.reason = r.plan.value( "reason", std::string( "not planned" ) );
             continue;
+        }
 
         r.laid = true;
 
@@ -5665,52 +5809,32 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
             rows.push_back( row );
         }
 
-        if( !r.laid )
-            takeUp( netsOf( r ) );
-    }
-
-    out["members"] = rows;
-
-    if( !rivers[0].laid )
-    {
-        for( RIVER& r : rivers )
+        // the lanes laid keep clear of the ways out kept open
+        for( PCB_TRACK* t : board->Tracks() )
         {
-            takeUp( netsOf( r ) );
-            r.laid = false;
+            if( !r.laid || before.count( t->m_Uuid ) || t->Type() == PCB_VIA_T || t->GetLayer() != r.layer
+                || std::none_of( r.members.begin(), r.members.end(), [&]( const MEMBER& m ) { return m.net == t->GetNetCode(); } ) )
+            {
+                continue;
+            }
+
+            for( const WAY_OUT& w : waysOut )
+            {
+                if( w.pad->IsOnLayer( r.layer ) && w.pad->FlashLayer( r.layer )
+                    && SEG( t->GetStart(), t->GetEnd() ).Distance( w.seg ) < ( t->GetWidth() + w.width ) / 2 + clearance )
+                {
+                    r.laid = false;
+                    r.reason = "a lane would wall in the way out of " + w.at;
+                    break;
+                }
+            }
         }
 
-        return answer( false, rivers[0].reason );
-    }
-
-    // the fan-ins: each pin to its lane's end by the router, the lanes kept: the first river on its layer, then a
-    // river on another layer through a via at each end; a second pass for the nets the first left open (a
-    // connection whose end an earlier route replaced)
-    auto openOf = [&]( const RIVER& aRiver )
-    {
-        board->BuildConnectivity();
-        std::shared_ptr<CONNECTIVITY_DATA> c = board->GetConnectivity();
-        c->RecalculateRatsnest();
-        nlohmann::json names = nlohmann::json::array();
-
-        for( const MEMBER& m : aRiver.members )
-        {
-            RN_NET* rn = c->GetRatsnestForNet( m.net );
-
-            if( rn && !rn->GetEdges().empty() )
-                names.push_back( str( board->FindNet( m.net )->GetNetname() ) );
-        }
-
-        return names;
-    };
-
-    nlohmann::json fanIn = nlohmann::json::array();
-
-    for( size_t k = 0; k < rivers.size(); ++k )
-    {
-        RIVER& r = rivers[k];
-
         if( !r.laid )
+        {
+            takeUp( r );
             continue;
+        }
 
         const bool     own = r.layer == layer;
         nlohmann::json layers = { str( board->GetLayerName( layer ) ) };
@@ -5732,7 +5856,6 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
         fanIn.push_back( { { "layer", str( board->GetLayerName( r.layer ) ) }, { "passes", passes }, { "open", left } } );
 
-        // the route quality gate on what was laid: each member's copper and vias
         std::string over;
 
         for( const MEMBER& m : r.members )
@@ -5765,35 +5888,26 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
         {
             r.laid = false;
             r.reason = over.empty() ? "a pin's fan-in to its lane did not route" : over;
-
-            // the first river's fan-ins failed: nothing of the call stays
-            if( k == 0 )
-            {
-                for( RIVER& q : rivers )
-                {
-                    takeUp( netsOf( q ) );
-                    q.laid = false;
-                }
-
-                break;
-            }
-
-            takeUp( netsOf( r ) );
+            takeUp( r );
         }
     }
 
+    out["members"] = rows;
     out["fan_in"] = fanIn.size() ? fanIn[0] : nlohmann::json();
     out["fan_ins"] = fanIn;
-    return answer( rivers[0].laid, rivers[0].reason );
+    const bool laid = allLaid();
+    return answer( laid, laid ? std::string() : why() );
 }
 
 
 KOPENAPI_REGISTER( "pcb_route_bus",
-                   "A bus laid as rivers: the longest run of members in the same order at both ends on layer, the "
-                   "longest of the rest on second_layer (a via at each end of each); each river's way planned as one wire as wide as its members side by "
-                   "side (track width and clearance from the rules), the members on that way's parallel lanes in "
-                   "the order their pins lie at both ends, each joined to its pins by a short fan-in and laid "
-                   "through pcb_track_add's guard (all or none). Every net joins two pads, one on each of the "
+                   "A bus laid as rivers: the members grouped by the sides of the two parts their pins leave from; in "
+                   "each group the longest run of members in the same order at both ends on layer, the longest of the "
+                   "rest on second_layer (a via at each end of each). Each river in turn: its way planned as one wire as "
+                   "wide as its members side by side (track width and clearance from the rules) round what the rivers "
+                   "before it laid, the members on its parallel lanes in the order their pins lie at both ends, each "
+                   "joined to its pins by a short fan-in, laid through pcb_track_add's guard and held to the route "
+                   "quality gate; a river that fails is taken up alone (laid: every member in a laid river). Every net joins two pads, one on each of the "
                    "same two parts. Answer: laid, reason, way [[x, y]] (the wire's corners), start, end, width_mm, "
                    "pitch_mm, wire_mm (the first river's), rivers [{layer, nets, laid, reason, way}], left (members no "
                    "river laid: the router's), members [{net, layer, lane, laid, refused}], fan_ins, plan_ms, ms",

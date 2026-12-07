@@ -75,6 +75,37 @@ std::vector<std::string> KopenapiNetSuggestions( BOARD* aBoard, const std::strin
 }
 
 
+int KopenapiPadSide( const PAD* aPad )
+{
+    const FOOTPRINT* fp = aPad->GetParentFootprint();
+    BOX2I            box = aPad->GetBoundingBox();
+
+    if( fp )
+    {
+        for( const PAD* p : fp->Pads() )
+        {
+            if( ( p->GetLayerSet() & LSET::AllCuMask() ).any() )
+                box.Merge( p->GetBoundingBox() );
+        }
+    }
+
+    const VECTOR2I d = aPad->GetPosition() - box.Centre();
+    const double   hw = std::max( 1.0, box.GetWidth() / 2.0 ), hh = std::max( 1.0, box.GetHeight() / 2.0 );
+    const BOX2I    land = aPad->GetBoundingBox();
+
+    if( land.GetWidth() > 1.2 * land.GetHeight() && std::abs( d.x ) > hw / 2 )
+        return d.x > 0 ? 1 : 3;
+
+    if( land.GetHeight() > 1.2 * land.GetWidth() && std::abs( d.y ) > hh / 2 )
+        return d.y > 0 ? 2 : 0;
+
+    if( std::abs( d.x ) / hw >= std::abs( d.y ) / hh )
+        return d.x > 0 ? 1 : 3;
+
+    return d.y > 0 ? 2 : 0;
+}
+
+
 bool KopenapiPadNeighbours( const PAD* aA, const PAD* aB )
 {
     return aA != aB && ( aA->GetLayerSet() & aB->GetLayerSet() & LSET::AllCuMask() ).any() && aA->GetPosition() != aB->GetPosition();
