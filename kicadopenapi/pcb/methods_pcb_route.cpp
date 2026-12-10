@@ -5242,10 +5242,16 @@ static nlohmann::json riverPass( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 second = str( board->GetLayerName( l ) );
         }
 
-        KOPENAPI_RESULT r = river->handler( aCtx, { { "nets", names }, { "layer", str( board->GetLayerName( *layer ) ) },
-                                                    { "second_layer", second }, { "whole", true },
-                                                    { "quality_max_detour", aArgs.value( "quality_max_detour", 2.0 ) },
-                                                    { "quality_detour_slack_mm", aArgs.value( "quality_detour_slack_mm", 5.0 ) } } );
+        nlohmann::json busArgs = { { "nets", names }, { "layer", str( board->GetLayerName( *layer ) ) },
+                                   { "second_layer", second }, { "whole", true },
+                                   { "quality_max_detour", aArgs.value( "quality_max_detour", 2.0 ) },
+                                   { "quality_detour_slack_mm", aArgs.value( "quality_detour_slack_mm", 5.0 ) } };
+
+        // the cut-off check judges the nets this call routes, not those it leaves to others (pours, a later call)
+        if( aArgs.contains( "nets" ) && aArgs["nets"].is_array() )
+            busArgs["guard_nets"] = aArgs["nets"];
+
+        KOPENAPI_RESULT r = river->handler( aCtx, busArgs );
         out.push_back( { { "parts", { str( parts.first->GetReference() ), str( parts.second->GetReference() ) } },
                          { "nets", names },
                          { "layer", str( board->GetLayerName( *layer ) ) },

@@ -5977,6 +5977,14 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
     };
 
     const bool          guardOthers = aArgs.value( "guard_others", true );
+    std::set<std::string> guardNets;
+
+    for( const nlohmann::json& n : aArgs.value( "guard_nets", nlohmann::json::array() ) )
+    {
+        if( n.is_string() )
+            guardNets.insert( n.get<std::string>() );
+    }
+
     nlohmann::json      checked = nlohmann::json::array();
 
     // the nets that fit together: pcb_route_oracle_joint over them, each joined, sharing no cell, within the
@@ -5985,7 +5993,7 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
     // aWarm: a key the solve keeps its cell histories under, a later solve with it starting from them (the same
     // nets on the same grid); a new key starts from none
-    auto clean = [&]( const std::set<std::string>& aNets, const std::string& aWarm )
+    auto clean = [&]( const std::set<std::string>& aNets, const std::string& aWarm, int aRounds, nlohmann::json* aStats )
     {
         std::set<std::string> out;
 
@@ -5994,12 +6002,21 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
         nlohmann::json args = { { "nets", aNets }, { "max_vias", 4 }, { "max_detour", maxDetour },
                                 { "detour_slack_mm", toMm( detourSlack ) }, { "paths", false }, { "cuts", false },
-                                { "patience", 5 } };
+                                { "patience", 5 }, { "rounds", aRounds } };
 
         if( !aWarm.empty() )
             args["warm"] = aWarm;
 
         const KOPENAPI_RESULT v = joint->handler( aCtx, args );
+
+        if( aStats )
+        {
+            for( const char* k : { "ms", "build_ms", "negotiate_ms", "rounds", "converged", "nets_sharing", "work_m", "stopped_no_better", "region" } )
+            {
+                if( v.body.contains( k ) )
+                    ( *aStats )[k] = v.body[k];
+            }
+        }
 
         for( const nlohmann::json& n : v.body.value( "result", nlohmann::json::array() ) )
         {
@@ -6070,7 +6087,8 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
         for( NETINFO_ITEM* net : board->GetNetInfo() )
         {
             const int code = net->GetNetCode();
-            RN_NET*   rn = code > 0 && !bus.count( code ) ? c->GetRatsnestForNet( code ) : nullptr;
+            RN_NET*   rn = code > 0 && !bus.count( code ) && ( guardNets.empty() || guardNets.count( str( net->GetNetname() ) ) )
+                                   ? c->GetRatsnestForNet( code ) : nullptr;
 
             if( !rn )
                 continue;
@@ -6302,10 +6320,28 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
         static std::atomic<uint64_t> s_checks{ 0 };
         const std::string             warm = aArgs.value( "guard_warm", true ) ? "pcb_route_bus " + std::to_string( ++s_checks ) : "";
-        const std::set<std::string>   after = clean( crossing, warm );
-        nlohmann::json              row = { { "nets", crossing.size() }, { "fit_after", after.size() } };
+        // a solve that does not settle (cells still shared when it stops improving or at guard_rounds) proves
+        // nothing: no river stays on it
+        const int      rounds = aArgs.value( "guard_rounds", 80 );
+        nlohmann::json row = { { "nets", crossing.size() } };
+        nlohmann::json stats;
+        const std::set<std::string> after = crossing.empty() ? crossing : clean( crossing, warm, rounds, &stats );
+        auto           settled = []( const nlohmann::json& aStats ) { return aStats.value( "nets_sharing", 1 ) == 0; };
+        auto           whyNot = [&]( const nlohmann::json& aStats, const char* aWith )
+        {
+            const std::string how = aStats.value( "stopped_no_better", false )
+                                            ? "it stopped getting better"
+                                            : "within " + std::to_string( rounds ) + " rounds";
+            return std::string( "the nets round it did not settle " ) + aWith + " it: " + how;
+        };
+        const bool     settledAfter = crossing.empty() || settled( stats );
+        row["fit_after"] = after.size();
+        row["settled_after"] = settledAfter;
 
-        if( after.size() < crossing.size() )
+        if( aArgs.value( "guard_stats", false ) )
+            row["after"] = stats;
+
+        if( !settledAfter || after.size() < crossing.size() )
         {
             for( RIVER& r : rivers )
             {
@@ -6313,17 +6349,34 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
                     takeUp( r );
             }
 
-            const std::set<std::string> fitted = clean( crossing, warm );
             std::map<RIVER*, std::string> cut;
-            row["fit_before"] = fitted.size();
+            std::string                   unproven;
 
-            for( const std::string& net : fitted )
+            if( !settledAfter )
             {
-                if( after.count( net ) )
-                    continue;
+                unproven = whyNot( stats, "with" );
+            }
+            else
+            {
+                nlohmann::json              beforeStats;
+                const std::set<std::string> fitted = clean( crossing, warm, rounds, &beforeStats );
+                row["fit_before"] = fitted.size();
+                row["settled_before"] = settled( beforeStats );
 
-                for( RIVER* r : byNet[net] )
-                    cut[r] += ( cut[r].empty() ? "" : ", " ) + net;
+                if( aArgs.value( "guard_stats", false ) )
+                    row["before"] = beforeStats;
+
+                if( !settled( beforeStats ) )
+                    unproven = whyNot( beforeStats, "without" );
+
+                for( const std::string& net : fitted )
+                {
+                    if( !unproven.empty() || after.count( net ) )
+                        continue;
+
+                    for( RIVER* r : byNet[net] )
+                        cut[r] += ( cut[r].empty() ? "" : ", " ) + net;
+                }
             }
 
             for( RIVER& r : rivers )
@@ -6335,6 +6388,13 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
                 {
                     r.laid = false;
                     r.reason = "stopped";
+                    continue;
+                }
+
+                if( !unproven.empty() )
+                {
+                    r.laid = false;
+                    r.reason = "not proven to cut nothing off: " + unproven;
                     continue;
                 }
 
@@ -6361,7 +6421,7 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
                 layRiver( r );
             }
 
-            row["relaid"] = cut.empty();
+            row["relaid"] = unproven.empty() && cut.empty();
         }
 
         checked.push_back( row );
@@ -6422,7 +6482,10 @@ KOPENAPI_REGISTER( "pcb_route_bus",
                         "layer":{"type":"string","default":"F.Cu"},
                         "second_layer":{"type":"string","description":"the layer of a second river (default the other outer layer; \"\" none): members whose order changes between the ends go there, a via at each end"},
                         "guard_others":{"type":"boolean","default":true,"description":"when the rivers are laid (all of them with whole), the other nets' open connections across their ways or from a pin in their fan-in zones (the box over a river's members' pins and the wire's tip at each end) solved together by pcb_route_oracle_joint within the route quality gate (max 4 vias, quality_max_detour) with the rivers; when some do not fit, again without them: a river that one of those fitting without it crosses is taken up, the rest laid again (answer checked_across: nets, fit_after, fit_before, relaid)"},
+                        "guard_nets":{"type":"array","items":{"type":"string"},"description":"the nets the cut-off check judges (default every net; pcb_route's river pass gives its call's nets)"},
+                        "guard_rounds":{"type":"integer","minimum":1,"default":80,"description":"the cut-off check's solve cap: a solve with no cell shared before it stops getting better (5 rounds with no better solution) or reaches these rounds settles; one that does not proves nothing and the rivers are taken up (not proven to cut nothing off)"},
                         "guard_warm":{"type":"boolean","default":true,"description":"the solve without the rivers starts from the cell histories of the one with them"},
+                        "guard_stats":{"type":"boolean","default":false,"description":"checked_across also gives each solve's ms, build_ms, negotiate_ms, rounds, converged, work_m, stopped_no_better, region (after, before)"},
                         "whole":{"type":"boolean","default":false,"description":"laid whole or not at all: when a river fails, what the others laid is taken up too (pcb_route's river pass)"},
                         "quality_max_detour":{"type":"number","default":2,"description":"the route quality gate: a river whose member's way (fan-ins and lane) is longer than this times its straight distance plus quality_detour_slack_mm is not laid"},
                         "quality_detour_slack_mm":{"type":"number","default":5},
