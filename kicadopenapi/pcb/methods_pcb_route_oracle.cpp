@@ -6007,7 +6007,8 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
         nlohmann::json args = { { "nets", aNets }, { "max_vias", 4 }, { "max_detour", maxDetour },
                                 { "detour_slack_mm", toMm( detourSlack ) }, { "paths", false }, { "cuts", false },
-                                { "patience", 5 }, { "rounds", aRounds } };
+                                { "patience", 5 }, { "rounds", aRounds },
+                                { "reroute", aArgs.value( "guard_reroute", std::string( "sharing" ) ) } };
 
         if( !aWarm.empty() )
             args["warm"] = aWarm;
@@ -6506,6 +6507,7 @@ KOPENAPI_REGISTER( "pcb_route_bus",
                         "guard_rounds":{"type":"integer","minimum":1,"default":80,"description":"the cut-off check's solve cap: a solve with no cell shared before it stops getting better (5 rounds with no better solution) or reaches these rounds settles; one that does not proves nothing and the rivers are taken up (not proven to cut nothing off)"},
                         "guard_warm":{"type":"boolean","default":true,"description":"the solve without the rivers starts from the cell histories of the one with them"},
                         "dead_ends":{"type":"boolean","default":true,"description":"after a river's fan-ins, the members' copper this call laid that leads nowhere (the lane past where a fan-in joins it) is cut back to where the net joins it, else removed (fan_ins dead_ends); false leaves it (pcb_route's river pass: it cuts back after its routing)"},
+                        "guard_reroute":{"type":"string","enum":["all","sharing"],"default":"sharing","description":"the cut-off check's solves: pcb_route_oracle_joint's reroute (sharing: only the nets still sharing a cell each round; all: every net, passing those whose way could not change)"},
                         "guard_stats":{"type":"boolean","default":false,"description":"checked_across also gives each solve's ms, build_ms, negotiate_ms, rounds, converged, work_m, stopped_no_better, region (after, before)"},
                         "whole":{"type":"boolean","default":false,"description":"laid whole or not at all: when a river fails, what the others laid is taken up too (pcb_route's river pass)"},
                         "quality_max_detour":{"type":"number","default":2,"description":"the route quality gate: a river whose member's way (fan-ins and lane) is longer than this times its straight distance plus quality_detour_slack_mm is not laid"},
