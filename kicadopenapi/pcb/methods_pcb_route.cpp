@@ -5137,6 +5137,10 @@ static KOPENAPI_RESULT pnsDryRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
 /// still open and without copper, joining one pad on each of the same two parts, their pads a run of their
 /// own on each part (no other net's pad among them) and on one of the call's layers. A bus the river does
 /// not lay is left to the router as it was
+int KopenapiSweepStubs( PCB_CONTEXT& aContext, BOARD* aBoard, const std::set<int>& aNets,
+                        const std::function<bool( PCB_TRACK* )>& aAdded );
+
+
 static nlohmann::json riverPass( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
 {
     nlohmann::json               out = nlohmann::json::array();
@@ -5245,7 +5249,8 @@ static nlohmann::json riverPass( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         nlohmann::json busArgs = { { "nets", names }, { "layer", str( board->GetLayerName( *layer ) ) },
                                    { "second_layer", second }, { "whole", true },
                                    { "quality_max_detour", aArgs.value( "quality_max_detour", 2.0 ) },
-                                   { "quality_detour_slack_mm", aArgs.value( "quality_detour_slack_mm", 5.0 ) } };
+                                   { "quality_detour_slack_mm", aArgs.value( "quality_detour_slack_mm", 5.0 ) },
+                                   { "dead_ends", false } };
 
         // the cut-off check judges the nets this call routes, not those it leaves to others (pours, a later call)
         if( aArgs.contains( "nets" ) && aArgs["nets"].is_array() )
@@ -5367,6 +5372,7 @@ static KOPENAPI_RESULT h_pcb_route( KOPENAPI_CONTEXT& aCtx, const nlohmann::json
         return pnsDryRun( aCtx, aArgs );
 
     nlohmann::json rivers;
+    std::set<KIID> beforeRivers;
 
     // a call with its own plan for the buses (bus, bus_paths given, ports, lanes) keeps it; bus_paths floorplan
     // takes the buses the rivers leave
@@ -5387,6 +5393,12 @@ static KOPENAPI_RESULT h_pcb_route( KOPENAPI_CONTEXT& aCtx, const nlohmann::json
         && aArgs.value( "engine", std::string( "pns" ) ) == "pns" && !planned( "bus" ) && ( floorplan || !planned( "bus_paths" ) )
         && !planned( "ports" ) && !planned( "lanes" ) && !aArgs.contains( "stage" ) )
     {
+        if( std::shared_ptr<PCB_CONTEXT> context = KopenapiPcbContext( aCtx ) )
+        {
+            for( PCB_TRACK* t : context->GetBoard()->Tracks() )
+                beforeRivers.insert( t->m_Uuid );
+        }
+
         rivers = riverPass( aCtx, aArgs );
     }
 
@@ -5410,6 +5422,25 @@ static KOPENAPI_RESULT h_pcb_route( KOPENAPI_CONTEXT& aCtx, const nlohmann::json
         args["movable_nets"] = movable;
 
     KOPENAPI_RESULT result = routeOrBranch( aCtx, args );
+
+    // the river nets' copper that leads nowhere after the routing (a lane past where its fan-in joins it),
+    // cut back once the routes no longer change round it
+    if( result.status == 200 && !movable.empty() && !KopenapiJobDiscard() )
+    {
+        if( std::shared_ptr<PCB_CONTEXT> context = KopenapiPcbContext( aCtx ) )
+        {
+            std::set<int> nets;
+
+            for( const nlohmann::json& n : movable )
+            {
+                if( const NETINFO_ITEM* info = KopenapiFindNet( context->GetBoard(), n.get<std::string>() ) )
+                    nets.insert( info->GetNetCode() );
+            }
+
+            result.body["river_dead_ends"] = KopenapiSweepStubs( *context, context->GetBoard(), nets,
+                                                                 [&]( PCB_TRACK* t ) { return !beforeRivers.count( t->m_Uuid ); } );
+        }
+    }
 
     if( rivers.is_array() && !rivers.empty() )
         riverAnswer( aCtx, rivers, result );
@@ -27742,7 +27773,7 @@ KOPENAPI_REGISTER( "pcb_route",
                         "max_tries":{"type":"integer","default":120,"minimum":1,"description":"router attempts per connection and pass (layers x modes x escape spots); a big board pays about a second per attempt"},
                         "style":{"type":"string","enum":["direct","rail"],"default":"direct","description":"rail (power nets): every connection leaves its pads through a via next to them and runs on the second layer"},
                         "step_ms":{"type":"integer","default":0,"description":"GUI: draw each route and wait this long before the next (for watching / recording)"},
-                        "rivers":{"type":"boolean","default":true,"description":"pns, a call without bus, bus_paths as given paths, ports, lanes or stage (bus_paths floorplan keeps it, its corridors leave out the nets the rivers laid): before any route, each bus among the call's nets (four nets or more, still open and without copper, each joining one pad on each of the same two parts; other nets' open pads among their pins keep a way out the river leaves free) is laid by pcb_route_bus on the first of the call's layers all its pads are on: a river per side of the parts its pins leave from, the members whose order changes between the ends on the next layer (with vias), all its rivers taken up when one fails; what it does not lay is routed as any other; each laid member counts in routed and connections, a row with engine river (answer rivers: parts, nets, layer, laid, reason, rivers, left, ms); a call that fails takes up what its rivers laid"},
+                        "rivers":{"type":"boolean","default":true,"description":"pns, a call without bus, bus_paths as given paths, ports, lanes or stage (bus_paths floorplan keeps it, its corridors leave out the nets the rivers laid): before any route, each bus among the call's nets (four nets or more, still open and without copper, each joining one pad on each of the same two parts; other nets' open pads among their pins keep a way out the river leaves free) is laid by pcb_route_bus on the first of the call's layers all its pads are on: a river per side of the parts its pins leave from, the members whose order changes between the ends on the next layer (with vias), all its rivers taken up when one fails; what it does not lay is routed as any other; each laid member counts in routed and connections, a row with engine river (answer rivers: parts, nets, layer, laid, reason, rivers, left, ms); after the routing the river nets' copper that leads nowhere (a lane past where its fan-in joins it) is cut back to where the net joins it, else removed (river_dead_ends); a call that fails takes up what its rivers laid"},
                         "dry_run":{"type":"boolean","default":false,"description":"pns: the whole call (first pass, retries, rip-up, clean-up, stubs, refill) is routed on the board and taken back - rows and totals are what applying gives (409 when no copy of the board could be made); grid: the search and guard, nothing put on the board"}}})json"_json, ROUTE_LIST_CAP ),
                    false, h_pcb_route, 600 );
 

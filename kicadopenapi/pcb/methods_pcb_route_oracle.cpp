@@ -53,6 +53,11 @@
 #include <unordered_set>
 
 
+/// the added copper of aNets left with a free end cut back to where the net joins it, else removed; the count
+int KopenapiSweepStubs( PCB_CONTEXT& aContext, BOARD* aBoard, const std::set<int>& aNets,
+                        const std::function<bool( PCB_TRACK* )>& aAdded );
+
+
 namespace
 {
 
@@ -6201,7 +6206,22 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
             left = openOf( r );
         }
 
-        fanIn.push_back( { { "layer", str( board->GetLayerName( r.layer ) ) }, { "passes", passes }, { "open", left } } );
+        // a fan-in may join its lane short of the lane's end: the lane past that joint leads nowhere
+        int deadEnds = 0;
+
+        if( left.empty() && aArgs.value( "dead_ends", true ) )
+        {
+            std::set<int> nets;
+
+            for( const MEMBER& m : r.members )
+                nets.insert( m.net );
+
+            deadEnds = KopenapiSweepStubs( *context, board, nets, [&]( PCB_TRACK* t ) { return !before.count( t->m_Uuid ); } );
+            left = openOf( r );
+        }
+
+        fanIn.push_back( { { "layer", str( board->GetLayerName( r.layer ) ) }, { "passes", passes }, { "open", left },
+                           { "dead_ends", deadEnds } } );
 
         std::string over;
 
@@ -6476,7 +6496,7 @@ KOPENAPI_REGISTER( "pcb_route_bus",
                    "quality gate, and taken up when it cuts off another net's connection (across its way, or from a pin where its fan-ins run) that fitted the gate before it; a river that fails is taken up alone (laid: every member in a laid river). Every net joins two pads, one on each of the "
                    "same two parts. Answer: laid, reason, way [[x, y]] (the wire's corners), start, end, width_mm, "
                    "pitch_mm, wire_mm (the first river's), rivers [{layer, nets, laid, reason, way}], left (members no "
-                   "river laid: the router's), members [{net, layer, lane, laid, refused}], fan_ins, plan_ms, ms",
+                   "river laid: the router's), members [{net, layer, lane, laid, refused}], fan_ins [{layer, passes, open, dead_ends: copper of the members a fan-in left leading nowhere (the lane past where it joins), cut back}], plan_ms, ms",
                    R"json({"type":"object","properties":{
                         "nets":{"type":"array","items":{"type":"string"},"minItems":2},
                         "layer":{"type":"string","default":"F.Cu"},
@@ -6485,6 +6505,7 @@ KOPENAPI_REGISTER( "pcb_route_bus",
                         "guard_nets":{"type":"array","items":{"type":"string"},"description":"the nets the cut-off check judges (default every net; pcb_route's river pass gives its call's nets)"},
                         "guard_rounds":{"type":"integer","minimum":1,"default":80,"description":"the cut-off check's solve cap: a solve with no cell shared before it stops getting better (5 rounds with no better solution) or reaches these rounds settles; one that does not proves nothing and the rivers are taken up (not proven to cut nothing off)"},
                         "guard_warm":{"type":"boolean","default":true,"description":"the solve without the rivers starts from the cell histories of the one with them"},
+                        "dead_ends":{"type":"boolean","default":true,"description":"after a river's fan-ins, the members' copper this call laid that leads nowhere (the lane past where a fan-in joins it) is cut back to where the net joins it, else removed (fan_ins dead_ends); false leaves it (pcb_route's river pass: it cuts back after its routing)"},
                         "guard_stats":{"type":"boolean","default":false,"description":"checked_across also gives each solve's ms, build_ms, negotiate_ms, rounds, converged, work_m, stopped_no_better, region (after, before)"},
                         "whole":{"type":"boolean","default":false,"description":"laid whole or not at all: when a river fails, what the others laid is taken up too (pcb_route's river pass)"},
                         "quality_max_detour":{"type":"number","default":2,"description":"the route quality gate: a river whose member's way (fan-ins and lane) is longer than this times its straight distance plus quality_detour_slack_mm is not laid"},

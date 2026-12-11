@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -274,6 +275,13 @@ int sweepStubs( PCB_CONTEXT& aContext, BOARD* aBoard, const std::set<int>& aNets
 }
 
 } // namespace
+
+
+int KopenapiSweepStubs( PCB_CONTEXT& aContext, BOARD* aBoard, const std::set<int>& aNets,
+                        const std::function<bool( PCB_TRACK* )>& aAdded )
+{
+    return sweepStubs( aContext, aBoard, aNets, aAdded );
+}
 
 
 static KOPENAPI_RESULT h_pcb_route_endgame( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
