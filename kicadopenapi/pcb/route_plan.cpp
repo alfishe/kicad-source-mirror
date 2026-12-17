@@ -154,7 +154,7 @@ ROUTE_PLAN PlanRoute( const ROUTE_PLAN_REQUEST& aReq )
         return finish();
 
     // The box: both ends with room around them for a detour, inside the board
-    const VECTOR2I fromPos = aReq.from->GetPosition();
+    const VECTOR2I fromPos = aReq.fromPos.value_or( aReq.from->GetPosition() );
     BOX2I          region( fromPos, VECTOR2I( 0, 0 ) );
     region.Merge( aReq.toPos );
 

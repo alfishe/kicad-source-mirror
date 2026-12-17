@@ -99,6 +99,32 @@ int KopenapiPadSide( const PAD* aPad )
     if( land.GetHeight() > 1.2 * land.GetWidth() && std::abs( d.y ) > hh / 2 )
         return d.y > 0 ? 2 : 0;
 
+    // one row of pads (a pin header, a card edge's fingers): the pin leaves across the row, into the board
+    static const std::deque<PAD*> NO_PADS;
+    const BOARD*                  board = fp ? fp->GetBoard() : nullptr;
+    int                           copper = 0;
+    int64_t                       padMax = 0;
+
+    for( const PAD* p : fp ? fp->Pads() : NO_PADS )
+    {
+        if( board && ( p->GetLayerSet() & LSET::AllCuMask() ).any() )
+        {
+            ++copper;
+            padMax = std::max<int64_t>( { padMax, p->GetBoundingBox().GetWidth(), p->GetBoundingBox().GetHeight() } );
+        }
+    }
+
+    if( copper >= 3 )
+    {
+        const VECTOR2I inside = board->GetBoardEdgesBoundingBox().Centre() - aPad->GetPosition();
+
+        if( box.GetHeight() < 1.5 * padMax && box.GetWidth() > box.GetHeight() )
+            return inside.y > 0 ? 2 : 0;
+
+        if( box.GetWidth() < 1.5 * padMax && box.GetHeight() > box.GetWidth() )
+            return inside.x > 0 ? 1 : 3;
+    }
+
     if( std::abs( d.x ) / hw >= std::abs( d.y ) / hh )
         return d.x > 0 ? 1 : 3;
 

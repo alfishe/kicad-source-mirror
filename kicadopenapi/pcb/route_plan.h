@@ -13,13 +13,15 @@ class BOARD_CONNECTED_ITEM;
 class PAD;
 class FOOTPRINT;
 
-/// @brief A connection to plan: from a pad to a pad (or other item of the net) over the given layers
+/// @brief A connection to plan: from a pad (or a via / track end of the net's copper) to a pad (or other item of
+/// the net) over the given layers
 struct ROUTE_PLAN_REQUEST
 {
     BOARD*                    board = nullptr;
-    PAD*                      from = nullptr;
+    BOARD_CONNECTED_ITEM*     from = nullptr;
     BOARD_CONNECTED_ITEM*     to = nullptr;
     VECTOR2I                  toPos;
+    std::optional<VECTOR2I>   fromPos;             ///< where on `from` the way starts (a track's end); its position when not given
     std::vector<PCB_LAYER_ID> layers;              ///< routing layers, in order of preference
     int                       trackWidth = 0;
     int                       viaDiameter = 0;     ///< 0: no layer changes

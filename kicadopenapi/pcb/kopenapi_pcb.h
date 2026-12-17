@@ -254,7 +254,8 @@ bool KopenapiPadNeighbours( const PAD* aA, const PAD* aB );
 
 /// @brief The side of its part a pad's pin leaves from: 0 north, 1 east, 2 south, 3 west (board view). A pad
 /// longer one way than the other sits on the side that way points to when it lies in that half of the pads'
-/// box; otherwise the side its centre is nearest, relative to that box
+/// box; one of three or more pads in a single row (a pin header, a card edge's fingers) leaves across the
+/// row towards the board's middle; otherwise the side its centre is nearest, relative to that box
 int KopenapiPadSide( const PAD* aPad );
 
 /// The room between a chip's rows of pins when it has pins on four sides and is no ball or land
