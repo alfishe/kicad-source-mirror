@@ -3249,9 +3249,21 @@ bool routeOneImpl( PCB_CONTEXT& aContext, const ROUTE_REQUEST& aReq, nlohmann::j
     double                             length = 0;
     int                                vias = 0;
 
+    // the route's own copper: what a shove lays again for other nets is not its length nor its vias (a pair's
+    // both nets are its own)
+    const NETINFO_ITEM* coupled = aReq.diffPair ? coupledNet( board, aReq.from->GetNet(), aReq.pairs ) : nullptr;
+
+    auto own = [&]( const BOARD_ITEM* aItem )
+    {
+        const BOARD_CONNECTED_ITEM* c = dynamic_cast<const BOARD_CONNECTED_ITEM*>( aItem );
+        return c && ( c->GetNetCode() == aReq.from->GetNetCode() || ( coupled && c->GetNetCode() == coupled->GetNetCode() ) );
+    };
+
     for( BOARD_ITEM* item : iface->m_added )
     {
-        if( item->Type() == PCB_TRACE_T || item->Type() == PCB_ARC_T )
+        const bool mine = own( item );
+
+        if( mine && ( item->Type() == PCB_TRACE_T || item->Type() == PCB_ARC_T ) )
         {
             PCB_TRACK* track = static_cast<PCB_TRACK*>( item );
             length += track->GetLength();
@@ -3260,7 +3272,7 @@ bool routeOneImpl( PCB_CONTEXT& aContext, const ROUTE_REQUEST& aReq, nlohmann::j
                                   { "layer", str( board->GetLayerName( track->GetLayer() ) ) },
                                   { "width_mm", toMm( track->GetWidth() ) } } );
         }
-        else if( item->Type() == PCB_VIA_T )
+        else if( mine && item->Type() == PCB_VIA_T )
         {
             vias++;
         }
@@ -3416,7 +3428,6 @@ bool routeOneImpl( PCB_CONTEXT& aContext, const ROUTE_REQUEST& aReq, nlohmann::j
         return true;
     }
 
-    const NETINFO_ITEM* coupled = aReq.diffPair ? coupledNet( board, aReq.from->GetNet(), aReq.pairs ) : nullptr;
 
     auto otherNet = [&]( const BOARD_ITEM* aItem ) -> int
     {
@@ -17864,6 +17875,409 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
     // after the passes the gate judges the whole board; what it takes up and the connections that parts
     // get one more oracle's pass (within the limits, no repair) and the gate again
+    // one connection routed along the path pcb_route_oracle proves (at the narrowest width the rules allow it),
+    // smoothed and laid by the router through its corners, within the quality gate; aRow gets why not
+    auto oracleLay = [&]( size_t index, nlohmann::json& row, bool aClassWidth ) -> bool
+    {
+        JOB& job = jobs[index];
+        const bool pair = job.from && pairNet( job.from );
+        std::optional<KOPENAPI_METHOD> oracle = KOPENAPI_REGISTRY::Get().Find( "pcb_route_oracle" );
+
+        if( !oracle )
+            return false;
+
+        auto padName = []( const BOARD_CONNECTED_ITEM* aItem ) -> std::string
+        {
+            const PAD* pad = dynamic_cast<const PAD*>( aItem );
+            return pad && pad->GetParentFootprint() ? str( pad->GetParentFootprint()->GetReference() ) + "." + str( pad->GetNumber() )
+                                                    : std::string();
+        };
+
+        auto       neckIt = neckPerNet.find( job.from->GetNetname() );
+        const bool neck = !pair && ( neckIt == neckPerNet.end() ? neckDefault : neckIt->second );
+        const int  classWidth = classWidthOf( job.from );
+        const int  width = neck && !aClassWidth ? std::min( narrowestFor( job ), classWidth ) : classWidth;
+
+        nlohmann::json  args = { { "from", padName( job.from ) }, { "width_mm", toMm( width ) }, { "vias", viasAllowed },
+                                 { "via_cost_mm", aArgs.value( "oracle_via_cost_mm", 2.0 ) },
+                                 { "zones_yield", aArgs.value( "zones", std::string( "refill" ) ) == "refill" } };
+
+        args["layers"] = nlohmann::json::array();
+
+        for( PCB_LAYER_ID l : layers )
+            args["layers"].push_back( str( board->GetLayerName( l ) ) );
+
+        if( !padName( job.to ).empty() )
+            args["to"] = padName( job.to );
+
+        // the gate's limits: the oracle looks for a path within them before offering one over
+        if( qualityGate )
+        {
+            args["max_vias"] = qualityMaxVias;
+            args["max_detour"] = qualityMaxDetour;
+            args["detour_slack_mm"] = pcbIUScale.IUTomm( qualitySlack );
+        }
+
+        // no via in a chip's ring of pins (as the plan): an end inside the ring or a part the call opens
+        // (inward_escapes) keeps it open
+        if( viasAllowed )
+        {
+            nlohmann::json noVia = nlohmann::json::array();
+
+            for( FOOTPRINT* fp : board->Footprints() )
+            {
+                if( inwardParts.count( fp ) || fp->Pads().empty() )
+                    continue;
+
+                int edge = INT_MAX;
+
+                for( PAD* pad : fp->Pads() )
+                    edge = std::min( edge, (int) std::min( pad->GetBoundingBox().GetWidth(), pad->GetBoundingBox().GetHeight() ) );
+
+                const std::optional<BOX2I> inside = KopenapiPadRingInside( fp, std::max( edge / 2, 1 ) );
+
+                if( !inside || inside->Contains( jobAt( job ) ) || inside->Contains( job.toPos ) )
+                    continue;
+
+                BOX2I rows = fp->Pads().front()->GetBoundingBox();
+
+                for( PAD* pad : fp->Pads() )
+                    rows.Merge( pad->GetBoundingBox() );
+
+                noVia.push_back( { toMm( rows.GetLeft() ), toMm( rows.GetTop() ), toMm( rows.GetRight() ), toMm( rows.GetBottom() ) } );
+            }
+
+            if( !noVia.empty() )
+            {
+                std::sort( noVia.begin(), noVia.end() );
+                args["no_via_mm"] = noVia;
+            }
+        }
+
+        // the ways out kept open for other pads: the oracle's path keeps off them, as the guard does after
+        // (a row end pin's: only while its other way is shut)
+        if( doneOf )
+            refreshFronts();
+
+        nlohmann::json kept = nlohmann::json::array();
+
+        for( const ESCAPE_FRONT& front : fronts )
+        {
+            if( !front.walls( job.from->GetNetCode() ) || std::find( layers.begin(), layers.end(), front.layer ) == layers.end() )
+                continue;
+
+            if( front.other >= 0 && !frontShut( board, fronts[front.other], -1, fronts[front.other].partner ) )
+                continue;
+
+            kept.push_back( { { "layer", str( board->GetLayerName( front.layer ) ) },
+                              { "a", { toMm( front.shape.GetSeg().A.x ), toMm( front.shape.GetSeg().A.y ) } },
+                              { "b", { toMm( front.shape.GetSeg().B.x ), toMm( front.shape.GetSeg().B.y ) } },
+                              { "width_mm", toMm( front.shape.GetWidth() ) },
+                              { "clearance_mm", toMm( std::max( job.from->GetOwnClearance( front.layer ) - 1, 0 ) ) } } );
+        }
+
+        if( !kept.empty() )
+            args["kept_ways"] = kept;
+
+        const KOPENAPI_RESULT verdict = oracle->handler( aCtx, args );
+        const std::string     said = verdict.body.value( "verdict", std::string() );
+
+        row["oracle_args"] = args;
+        row["oracle_args"].erase( "kept_ways" );
+        row["oracle_args"]["kept_ways"] = kept.size();
+
+        if( verdict.body.contains( "refined" ) )
+            row["oracle_refined"] = verdict.body["refined"];
+
+        if( verdict.body.contains( "pinches" ) && verdict.body["pinches"].contains( "first" ) )
+        {
+            nlohmann::json gaps = nlohmann::json::array();
+
+            for( const nlohmann::json& pinch : verdict.body["pinches"]["first"] )
+                gaps.push_back( { { "at", pinch.value( "at", nlohmann::json() ) }, { "layer", pinch.value( "layer", std::string() ) },
+                                  { "gap", pinch.value( "gap", nlohmann::json() ) } } );
+
+            row["oracle_pinches"] = gaps;
+        }
+
+        if( verdict.status >= 400 || said != "routable" || !verdict.body.contains( "path" ) )
+        {
+            row["oracle_verdict"] = verdict.status >= 400 ? std::string( "error" ) : said;
+            row["oracle_reason"] = verdict.body.value( "reason", verdict.body.value( "error", std::string() ) );
+            return false;
+        }
+
+        row["oracle_verdict"] = said;
+
+        if( const nlohmann::json& limits = verdict.body.value( "limits", nlohmann::json() ); limits.is_object() && !limits.value( "within", true ) )
+        {
+            // the gate refuses it before it is laid: the row says so and the answer counts it
+            const std::string fault = std::string( "over the quality limits: the oracle's path has " )
+                                      + std::to_string( limits.value( "vias", 0 ) ) + " vias, "
+                                      + mmText( limits.value( "length_mm", 0.0 ) ) + " mm"
+                                      + ( limits.value( "proven", false ) ? "; no path within them exists" : "" );
+            row["oracle_reason"] = fault;
+            row["quality"] = fault;
+            row["quality_engine"] = "oracle";
+            row["reason"] = fault;
+            qualityRefused++;
+            return false;
+        }
+
+        std::vector<std::pair<VECTOR2I, PCB_LAYER_ID>> path;
+        bool                                           offLayers = false;
+
+        for( const nlohmann::json& at : verdict.body["path"] )
+        {
+            const PCB_LAYER_ID layer = board->GetLayerID( wxString::FromUTF8( at["layer"].get<std::string>() ) );
+            offLayers |= std::find( layers.begin(), layers.end(), layer ) == layers.end();
+            path.emplace_back( VECTOR2I( pcbIUScale.mmToIU( at["at"][0].get<double>() ), pcbIUScale.mmToIU( at["at"][1].get<double>() ) ),
+                               layer );
+        }
+
+        if( offLayers || path.size() < 2 )
+        {
+            row["oracle_reason"] = offLayers ? "the path runs on a layer this call does not route on" : "no path";
+            return false;
+        }
+
+        // a path many times the straight way is no route to lay (a loop round half the board)
+        {
+            double length = 0;
+
+            for( size_t k = 1; k < path.size(); ++k )
+                length += ( path[k].first - path[k - 1].first ).EuclideanNorm();
+
+            const double direct = std::max( (double) ( path.back().first - path.front().first ).EuclideanNorm(),
+                                            (double) pcbIUScale.mmToIU( 1 ) );
+            const double cap = aArgs.value( "oracle_max_detour", 5.0 );
+            row["oracle_detour"] = std::round( length / direct * 100.0 ) / 100.0;
+
+            if( cap > 0 && length > cap * direct )
+            {
+                char said[128];
+                std::snprintf( said, sizeof( said ), "the oracle's path is %.2f times the straight way (oracle_max_detour %.2f)",
+                               length / direct, cap );
+                row["oracle_reason"] = std::string( said );
+                return false;
+            }
+        }
+
+        // its ends lie on the islands' copper: the start on the from pad's, the end off it
+        std::shared_ptr<CONNECTIVITY_DATA> conn = board->GetConnectivity();
+        std::set<const BOARD_ITEM*>        startIsland = { job.from };
+
+        for( BOARD_CONNECTED_ITEM* item : conn->GetConnectedItems( job.from ) )
+            startIsland.insert( item );
+
+        auto copperAt = [&]( const std::pair<VECTOR2I, PCB_LAYER_ID>& aAt, bool aStart ) -> BOARD_CONNECTED_ITEM*
+        {
+            BOARD_CONNECTED_ITEM* best = nullptr;
+            int                   bestRank = 3;
+
+            for( BOARD_CONNECTED_ITEM* item : conn->GetNetItems( job.from->GetNetCode(), { PCB_PAD_T, PCB_VIA_T, PCB_TRACE_T, PCB_ARC_T } ) )
+            {
+                const int rank = item->Type() == PCB_PAD_T ? 0 : item->Type() == PCB_VIA_T ? 1 : 2;
+
+                if( rank < bestRank && startIsland.count( item ) == (size_t) aStart && item->IsOnLayer( aAt.second )
+                    && item->GetEffectiveShape( aAt.second )->Collide( aAt.first, 0 ) )
+                {
+                    best = item;
+                    bestRank = rank;
+                }
+            }
+
+            return best;
+        };
+
+        BOARD_CONNECTED_ITEM* startItem = copperAt( path.front(), true );
+        BOARD_CONNECTED_ITEM* endItem = copperAt( path.back(), false );
+        VECTOR2I              refusedAt;
+
+        // the router places no via where it starts: a path that starts in a via on a track of the start
+        // starts beside it on that track (a short run over its own copper, then the via)
+        std::optional<VECTOR2I> startAt;
+
+        if( path.size() >= 3 && path[0].first == path[1].first && path[0].second != path[1].second && startItem
+            && ( startItem->Type() == PCB_TRACE_T || startItem->Type() == PCB_ARC_T ) )
+        {
+            const PCB_TRACK* track = static_cast<const PCB_TRACK*>( startItem );
+            const SEG        axis( track->GetStart(), track->GetEnd() );
+            VECTOR2I         at = axis.NearestPoint( path[0].first );
+
+            if( ( at - path[0].first ).EuclideanNorm() < pcbIUScale.mmToIU( 0.01 ) && axis.Length() > 0 )
+            {
+                const VECTOR2I far = ( axis.A - at ).EuclideanNorm() > ( axis.B - at ).EuclideanNorm() ? axis.A : axis.B;
+                const int      step = std::min( (int) pcbIUScale.mmToIU( 0.05 ), (int) ( far - at ).EuclideanNorm() );
+                at += ( far - at ).Resize( step );
+            }
+
+            if( at != path[0].first )
+            {
+                startAt = at;
+                row["oracle_start_beside_via"] = true;
+            }
+        }
+
+        if( doneOf )
+            refreshFronts();
+
+        nlohmann::json        refusedWhy;
+        auto waypoints = startItem && endItem ? smoothGridPath( board, job.from->GetNet(), width, path, &fronts, &refusedAt, &refusedWhy )
+                                              : std::nullopt;
+
+        if( !refusedWhy.is_null() )
+            row["oracle_refused"] = refusedWhy;
+
+        if( !waypoints || waypoints->empty() )
+        {
+            row["oracle_reason"] = !startItem || !endItem ? std::string( "the path's ends are on no copper of the net" )
+                                                          : "the guard refuses the path from (" + std::to_string( toMm( refusedAt.x ) )
+                                                                    + ", " + std::to_string( toMm( refusedAt.y ) ) + ")";
+            return false;
+        }
+
+        const VECTOR2I endAt = waypoints->back().first;
+        waypoints->pop_back();
+        std::optional<PCB_LAYER_ID> endVia;
+
+        // a path that ends in a via onto the target's copper
+        if( !waypoints->empty() && waypoints->back().second && waypoints->back().first == endAt )
+        {
+            endVia = waypoints->back().second;
+            waypoints->pop_back();
+        }
+
+        if( ripBudgetS > 0 )
+            setDeadline( ripBudgetS );
+
+        ROUTE_REQUEST req{ startItem, endItem, endAt, path.front().second, PNS::RM_Walkaround, false, *waypoints };
+        req.fromPos = startAt ? *startAt : path.front().first;
+        req.endViaLayer = endVia;
+        req.fronts = &fronts;
+        req.neckWidth = width < classWidth ? width : 0;
+        req.narrowest = width < classWidth;
+        req.width = width < classWidth ? 0 : width;
+        req.noDoubleBack = true;
+
+        nlohmann::json attempt;
+
+        if( aArgs.value( "oracle_exact", false ) )
+        {
+            req.exact = true;
+            req.width = width;
+        }
+
+        const size_t addedBefore = added.size();
+        bool         laid = routeOne( *context, req, attempt, added );
+
+        // the router's line may leave the path where rules differ along it (one clearance per
+        // obstacle for a line partly in a courtyard): the smoothed path, clear of the guard at this
+        // width, is laid as it is
+        if( !laid && !req.exact && attempt.contains( "violations" ) )
+        {
+            row["oracle_violations"] = attempt["violations"];
+            req.exact = true;
+            req.width = width;
+            attempt = nlohmann::json::object();
+            laid = routeOne( *context, req, attempt, added );
+        }
+
+        if( laid && req.exact )
+            row["oracle_laid_exact"] = true;
+
+        if( laid && qualityGate )
+        {
+            board->BuildConnectivity();
+            board->GetConnectivity()->RecalculateRatsnest();
+            COPPER_PATH       path;
+            const std::string fault = qualityFault( index, path );
+
+            if( !fault.empty() )
+            {
+                BOARD_COMMIT undo( context->GetToolManager() );
+
+                for( size_t k = addedBefore; k < added.size(); ++k )
+                {
+                    if( BOARD_ITEM* item = board->ResolveItem( added[k], true ) )
+                        undo.Remove( item );
+                }
+
+                undo.Push( _( "Route over the quality limits undone (API)" ) );
+                added.resize( addedBefore );
+                board->BuildConnectivity();
+                qualityRefused++;
+                laid = false;
+                attempt["reason"] = fault;
+                row["quality"] = fault;
+            }
+        }
+
+        if( laid && repairPass > 0 )
+        {
+            BOX2I box( jobAt( job ), VECTOR2I( 0, 0 ) );
+            box.Merge( job.toPos );
+
+            for( size_t k = addedBefore; k < added.size(); ++k )
+            {
+                if( BOARD_ITEM* item = board->ResolveItem( added[k], true ) )
+                    box.Merge( item->GetBoundingBox() );
+            }
+
+            changedAt.push_back( box );
+        }
+
+        if( !laid )
+        {
+            row["oracle_reason"] = attempt.value( "reason", std::string() );
+
+            if( attempt.contains( "violations" ) )
+                row["oracle_violations"] = attempt["violations"];
+
+            return false;
+        }
+
+        boardVersion++;
+        done[index] = true;
+        row["routed"] = true;
+
+        for( const char* key : { "reason", "violations", "stopped_at_mm", "blocked_by", "blocked_end", "budget", "boxed_in", "oracle_reason", "oracle_violations", "repair" } )
+            row.erase( key );
+
+        row["retried"] = true;
+        row["engine"] = "oracle";
+
+        if( width < classWidth )
+            row["narrowest_mm"] = toMm( width );
+
+        row["layer"] = attempt["layer"];
+        row["mode"] = attempt["mode"];
+        row["length_mm"] = attempt["metrics"]["length_mm"];
+        row["vias"] = attempt["metrics"].value( "vias", 0 );
+        row["detour"] = attempt["metrics"]["detour"];
+
+        for( const char* key : { "widths_mm", "narrow_kept_mm", "inward_via_mm" } )
+        {
+            if( attempt.contains( key ) )
+                row[key] = attempt[key];
+        }
+
+        return true;
+    };
+
+    // at the narrowest width first; a path a track_width rule refuses there is looked for again at the class width
+    auto oracleLayRules = [&]( size_t index, nlohmann::json& row ) -> bool
+    {
+        if( oracleLay( index, row, false ) )
+            return true;
+
+        if( row.value( "oracle_reason", std::string() ).find( "narrower than the track_width rule" ) == std::string::npos )
+            return false;
+
+        row["oracle_narrowest_refused"] = row["oracle_reason"];
+        return oracleLay( index, row, true );
+    };
+
     bool gateTail = false;
 
     for( ;; )
@@ -17907,11 +18321,6 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     continue;
                 }
 
-                auto       neckIt = neckPerNet.find( job.from->GetNetname() );
-                const bool neck = !pair && ( neckIt == neckPerNet.end() ? neckDefault : neckIt->second );
-                const int  classWidth = classWidthOf( job.from );
-                const int  width = neck ? std::min( narrowestFor( job ), classWidth ) : classWidth;
-
                 if( !started )
                 {
                     profile.pass = "oracle";
@@ -17921,370 +18330,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 if( !KopenapiJobStep( "oracle", (int) index, (int) jobs.size(), job.net, progressCounts( "oracle" ) ) )
                     break;
 
-                nlohmann::json& row = results[rowOf[index]];
-                nlohmann::json  args = { { "from", padName( job.from ) }, { "width_mm", toMm( width ) }, { "vias", viasAllowed },
-                                         { "via_cost_mm", aArgs.value( "oracle_via_cost_mm", 2.0 ) },
-                                         { "zones_yield", aArgs.value( "zones", std::string( "refill" ) ) == "refill" } };
-
-                args["layers"] = nlohmann::json::array();
-
-                for( PCB_LAYER_ID l : layers )
-                    args["layers"].push_back( str( board->GetLayerName( l ) ) );
-
-                if( !padName( job.to ).empty() )
-                    args["to"] = padName( job.to );
-
-                // the gate's limits: the oracle looks for a path within them before offering one over
-                if( qualityGate )
-                {
-                    args["max_vias"] = qualityMaxVias;
-                    args["max_detour"] = qualityMaxDetour;
-                    args["detour_slack_mm"] = pcbIUScale.IUTomm( qualitySlack );
-                }
-
-                // no via in a chip's ring of pins (as the plan): an end inside the ring or a part the call opens
-                // (inward_escapes) keeps it open
-                if( viasAllowed )
-                {
-                    nlohmann::json noVia = nlohmann::json::array();
-
-                    for( FOOTPRINT* fp : board->Footprints() )
-                    {
-                        if( inwardParts.count( fp ) || fp->Pads().empty() )
-                            continue;
-
-                        int edge = INT_MAX;
-
-                        for( PAD* pad : fp->Pads() )
-                            edge = std::min( edge, (int) std::min( pad->GetBoundingBox().GetWidth(), pad->GetBoundingBox().GetHeight() ) );
-
-                        const std::optional<BOX2I> inside = KopenapiPadRingInside( fp, std::max( edge / 2, 1 ) );
-
-                        if( !inside || inside->Contains( jobAt( job ) ) || inside->Contains( job.toPos ) )
-                            continue;
-
-                        BOX2I rows = fp->Pads().front()->GetBoundingBox();
-
-                        for( PAD* pad : fp->Pads() )
-                            rows.Merge( pad->GetBoundingBox() );
-
-                        noVia.push_back( { toMm( rows.GetLeft() ), toMm( rows.GetTop() ), toMm( rows.GetRight() ), toMm( rows.GetBottom() ) } );
-                    }
-
-                    if( !noVia.empty() )
-                    {
-                        std::sort( noVia.begin(), noVia.end() );
-                        args["no_via_mm"] = noVia;
-                    }
-                }
-
-                // the ways out kept open for other pads: the oracle's path keeps off them, as the guard does after
-                // (a row end pin's: only while its other way is shut)
-                if( doneOf )
-                    refreshFronts();
-
-                nlohmann::json kept = nlohmann::json::array();
-
-                for( const ESCAPE_FRONT& front : fronts )
-                {
-                    if( !front.walls( job.from->GetNetCode() ) || std::find( layers.begin(), layers.end(), front.layer ) == layers.end() )
-                        continue;
-
-                    if( front.other >= 0 && !frontShut( board, fronts[front.other], -1, fronts[front.other].partner ) )
-                        continue;
-
-                    kept.push_back( { { "layer", str( board->GetLayerName( front.layer ) ) },
-                                      { "a", { toMm( front.shape.GetSeg().A.x ), toMm( front.shape.GetSeg().A.y ) } },
-                                      { "b", { toMm( front.shape.GetSeg().B.x ), toMm( front.shape.GetSeg().B.y ) } },
-                                      { "width_mm", toMm( front.shape.GetWidth() ) },
-                                      { "clearance_mm", toMm( std::max( job.from->GetOwnClearance( front.layer ) - 1, 0 ) ) } } );
-                }
-
-                if( !kept.empty() )
-                    args["kept_ways"] = kept;
-
-                const KOPENAPI_RESULT verdict = oracle->handler( aCtx, args );
-                const std::string     said = verdict.body.value( "verdict", std::string() );
-
-                row["oracle_args"] = args;
-                row["oracle_args"].erase( "kept_ways" );
-                row["oracle_args"]["kept_ways"] = kept.size();
-
-                if( verdict.body.contains( "refined" ) )
-                    row["oracle_refined"] = verdict.body["refined"];
-
-                if( verdict.body.contains( "pinches" ) && verdict.body["pinches"].contains( "first" ) )
-                {
-                    nlohmann::json gaps = nlohmann::json::array();
-
-                    for( const nlohmann::json& pinch : verdict.body["pinches"]["first"] )
-                        gaps.push_back( { { "at", pinch.value( "at", nlohmann::json() ) }, { "layer", pinch.value( "layer", std::string() ) },
-                                          { "gap", pinch.value( "gap", nlohmann::json() ) } } );
-
-                    row["oracle_pinches"] = gaps;
-                }
-
-                if( verdict.status >= 400 || said != "routable" || !verdict.body.contains( "path" ) )
-                {
-                    row["oracle_verdict"] = verdict.status >= 400 ? std::string( "error" ) : said;
-                    row["oracle_reason"] = verdict.body.value( "reason", verdict.body.value( "error", std::string() ) );
-                    continue;
-                }
-
-                row["oracle_verdict"] = said;
-
-                if( const nlohmann::json& limits = verdict.body.value( "limits", nlohmann::json() ); limits.is_object() && !limits.value( "within", true ) )
-                {
-                    // the gate refuses it before it is laid: the row says so and the answer counts it
-                    const std::string fault = std::string( "over the quality limits: the oracle's path has " )
-                                              + std::to_string( limits.value( "vias", 0 ) ) + " vias, "
-                                              + mmText( limits.value( "length_mm", 0.0 ) ) + " mm"
-                                              + ( limits.value( "proven", false ) ? "; no path within them exists" : "" );
-                    row["oracle_reason"] = fault;
-                    row["quality"] = fault;
-                    row["quality_engine"] = "oracle";
-                    row["reason"] = fault;
-                    qualityRefused++;
-                    continue;
-                }
-
-                std::vector<std::pair<VECTOR2I, PCB_LAYER_ID>> path;
-                bool                                           offLayers = false;
-
-                for( const nlohmann::json& at : verdict.body["path"] )
-                {
-                    const PCB_LAYER_ID layer = board->GetLayerID( wxString::FromUTF8( at["layer"].get<std::string>() ) );
-                    offLayers |= std::find( layers.begin(), layers.end(), layer ) == layers.end();
-                    path.emplace_back( VECTOR2I( pcbIUScale.mmToIU( at["at"][0].get<double>() ), pcbIUScale.mmToIU( at["at"][1].get<double>() ) ),
-                                       layer );
-                }
-
-                if( offLayers || path.size() < 2 )
-                {
-                    row["oracle_reason"] = offLayers ? "the path runs on a layer this call does not route on" : "no path";
-                    continue;
-                }
-
-                // a path many times the straight way is no route to lay (a loop round half the board)
-                {
-                    double length = 0;
-
-                    for( size_t k = 1; k < path.size(); ++k )
-                        length += ( path[k].first - path[k - 1].first ).EuclideanNorm();
-
-                    const double direct = std::max( (double) ( path.back().first - path.front().first ).EuclideanNorm(),
-                                                    (double) pcbIUScale.mmToIU( 1 ) );
-                    const double cap = aArgs.value( "oracle_max_detour", 5.0 );
-                    row["oracle_detour"] = std::round( length / direct * 100.0 ) / 100.0;
-
-                    if( cap > 0 && length > cap * direct )
-                    {
-                        char said[128];
-                        std::snprintf( said, sizeof( said ), "the oracle's path is %.2f times the straight way (oracle_max_detour %.2f)",
-                                       length / direct, cap );
-                        row["oracle_reason"] = std::string( said );
-                        continue;
-                    }
-                }
-
-                // its ends lie on the islands' copper: the start on the from pad's, the end off it
-                std::shared_ptr<CONNECTIVITY_DATA> conn = board->GetConnectivity();
-                std::set<const BOARD_ITEM*>        startIsland = { job.from };
-
-                for( BOARD_CONNECTED_ITEM* item : conn->GetConnectedItems( job.from ) )
-                    startIsland.insert( item );
-
-                auto copperAt = [&]( const std::pair<VECTOR2I, PCB_LAYER_ID>& aAt, bool aStart ) -> BOARD_CONNECTED_ITEM*
-                {
-                    BOARD_CONNECTED_ITEM* best = nullptr;
-                    int                   bestRank = 3;
-
-                    for( BOARD_CONNECTED_ITEM* item : conn->GetNetItems( job.from->GetNetCode(), { PCB_PAD_T, PCB_VIA_T, PCB_TRACE_T, PCB_ARC_T } ) )
-                    {
-                        const int rank = item->Type() == PCB_PAD_T ? 0 : item->Type() == PCB_VIA_T ? 1 : 2;
-
-                        if( rank < bestRank && startIsland.count( item ) == (size_t) aStart && item->IsOnLayer( aAt.second )
-                            && item->GetEffectiveShape( aAt.second )->Collide( aAt.first, 0 ) )
-                        {
-                            best = item;
-                            bestRank = rank;
-                        }
-                    }
-
-                    return best;
-                };
-
-                BOARD_CONNECTED_ITEM* startItem = copperAt( path.front(), true );
-                BOARD_CONNECTED_ITEM* endItem = copperAt( path.back(), false );
-                VECTOR2I              refusedAt;
-
-                // the router places no via where it starts: a path that starts in a via on a track of the start
-                // starts beside it on that track (a short run over its own copper, then the via)
-                std::optional<VECTOR2I> startAt;
-
-                if( path.size() >= 3 && path[0].first == path[1].first && path[0].second != path[1].second && startItem
-                    && ( startItem->Type() == PCB_TRACE_T || startItem->Type() == PCB_ARC_T ) )
-                {
-                    const PCB_TRACK* track = static_cast<const PCB_TRACK*>( startItem );
-                    const SEG        axis( track->GetStart(), track->GetEnd() );
-                    VECTOR2I         at = axis.NearestPoint( path[0].first );
-
-                    if( ( at - path[0].first ).EuclideanNorm() < pcbIUScale.mmToIU( 0.01 ) && axis.Length() > 0 )
-                    {
-                        const VECTOR2I far = ( axis.A - at ).EuclideanNorm() > ( axis.B - at ).EuclideanNorm() ? axis.A : axis.B;
-                        const int      step = std::min( (int) pcbIUScale.mmToIU( 0.05 ), (int) ( far - at ).EuclideanNorm() );
-                        at += ( far - at ).Resize( step );
-                    }
-
-                    if( at != path[0].first )
-                    {
-                        startAt = at;
-                        row["oracle_start_beside_via"] = true;
-                    }
-                }
-
-                if( doneOf )
-                    refreshFronts();
-
-                nlohmann::json        refusedWhy;
-                auto waypoints = startItem && endItem ? smoothGridPath( board, job.from->GetNet(), width, path, &fronts, &refusedAt, &refusedWhy )
-                                                      : std::nullopt;
-
-                if( !refusedWhy.is_null() )
-                    row["oracle_refused"] = refusedWhy;
-
-                if( !waypoints || waypoints->empty() )
-                {
-                    row["oracle_reason"] = !startItem || !endItem ? std::string( "the path's ends are on no copper of the net" )
-                                                                  : "the guard refuses the path from (" + std::to_string( toMm( refusedAt.x ) )
-                                                                            + ", " + std::to_string( toMm( refusedAt.y ) ) + ")";
-                    continue;
-                }
-
-                const VECTOR2I endAt = waypoints->back().first;
-                waypoints->pop_back();
-                std::optional<PCB_LAYER_ID> endVia;
-
-                // a path that ends in a via onto the target's copper
-                if( !waypoints->empty() && waypoints->back().second && waypoints->back().first == endAt )
-                {
-                    endVia = waypoints->back().second;
-                    waypoints->pop_back();
-                }
-
-                if( ripBudgetS > 0 )
-                    setDeadline( ripBudgetS );
-
-                ROUTE_REQUEST req{ startItem, endItem, endAt, path.front().second, PNS::RM_Walkaround, false, *waypoints };
-                req.fromPos = startAt ? *startAt : path.front().first;
-                req.endViaLayer = endVia;
-                req.fronts = &fronts;
-                req.neckWidth = width < classWidth ? width : 0;
-                req.narrowest = width < classWidth;
-                req.width = width < classWidth ? 0 : width;
-                req.noDoubleBack = true;
-
-                nlohmann::json attempt;
-
-                if( aArgs.value( "oracle_exact", false ) )
-                {
-                    req.exact = true;
-                    req.width = width;
-                }
-
-                const size_t addedBefore = added.size();
-                bool         laid = routeOne( *context, req, attempt, added );
-
-                // the router's line may leave the path where rules differ along it (one clearance per
-                // obstacle for a line partly in a courtyard): the smoothed path, clear of the guard at this
-                // width, is laid as it is
-                if( !laid && !req.exact && attempt.contains( "violations" ) )
-                {
-                    row["oracle_violations"] = attempt["violations"];
-                    req.exact = true;
-                    req.width = width;
-                    attempt = nlohmann::json::object();
-                    laid = routeOne( *context, req, attempt, added );
-                }
-
-                if( laid && req.exact )
-                    row["oracle_laid_exact"] = true;
-
-                if( laid && qualityGate )
-                {
-                    board->BuildConnectivity();
-                    board->GetConnectivity()->RecalculateRatsnest();
-                    COPPER_PATH       path;
-                    const std::string fault = qualityFault( index, path );
-
-                    if( !fault.empty() )
-                    {
-                        BOARD_COMMIT undo( context->GetToolManager() );
-
-                        for( size_t k = addedBefore; k < added.size(); ++k )
-                        {
-                            if( BOARD_ITEM* item = board->ResolveItem( added[k], true ) )
-                                undo.Remove( item );
-                        }
-
-                        undo.Push( _( "Route over the quality limits undone (API)" ) );
-                        added.resize( addedBefore );
-                        board->BuildConnectivity();
-                        qualityRefused++;
-                        laid = false;
-                        attempt["reason"] = fault;
-                        row["quality"] = fault;
-                    }
-                }
-
-                if( laid && repairPass > 0 )
-                {
-                    BOX2I box( jobAt( job ), VECTOR2I( 0, 0 ) );
-                    box.Merge( job.toPos );
-
-                    for( size_t k = addedBefore; k < added.size(); ++k )
-                    {
-                        if( BOARD_ITEM* item = board->ResolveItem( added[k], true ) )
-                            box.Merge( item->GetBoundingBox() );
-                    }
-
-                    changedAt.push_back( box );
-                }
-
-                if( !laid )
-                {
-                    row["oracle_reason"] = attempt.value( "reason", std::string() );
-
-                    if( attempt.contains( "violations" ) )
-                        row["oracle_violations"] = attempt["violations"];
-
-                    continue;
-                }
-
-                boardVersion++;
-                done[index] = true;
-                row["routed"] = true;
-
-                for( const char* key : { "reason", "violations", "stopped_at_mm", "blocked_by", "blocked_end", "budget", "boxed_in", "oracle_reason", "oracle_violations", "repair" } )
-                    row.erase( key );
-
-                row["retried"] = true;
-                row["engine"] = "oracle";
-
-                if( width < classWidth )
-                    row["narrowest_mm"] = toMm( width );
-
-                row["layer"] = attempt["layer"];
-                row["mode"] = attempt["mode"];
-                row["length_mm"] = attempt["metrics"]["length_mm"];
-                row["vias"] = attempt["metrics"].value( "vias", 0 );
-                row["detour"] = attempt["metrics"]["detour"];
-
-                for( const char* key : { "widths_mm", "narrow_kept_mm", "inward_via_mm" } )
-                {
-                    if( attempt.contains( key ) )
-                        row[key] = attempt[key];
-                }
+                oracleLayRules( index, results[rowOf[index]] );
             }
         }
 
@@ -18886,6 +18932,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     bounds.Merge( b );
                 }
                 std::set<int>   solving = nets, held;
+                std::set<int>   displaced;   // nets taken out of the window, routed again over the whole board
                 KOPENAPI_RESULT answer = KOPENAPI_RESULT::Error( 500, "not run" );
                 bool            solved = false;
                 std::string     why;
@@ -19056,7 +19103,21 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                         }
 
                         if( !mine && crowded.size() <= few )
+                        {
                             back = crowded;
+                        }
+                        else if( mine && !crowded.empty() && crowded.size() <= few && displaced.empty() )
+                        {
+                            // the connection itself still shares with a few: it keeps its way, they leave the
+                            // window and are routed again over the whole board once it is laid
+                            for( int n : crowded )
+                            {
+                                solving.erase( n );
+                                displaced.insert( n );
+                            }
+
+                            continue;
+                        }
                     }
 
                     if( shut || back.empty() )
@@ -19292,6 +19353,67 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                         undo.Revert();
                 }
 
+                // the nets the window took out: each connection of theirs it cut routed again (within the gate)
+                std::vector<std::pair<size_t, nlohmann::json>> movedRows;
+
+                for( size_t k = 0; ok && !displaced.empty() && k < jobs.size(); ++k )
+                {
+                    JOB& other = jobs[k];
+
+                    if( k == index || !done[k] || other.trunk || !other.from || !displaced.count( other.from->GetNetCode() ) )
+                        continue;
+
+                    board->BuildConnectivity();
+                    other.from = dynamic_cast<PAD*>( board->ResolveItem( other.fromId, true ) );
+                    other.to = dynamic_cast<BOARD_CONNECTED_ITEM*>( board->ResolveItem( other.toId, true ) );
+
+                    if( other.from && other.to )
+                    {
+                        const auto joined = board->GetConnectivity()->GetConnectedItems( other.from );
+
+                        if( std::find( joined.begin(), joined.end(), other.to ) != joined.end() )
+                            continue;
+                    }
+
+                    nlohmann::json again;
+                    int            againTries = 0;
+                    const auto     passBefore = profile.pass;
+                    profile.pass = "repair";
+
+                    if( ripBudgetS > 0 )
+                        setDeadline( ripBudgetS );
+
+                    ok = other.from && other.to && reroute( k, again, againTries ) && gateNow( k, again );
+                    tryDeadline.reset();
+
+                    // the router's way over the limits or none: along the path the oracle proves within them
+                    if( !ok && other.from && other.to )
+                    {
+                        nlohmann::json byOracle;
+
+                        if( oracleLayRules( k, byOracle ) )
+                        {
+                            ok = true;
+                            again = { { "engine", "oracle" }, { "metrics", { { "length_mm", byOracle.value( "length_mm", 0.0 ) },
+                                                                              { "vias", byOracle.value( "vias", 0 ) } } } };
+                        }
+                        else
+                        {
+                            again["oracle"] = byOracle.value( "oracle_reason", byOracle.value( "oracle_verdict", std::string() ) );
+                        }
+
+                        tryDeadline.reset();
+                    }
+
+                    profile.pass = passBefore;
+
+                    if( !ok )
+                        why = "laid, " + other.net + " taken out of the window is not routed again: " + again.value( "reason", std::string() )
+                              + ( again.contains( "oracle" ) ? "; the oracle: " + again["oracle"].get<std::string>() : std::string() );
+                    else
+                        movedRows.emplace_back( k, std::move( again ) );
+                }
+
                 if( ok )
                 {
                     board->BuildConnectivity();
@@ -19402,6 +19524,16 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                                         { "nets", nets.size() }, { "held", held.size() },
                                         { "tries", tries } };
 
+                if( !displaced.empty() )
+                {
+                    nlohmann::json names = nlohmann::json::array();
+
+                    for( int n : displaced )
+                        names.push_back( netName( n ) );
+
+                    note["displaced"] = names;
+                }
+
                 if( answer.status < 400 )
                 {
                     const nlohmann::json& rounds = answer.body.value( "rounds", nlohmann::json::array() );
@@ -19437,6 +19569,24 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 repairKept++;
                 boardVersion++;
                 changedAt.push_back( bounds );
+
+                for( auto& [k, again] : movedRows )
+                {
+                    if( rowOf[k] < 0 )
+                        continue;
+
+                    nlohmann::json& moved = results[rowOf[k]];
+                    moved["moved_by_repair_of"] = job.net;
+
+                    if( again.contains( "engine" ) )
+                        moved["engine"] = again["engine"];
+
+                    if( again.contains( "metrics" ) )
+                    {
+                        moved["length_mm"] = again["metrics"].value( "length_mm", 0.0 );
+                        moved["vias"] = again["metrics"].value( "vias", 0 );
+                    }
+                }
                 done[index] = true;
                 row["routed"] = true;
                 row["retried"] = true;
