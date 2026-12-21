@@ -1529,6 +1529,240 @@ static std::optional<VECTOR2I> innerJoint( const std::shared_ptr<CONNECTIVITY_DA
     return best;
 }
 
+/// @brief What a sweep of dangling copper did: pieces taken out or cut back, the nets whose sweep was undone
+/// (held: swept no more), each with its open connections before and after
+struct STUB_SWEEP
+{
+    int            removed = 0;
+    std::set<int>  held;
+    nlohmann::json undone = nlohmann::json::array();
+};
+
+/// @brief Copper among aItems of aNets that leads nowhere taken out or cut back to where its net joins it,
+/// repeated until none is left: a via joining copper on one layer only (tracks' ends in it, a pad it overlaps)
+/// gives way to bridges inside it; a round that leaves a net with more open connections is undone for that
+/// net (aState.held). aItems grows by the bridges; aSkip leaves pieces alone; aFinal is only reported
+static void sweepDangling( BOARD* aBoard, TOOL_MANAGER* aTools, std::vector<KIID>& aItems, const std::set<int>& aNets,
+                           const std::function<bool( PCB_TRACK* )>& aSkip, bool aFinal, STUB_SWEEP& aState )
+{
+    auto openOf = [&]( int aNet ) -> size_t
+    {
+        RN_NET* rn = aBoard->GetConnectivity()->GetRatsnestForNet( aNet );
+        return rn ? rn->GetEdges().size() : 0;
+    };
+
+    for( bool again = true; again; )
+    {
+        again = false;
+        aBoard->BuildConnectivity();
+        std::shared_ptr<CONNECTIVITY_DATA> conn = aBoard->GetConnectivity();
+        conn->RecalculateRatsnest();
+        BOARD_COMMIT                       sweep( aTools );
+        std::map<int, size_t>              openThen;
+        std::map<int, std::vector<std::unique_ptr<PCB_TRACK>>>           taken;
+        std::map<int, std::vector<std::tuple<KIID, VECTOR2I, VECTOR2I>>> trimmed;
+        std::map<int, std::vector<KIID>>                                 bridged;
+
+        for( size_t k = 0; k < aItems.size(); ++k )
+        {
+            const KIID id = aItems[k];
+            PCB_TRACK* track = dynamic_cast<PCB_TRACK*>( aBoard->ResolveItem( id, true ) );
+
+            if( !track || track->IsLocked() || !aNets.count( track->GetNetCode() ) || aState.held.count( track->GetNetCode() )
+                || ( aSkip && aSkip( track ) ) )
+            {
+                continue;
+            }
+
+            VECTOR2I freeEnd;
+
+            if( conn->TestTrackEndpointDangling( track, true, &freeEnd ) )
+            {
+                const int n = track->GetNetCode();
+
+                if( !openThen.count( n ) )
+                    openThen[n] = openOf( n );
+
+                // copper of the net joins it between its ends: cut back to that joint, else out
+                const std::optional<VECTOR2I> joint = track->Type() == PCB_TRACE_T ? innerJoint( conn, track, freeEnd )
+                                                                                   : std::nullopt;
+
+                if( joint )
+                {
+                    trimmed[n].emplace_back( track->m_Uuid, track->GetStart(), track->GetEnd() );
+                    sweep.Modify( track );
+
+                    if( track->GetStart() == freeEnd )
+                        track->SetStart( *joint );
+                    else
+                        track->SetEnd( *joint );
+                }
+                else
+                {
+                    // a via joining copper on one layer only: the tracks' ends in it go on to its centre, and on
+                    // from there to a pad of its net it overlaps; all inside the via, so no nearer to other copper
+                    if( track->Type() == PCB_VIA_T )
+                    {
+                        std::map<std::tuple<int, int64_t, int64_t>, int> ends;   // (layer, x, y) -> widest track there
+                        std::map<int, int>                               layerWidth;   // layer -> widest track joining there
+                        std::vector<PAD*>                                pads;
+                        int                                              touching = 0;
+
+                        for( BOARD_CONNECTED_ITEM* item : conn->GetConnectedItems( track ) )
+                        {
+                            if( item->Type() == PCB_PAD_T && item->GetNetCode() == n )
+                            {
+                                pads.push_back( static_cast<PAD*>( item ) );
+                                continue;
+                            }
+
+                            PCB_TRACK* t = dynamic_cast<PCB_TRACK*>( item );
+
+                            if( !t || t->Type() != PCB_TRACE_T || t->GetNetCode() != n )
+                                continue;
+
+                            int& lw = layerWidth[(int) t->GetLayer()];
+                            lw = std::max( lw, t->GetWidth() );
+
+                            if( t->GetStart() == track->GetPosition() || t->GetEnd() == track->GetPosition() )
+                            {
+                                touching++;
+                                continue;
+                            }
+
+                            for( const VECTOR2I& end : { t->GetStart(), t->GetEnd() } )
+                            {
+                                if( track->HitTest( end ) )
+                                {
+                                    touching++;
+                                    int& w = ends[{ (int) t->GetLayer(), end.x, end.y }];
+                                    w = std::max( w, t->GetWidth() );
+                                }
+                            }
+                        }
+
+                        // a pad overlapping the via on a layer its tracks join it: from the centre to the pad's
+                        // nearest point (in the via, as the pad reaches into it)
+                        std::vector<std::tuple<int, VECTOR2I, int>> toPads;   // layer, point on the pad, width
+                        const VECTOR2I                              centre = track->GetPosition();
+
+                        for( PAD* pad : pads )
+                        {
+                            bool counted = false;
+
+                            for( const auto& [layer, width] : layerWidth )
+                            {
+                                if( !pad->IsOnLayer( (PCB_LAYER_ID) layer ) )
+                                    continue;
+
+                                std::shared_ptr<SHAPE> shape = pad->GetEffectiveShape( (PCB_LAYER_ID) layer );
+                                const int radius = static_cast<PCB_VIA*>( track )->GetWidth( (PCB_LAYER_ID) layer ) / 2;
+                                int                    actual = 0;
+                                VECTOR2I               where;
+
+                                if( !shape || !shape->Collide( SEG( centre, centre ), radius, &actual, &where ) )
+                                    continue;
+
+                                if( !counted )
+                                    touching++, counted = true;
+
+                                if( actual > 0 )
+                                    toPads.emplace_back( layer, where, width );
+                            }
+                        }
+
+                        if( touching >= 2 )
+                        {
+                            for( const auto& [layer, where, width] : toPads )
+                            {
+                                PCB_TRACK* bridge = new PCB_TRACK( aBoard );
+                                bridge->SetLayer( (PCB_LAYER_ID) layer );
+                                bridge->SetStart( centre );
+                                bridge->SetEnd( where );
+                                bridge->SetWidth( width );
+                                bridge->SetNetCode( n );
+                                sweep.Add( bridge );
+                                bridged[n].push_back( bridge->m_Uuid );
+                            }
+
+                            for( const auto& [at, width] : ends )
+                            {
+                                PCB_TRACK* bridge = new PCB_TRACK( aBoard );
+                                bridge->SetLayer( (PCB_LAYER_ID) std::get<0>( at ) );
+                                bridge->SetStart( VECTOR2I( std::get<1>( at ), std::get<2>( at ) ) );
+                                bridge->SetEnd( track->GetPosition() );
+                                bridge->SetWidth( width );
+                                bridge->SetNetCode( n );
+                                sweep.Add( bridge );
+                                bridged[n].push_back( bridge->m_Uuid );
+                            }
+                        }
+                    }
+
+                    taken[n].emplace_back( static_cast<PCB_TRACK*>( track->Clone() ) );
+                    sweep.Remove( track );
+                }
+
+                aState.removed++;
+                again = true;
+            }
+        }
+
+        for( auto& [n, ids] : bridged )
+            aItems.insert( aItems.end(), ids.begin(), ids.end() );
+
+        if( !again )
+        {
+            sweep.Revert();
+            break;
+        }
+
+        sweep.Push( _( "Remove dangling copper (API)" ) );
+        aBoard->BuildConnectivity();
+        aBoard->GetConnectivity()->RecalculateRatsnest();
+        BOARD_COMMIT undo( aTools );
+        bool         undone = false;
+
+        for( auto& [n, before] : openThen )
+        {
+            const size_t after = openOf( n );
+
+            if( after <= before )
+                continue;
+
+            for( std::unique_ptr<PCB_TRACK>& t : taken[n] )
+                undo.Add( t.release() );
+
+            for( const KIID& id : bridged[n] )
+            {
+                if( BOARD_ITEM* b = aBoard->ResolveItem( id, true ) )
+                    undo.Remove( b );
+            }
+
+            for( auto& [id, start, end] : trimmed[n] )
+            {
+                if( PCB_TRACK* t = dynamic_cast<PCB_TRACK*>( aBoard->ResolveItem( id, true ) ) )
+                {
+                    undo.Modify( t );
+                    t->SetStart( start );
+                    t->SetEnd( end );
+                }
+            }
+
+            aState.held.insert( n );
+            aState.undone.push_back( { { "net", str( UnescapeString( aBoard->FindNet( n )->GetNetname() ) ) },
+                                     { "open_before", before }, { "open_after", after }, { "final", aFinal } } );
+            undone = true;
+        }
+
+        if( undone )
+            undo.Push( _( "Remove dangling copper undone (API)" ) );
+        else
+            undo.Revert();
+    }
+}
+
+
 
 /// @brief Whether a way out is held open for its pad: a main one always, a spare one once its main one is shut
 static bool frontHeld( BOARD* aBoard, const std::vector<ESCAPE_FRONT>& aAll, const ESCAPE_FRONT& aFront )
@@ -1934,6 +2168,9 @@ static std::optional<KOPENAPI_RESULT> guiRouting()
 /// @brief Where a pcb_route call's time goes, over every attempt (the failed ones too)
 struct ROUTE_PROFILE
 {
+    /// copper a route laid again where copper the board had before the call lay (a shove's copy, a line
+    /// merged with the route): the call's copper still, yet the sweep of copper leading nowhere leaves it
+    std::set<KIID> laidAgain;
     int    attempts = 0;
     int    deadLegsSkipped = 0;   ///< tries not made: their first leg had failed to reach that via
     int    viaSpotsBlocked = 0;   ///< via spots left out: a via there would touch another net
@@ -3442,8 +3679,60 @@ bool routeOneImpl( PCB_CONTEXT& aContext, const ROUTE_REQUEST& aReq, nlohmann::j
         return connected->GetNetCode();
     };
 
+    // copper laid again: another net's the shove moved where every piece of that net it took was on the board
+    // before this call, and a track laid where one the board had before lay (a line merged with the route)
+    const std::set<KIID> callLaid( aAdded.begin(), aAdded.end() );
+    std::map<int, bool>  movedOnly;
+
+    for( const BOARD_ITEM* item : iface->m_removed )
+    {
+        if( int net = otherNet( item ) )
+        {
+            auto [it, fresh] = movedOnly.emplace( net, true );
+
+            if( callLaid.count( item->m_Uuid ) )
+                it->second = false;
+        }
+    }
+
+    auto onOld = [&]( const BOARD_ITEM* aItem )
+    {
+        const PCB_TRACK* track = dynamic_cast<const PCB_TRACK*>( aItem );
+
+        if( !track || track->Type() == PCB_VIA_T )
+            return false;
+
+        for( const BOARD_ITEM* item : iface->m_removed )
+        {
+            const PCB_TRACK* old = dynamic_cast<const PCB_TRACK*>( item );
+
+            if( old && old->Type() == PCB_TRACE_T && !callLaid.count( old->m_Uuid ) && old->GetNetCode() == track->GetNetCode()
+                && old->GetLayer() == track->GetLayer() && old->HitTest( track->GetStart(), 0 ) && old->HitTest( track->GetEnd(), 0 ) )
+            {
+                return true;
+            }
+        }
+
+        return false;
+    };
+
+    int movedKept = 0;
+
     for( BOARD_ITEM* item : iface->m_added )
+    {
+        const int net = otherNet( item );
+
+        if( ( net && movedOnly.count( net ) && movedOnly[net] ) || onOld( item ) )
+        {
+            movedKept++;
+            profile.laidAgain.insert( item->m_Uuid );
+        }
+
         aAdded.push_back( item->m_Uuid );
+    }
+
+    if( movedKept )
+        aOut["laid_again"] = movedKept;
 
     // every other net whose copper the route moved, the coupled one's too: its connections may be cut
     std::set<int> movedNets;
@@ -5291,6 +5580,7 @@ static nlohmann::json riverPass( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                                                      : r.body.value( "error", nlohmann::json::object() ).value( "message", nlohmann::json() ) },
                          { "rivers", r.body.value( "rivers", nlohmann::json::array() ).size() },
                          { "left", r.body.value( "left", nlohmann::json::array() ) },
+                         { "fan_in", r.body.value( "fan_in", nlohmann::json::array() ) },
                          { "ms", r.body.value( "ms", nlohmann::json() ) } } );
     }
 
@@ -12861,13 +13151,12 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             return false;
 
         board->GetConnectivity()->RecalculateRatsnest();
-        std::vector<KIID> only;
+        std::vector<KIID>    only;
+        const std::set<KIID> laid( added.begin(), added.end() );
 
         // a gap: the path's copper this call laid (its piece's pads are no end of the path)
         if( jobs[aIndex].gap )
         {
-            const std::set<KIID> laid( added.begin(), added.end() );
-
             for( const KIID& id : aPath.items )
             {
                 if( laid.count( id ) )
@@ -12878,6 +13167,13 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         {
             only = copperOnlyFor( board, aPath, from, to );
         }
+
+        // copper the board had before the call (locked or not) is no part of the way judged: it stays
+        std::erase_if( only, [&]( const KIID& id )
+                       {
+                           const BOARD_ITEM* item = board->ResolveItem( id, true );
+                           return !laid.count( id ) || !item || item->IsLocked();
+                       } );
 
         if( only.empty() )
             return false;
@@ -12895,6 +13191,19 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
             return aTrack->Type() == PCB_TRACE_T && aTrack->GetNetCode() == netCode && !aTrack->IsLocked()
                    && conn->TestTrackEndpointDangling( aTrack, true, &freeEnd ) && !innerJoint( conn, aTrack, freeEnd );
+        };
+
+        // copper the board had before the call goes only off a piece a pad holds (a tail trimmed back); one no
+        // pad holds (a lane waiting for its fan-ins) stays whole
+        auto reachesPad = [&]( PCB_TRACK* aTrack )
+        {
+            for( const BOARD_CONNECTED_ITEM* item : board->GetConnectivity()->GetConnectedItems( aTrack ) )
+            {
+                if( item->Type() == PCB_PAD_T )
+                    return true;
+            }
+
+            return false;
         };
 
         std::set<KIID> hungBefore;
@@ -12917,8 +13226,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         board->BuildConnectivity();
         board->GetConnectivity()->RecalculateRatsnest();
 
-        // tracks the way's removal leaves leading nowhere (pieces off the way no pad needs any more) go
-        // too, one at a time, end by end; one whose going opens a connection after all is put back and kept
+        // tracks the way's removal leaves leading nowhere (pieces off the way no pad needs any more) go too,
+        // one at a time, end by end; one whose going opens a connection after all is put back and kept
         const size_t   openBefore = openOf();
         std::set<KIID> kept;
 
@@ -12929,7 +13238,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
             for( PCB_TRACK* track : board->Tracks() )
             {
-                if( !hungBefore.count( track->m_Uuid ) && !kept.count( track->m_Uuid ) && leadsNowhere( track ) )
+                if( !hungBefore.count( track->m_Uuid ) && !kept.count( track->m_Uuid ) && leadsNowhere( track )
+                    && ( laid.count( track->m_Uuid ) || reachesPad( track ) ) )
                     loose.push_back( track->m_Uuid );
             }
 
@@ -14106,7 +14416,30 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 {
                     aJob.to = t;
                     aJob.toId = t->m_Uuid;
-                    break;
+                    return;
+                }
+            }
+
+            // moved off the old end (a shove laid it again a little aside): the net's copper off the start's
+            // island nearest the old end, within a few clearances of it, at its nearest point
+            const auto joined = board->GetConnectivity()->GetConnectedItems( aJob.from );
+            const int  reach = 4 * std::max( aJob.from->GetOwnClearance( aJob.from->GetLayer() ), pcbIUScale.mmToIU( 0.2 ) );
+            double     best = reach;
+
+            for( PCB_TRACK* t : board->Tracks() )
+            {
+                if( t->GetNetCode() != aJob.from->GetNetCode() || std::find( joined.begin(), joined.end(), t ) != joined.end() )
+                    continue;
+
+                const VECTOR2I at = t->Type() == PCB_VIA_T ? t->GetPosition() : SEG( t->GetStart(), t->GetEnd() ).NearestPoint( aJob.toPos );
+                const double   d = ( at - aJob.toPos ).EuclideanNorm();
+
+                if( d < best )
+                {
+                    best = d;
+                    aJob.to = t;
+                    aJob.toId = t->m_Uuid;
+                    aJob.toPos = at;
                 }
             }
 
@@ -16732,166 +17065,24 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
     auto sweepStubs = [&]( bool aAll )
     {
-        auto openOf = [&]( int aNet ) -> size_t
-        {
-            RN_NET* rn = board->GetConnectivity()->GetRatsnestForNet( aNet );
-            return rn ? rn->GetEdges().size() : 0;
-        };
+        if( dryRun )
+            return;
 
-        for( bool again = !dryRun; again; )
-        {
-            again = false;
-            board->BuildConnectivity();
-            std::shared_ptr<CONNECTIVITY_DATA> conn = board->GetConnectivity();
-            conn->RecalculateRatsnest();
-            BOARD_COMMIT                       sweep( context->GetToolManager() );
-            std::map<int, size_t>              openThen;
-            std::map<int, std::vector<std::unique_ptr<PCB_TRACK>>>           taken;
-            std::map<int, std::vector<std::tuple<KIID, VECTOR2I, VECTOR2I>>> trimmed;
-            std::map<int, std::vector<KIID>>                                 bridged;
-
-            for( const KIID& id : added )
-            {
-                PCB_TRACK* track = dynamic_cast<PCB_TRACK*>( board->ResolveItem( id, true ) );
-
-                if( !track || track->IsLocked() || !callNets.count( track->GetNetCode() ) || stubsHeld.count( track->GetNetCode() ) )
-                    continue;
-
-                if( !aAll && ( track->Type() == PCB_VIA_T || ringItems.count( track ) ) )
-                    continue;
-
-                VECTOR2I freeEnd;
-
-                if( conn->TestTrackEndpointDangling( track, true, &freeEnd ) )
-                {
-                    const int n = track->GetNetCode();
-
-                    if( !openThen.count( n ) )
-                        openThen[n] = openOf( n );
-
-                    // copper of the net joins it between its ends: cut back to that joint, else out
-                    const std::optional<VECTOR2I> joint = track->Type() == PCB_TRACE_T ? innerJoint( conn, track, freeEnd )
-                                                                                       : std::nullopt;
-
-                    if( joint )
-                    {
-                        trimmed[n].emplace_back( track->m_Uuid, track->GetStart(), track->GetEnd() );
-                        sweep.Modify( track );
-
-                        if( track->GetStart() == freeEnd )
-                            track->SetStart( *joint );
-                        else
-                            track->SetEnd( *joint );
-                    }
-                    else
-                    {
-                        // a via joining tracks on one layer only: the tracks' ends in it go on to its centre
-                        if( track->Type() == PCB_VIA_T )
-                        {
-                            std::map<std::tuple<int, int64_t, int64_t>, int> ends;   // (layer, x, y) -> widest track there
-                            int                                              touching = 0;
-
-                            for( BOARD_CONNECTED_ITEM* item : conn->GetConnectedItems( track ) )
-                            {
-                                PCB_TRACK* t = dynamic_cast<PCB_TRACK*>( item );
-
-                                if( !t || t->Type() != PCB_TRACE_T || t->GetNetCode() != n )
-                                    continue;
-
-                                if( t->GetStart() == track->GetPosition() || t->GetEnd() == track->GetPosition() )
-                                {
-                                    touching++;
-                                    continue;
-                                }
-
-                                for( const VECTOR2I& end : { t->GetStart(), t->GetEnd() } )
-                                {
-                                    if( track->HitTest( end ) )
-                                    {
-                                        touching++;
-                                        int& w = ends[{ (int) t->GetLayer(), end.x, end.y }];
-                                        w = std::max( w, t->GetWidth() );
-                                    }
-                                }
-                            }
-
-                            if( touching >= 2 )
-                            {
-                                for( const auto& [at, width] : ends )
-                                {
-                                    PCB_TRACK* bridge = new PCB_TRACK( board );
-                                    bridge->SetLayer( (PCB_LAYER_ID) std::get<0>( at ) );
-                                    bridge->SetStart( VECTOR2I( std::get<1>( at ), std::get<2>( at ) ) );
-                                    bridge->SetEnd( track->GetPosition() );
-                                    bridge->SetWidth( width );
-                                    bridge->SetNetCode( n );
-                                    sweep.Add( bridge );
-                                    bridged[n].push_back( bridge->m_Uuid );
-                                }
-                            }
-                        }
-
-                        taken[n].emplace_back( static_cast<PCB_TRACK*>( track->Clone() ) );
-                        sweep.Remove( track );
-                    }
-
-                    stubs++;
-                    again = true;
-                }
-            }
-
-            for( auto& [n, ids] : bridged )
-                added.insert( added.end(), ids.begin(), ids.end() );
-
-            if( !again )
-            {
-                sweep.Revert();
-                break;
-            }
-
-            sweep.Push( _( "Remove dangling copper (API)" ) );
-            board->BuildConnectivity();
-            board->GetConnectivity()->RecalculateRatsnest();
-            BOARD_COMMIT undo( context->GetToolManager() );
-            bool         undone = false;
-
-            for( auto& [n, before] : openThen )
-            {
-                const size_t after = openOf( n );
-
-                if( after <= before )
-                    continue;
-
-                for( std::unique_ptr<PCB_TRACK>& t : taken[n] )
-                    undo.Add( t.release() );
-
-                for( const KIID& id : bridged[n] )
-                {
-                    if( BOARD_ITEM* b = board->ResolveItem( id, true ) )
-                        undo.Remove( b );
-                }
-
-                for( auto& [id, start, end] : trimmed[n] )
-                {
-                    if( PCB_TRACK* t = dynamic_cast<PCB_TRACK*>( board->ResolveItem( id, true ) ) )
-                    {
-                        undo.Modify( t );
-                        t->SetStart( start );
-                        t->SetEnd( end );
-                    }
-                }
-
-                stubsHeld.insert( n );
-                stubsUndone.push_back( { { "net", str( UnescapeString( board->FindNet( n )->GetNetname() ) ) },
-                                         { "open_before", before }, { "open_after", after }, { "final", aAll } } );
-                undone = true;
-            }
-
-            if( undone )
-                undo.Push( _( "Remove dangling copper undone (API)" ) );
-            else
-                undo.Revert();
-        }
+        STUB_SWEEP state;
+        state.removed = stubs;
+        state.held = stubsHeld;
+        state.undone = stubsUndone;
+        sweepDangling( board, context->GetToolManager(), added, callNets,
+                       [&]( PCB_TRACK* aTrack )
+                       {
+                           // before a retry round tracks only: a lane or a via laid ahead of its route stays
+                           return profile.laidAgain.count( aTrack->m_Uuid )
+                                  || ( !aAll && ( aTrack->Type() == PCB_VIA_T || ringItems.count( aTrack ) ) );
+                       },
+                       aAll, state );
+        stubs = state.removed;
+        stubsHeld = state.held;
+        stubsUndone = state.undone;
     };
 
     // a corridor member routed again goes along its lanes first: routed free it takes the others' lanes
@@ -18971,6 +19162,32 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     if( !aSlack )
                         args["claim_slack_mm"] = 0.0;
 
+                    // the ways out of pads whose connections wait (the call's open ones, the nets taken out of
+                    // the window) stay theirs: the window's paths leave them a way to be routed by
+                    if( doneOf )
+                        refreshFronts();
+                    nlohmann::json kept = nlohmann::json::array();
+
+                    for( const ESCAPE_FRONT& front : fronts )
+                    {
+                        const int owner = front.pad ? front.pad->GetNetCode() : 0;
+
+                        if( owner <= 0 || solving.count( owner ) || ( !front.open && !displaced.count( owner ) )
+                            || !bounds.Intersects( front.shape.BBox() )
+                            || std::find( layers.begin(), layers.end(), front.layer ) == layers.end() )
+                            continue;
+
+                        kept.push_back( { { "net", netName( owner ) },
+                                          { "layer", str( board->GetLayerName( front.layer ) ) },
+                                          { "a", { toMm( front.shape.GetSeg().A.x ), toMm( front.shape.GetSeg().A.y ) } },
+                                          { "b", { toMm( front.shape.GetSeg().B.x ), toMm( front.shape.GetSeg().B.y ) } },
+                                          { "width_mm", toMm( front.shape.GetWidth() ) },
+                                          { "clearance_mm", toMm( std::max( front.pad->GetOwnClearance( front.layer ) - 1, 0 ) ) } } );
+                    }
+
+                    if( !kept.empty() )
+                        args["kept_ways"] = kept;
+
                     // the gate's limits: paths over them do not count as converged
                     if( qualityGate )
                     {
@@ -19375,7 +19592,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                             continue;
                     }
 
-                    nlohmann::json again;
+                    nlohmann::json again = nlohmann::json::object();
                     int            againTries = 0;
                     const auto     passBefore = profile.pass;
                     profile.pass = "repair";
@@ -19389,7 +19606,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     // the router's way over the limits or none: along the path the oracle proves within them
                     if( !ok && other.from && other.to )
                     {
-                        nlohmann::json byOracle;
+                        nlohmann::json byOracle = nlohmann::json::object();
 
                         if( oracleLayRules( k, byOracle ) )
                         {
@@ -19407,8 +19624,12 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                     profile.pass = passBefore;
 
+                    if( !ok && !again.is_object() )
+                        again = nlohmann::json::object();
+
                     if( !ok )
-                        why = "laid, " + other.net + " taken out of the window is not routed again: " + again.value( "reason", std::string() )
+                        why = "laid, " + other.net + " taken out of the window is not routed again: "
+                              + ( other.from && other.to ? again.value( "reason", std::string() ) : std::string( "it has no pad pair to route" ) )
                               + ( again.contains( "oracle" ) ? "; the oracle: " + again["oracle"].get<std::string>() : std::string() );
                     else
                         movedRows.emplace_back( k, std::move( again ) );
@@ -24324,6 +24545,43 @@ static KOPENAPI_RESULT h_pcb_tracks_cleanup( KOPENAPI_CONTEXT& aCtx, const nlohm
 
     const bool dryRun = aArgs.value( "dry_run", false );
 
+    // the router's own sweep over the given copper: a net's connection is never opened by it
+    if( aArgs.contains( "items" ) )
+    {
+        if( dryRun )
+            return KOPENAPI_RESULT::Error( 400, "items: the sweep pcb_route does at its end; dry_run is not offered with it" );
+
+        std::vector<KIID> items;
+        std::set<int>     nets;
+
+        for( const nlohmann::json& id : aArgs["items"] )
+        {
+            PCB_TRACK* track = dynamic_cast<PCB_TRACK*>( board->ResolveItem( KIID( id.get<std::string>() ), true ) );
+
+            if( !track )
+                return KOPENAPI_RESULT::Error( 404, "items: no track or via " + id.get<std::string>() );
+
+            items.push_back( track->m_Uuid );
+
+            if( netCodes.empty() || netCodes.count( track->GetNetCode() ) )
+                nets.insert( track->GetNetCode() );
+        }
+
+        const size_t given = items.size();
+        STUB_SWEEP   state;
+        sweepDangling( board, context->GetToolManager(), items, nets, nullptr, true, state );
+        nlohmann::json left = nlohmann::json::array(), bridges = nlohmann::json::array();
+
+        for( size_t k = 0; k < items.size(); ++k )
+        {
+            if( board->ResolveItem( items[k], true ) )
+                ( k < given ? left : bridges ).push_back( items[k].AsStdString() );
+        }
+
+        return KOPENAPI_RESULT::Ok( { { "removed", state.removed }, { "undone", state.undone }, { "left", left },
+                                      { "bridges", bridges } } );
+    }
+
     // dangling ends are judged by the connectivity, and the fills are part of it: a zone changed
     // since its fill (or never filled) would leave vias it will reach looking dangling
     bool refilledFirst = false;
@@ -28026,7 +28284,7 @@ KOPENAPI_REGISTER( "pcb_route",
                         "order":{"type":"string","enum":["short_first","power_first","dense_first"],"default":"short_first","description":"dense_first: connections at fine-pitch pads first (no track of the net as wide as the rules ask passes between the pad and its neighbour at the rules' clearance, or two of its vias do not fit side by side at the pitch)"},
                         "zones":{"type":"string","enum":["refill","keep"],"default":"refill","description":"refill: pour fills out while routing (they would block every crossing), refilled after; keep: routes must clear the fills"},
                         "clean_up":{"type":"boolean","default":true,"description":"after routing, each connection with vias or a detour (over 1.3 x the straight line) is routed again alone on a layer both ends are on, without moving anything; kept with fewer vias, or as many and 5 % shorter (a plan over the free space of those layers first: none, or no shorter, skips it); a detour over 1.6 x follows a plan through vias instead when that is a quarter shorter, a via counted as via_cost_mm (kept when a fifth shorter); clean_up: tried / skipped / kept / vias_removed / via_ways / vias_added / shortened_mm; rows cleaned"},
-                        "rip_up_budget_s":{"type":"number","default":30,"minimum":0,"description":"seconds the retry / rip-up pass gives one connection (its tries and the routes it took out going back), and the gaps pass one gap between two pieces of a net; spent: the rip-up fails and what it took out goes back; 0 no limit"},
+                        "rip_up_budget_s":{"type":"number","default":30,"minimum":0,"description":"seconds the retry / rip-up pass gives one connection (its tries and the routes it took out going back), a gap between two pieces of a net as any other; spent: the rip-up fails and what it took out goes back; 0 no limit"},
                         "attempts":{"type":"boolean","default":false,"description":"pns: each row lists its tries (at most 40): kind, pass, layer, from, points (vias / corners), routed, ms; a failed one its reason, stopped_at_mm, toward_mm, via_room (stopped before a via: whether that via alone fits there), walls_in, the nearest blocker"},"stop_on_plateau_s":{"type":"number","default":0,"description":"pns: stop the call when no connection more was routed for this long (seconds; 0 never), as job_cancel does; while connections still wait for their first-pass try (first_pass_budget_s bounding it) or, failed there, for their turn in the retry pass (fewest tries first), it ends the turn of the one routing instead (budget stop_on_plateau_s); in the rip-up pass it ends that pass, and the passes after it (oracle, repair windows, gaps, clean_up) still run (each under its own budget) before the call stops: what is routed is kept; the answer says stopped_on_plateau, stop_reason in job_get"},"first_pass_budget_s":{"type":"number","default":30,"minimum":0,"description":"seconds the first pass gives one connection; spent: it is left to the retry / rip-up pass (row budget: first_pass_budget_s, profile budget.first_pass_left); 0 no limit"},
                         "budgets":{"type":"string","enum":["time","work"],"default":"time","description":"time: first_pass_budget_s, rip_up_budget_s and stop_on_plateau_s on the wall clock; work: counted in the router's work (its stop checks: each walkaround / shove step and try) at work_per_s a second, so the same board routes the same under any load (A/B comparisons), the wall clock only a hard cap at wall_cap_x times a budget (profile budget: mode, work, work_per_s, wall_caps)"},
                         "trace_attempt":{"type":"integer","minimum":0,"default":0,"description":"debug: trace the router's try of this number (1 = the first; the segments' attempt): trace {attempt, from, to, layer, mode, vias, fronts, board_tracks (the board's track order), board_tracks_hash, pns {events: the router's steps as text without addresses, file:line first, total, capped, other_threads}, pns_hash, routed, out}; two runs' traces show where they part"},
@@ -28088,7 +28346,7 @@ KOPENAPI_REGISTER( "pcb_route",
                         "max_tries":{"type":"integer","default":120,"minimum":1,"description":"router attempts per connection and pass (layers x modes x escape spots); a big board pays about a second per attempt"},
                         "style":{"type":"string","enum":["direct","rail"],"default":"direct","description":"rail (power nets): every connection leaves its pads through a via next to them and runs on the second layer"},
                         "step_ms":{"type":"integer","default":0,"description":"GUI: draw each route and wait this long before the next (for watching / recording)"},
-                        "rivers":{"type":"boolean","default":true,"description":"pns, a call without bus, bus_paths as given paths, ports, lanes or stage (bus_paths floorplan keeps it, its corridors leave out the nets the rivers laid): before any route, each bus among the call's nets (four nets or more, still open and without copper, each joining one pad on each of the same two parts; other nets' open pads among their pins keep a way out the river leaves free) is laid by pcb_route_bus on the first of the call's layers all its pads are on: a river per side of the parts its pins leave from, the members whose order changes between the ends on the next layer (with vias), all its rivers taken up when one fails; what it does not lay is routed as any other; each laid member counts in routed and connections, a row with engine river (answer rivers: parts, nets, layer, laid, reason, rivers, left, ms); after the routing the river nets' copper that leads nowhere (a lane past where its fan-in joins it) is cut back to where the net joins it, else removed (river_dead_ends); a call that fails takes up what its rivers laid"},
+                        "rivers":{"type":"boolean","default":true,"description":"pns, a call without bus, bus_paths as given paths, ports, lanes or stage (bus_paths floorplan keeps it, its corridors leave out the nets the rivers laid): before any route, each bus among the call's nets (four nets or more, still open and without copper, each joining one pad on each of the same two parts; other nets' open pads among their pins keep a way out the river leaves free) is laid by pcb_route_bus on the first of the call's layers all its pads are on: a river per side of the parts its pins leave from, the members whose order changes between the ends on the next layer (with vias), all its rivers taken up when one fails; what it does not lay is routed as any other; each laid member counts in routed and connections, a row with engine river (answer rivers: parts, nets, layer, laid, reason, rivers, left, fan_in as pcb_route_bus answers it, ms); after the routing the river nets' copper that leads nowhere (a lane past where its fan-in joins it) is cut back to where the net joins it, else removed (river_dead_ends); a call that fails takes up what its rivers laid"},
                         "dry_run":{"type":"boolean","default":false,"description":"pns: the whole call (first pass, retries, rip-up, clean-up, stubs, refill) is routed on the board and taken back - rows and totals are what applying gives (409 when no copy of the board could be made); grid: the search and guard, nothing put on the board"}}})json"_json, ROUTE_LIST_CAP ),
                    false, h_pcb_route, 600 );
 
@@ -28261,6 +28519,7 @@ KOPENAPI_REGISTER( "pcb_tracks_cleanup",
                         "tracks_in_pads":{"type":"boolean","default":false},
                         "refill_zones":{"type":"boolean","default":false},
                         "refill_first":{"type":"boolean","description":"zones not filled or changed since their fill are refilled before dangling copper is judged (default true; with dry_run default false: 409 naming the zones)"},
+                        "items":{"type":"array","items":{"type":"string"},"description":"uuids of tracks and vias: instead of the cleanup above, the sweep pcb_route ends with, over these only (net / nets narrow them): copper leading nowhere taken out or cut back to its joint, a via joining copper on one layer only (tracks' ends in it, a pad it overlaps) replaced by bridges inside it, a net whose connections it would open left as it was (undone); answers removed, undone, left (the given ones still on the board), bridges (uuids); no dry_run"},
                         "dry_run":{"type":"boolean","default":false}}})json"_json ),
                    false, h_pcb_tracks_cleanup, 300 );
 

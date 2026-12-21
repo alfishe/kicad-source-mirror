@@ -2661,6 +2661,66 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             return KOPENAPI_RESULT::Error( 400, "layers: copper layers of the board" );
     }
 
+    int                        keptGiven = 0;
+    std::map<std::string, int> keptHeld;
+
+    // ways out kept open for pads whose connections wait: a segment's free cells within reach go to the pad's net
+    // alone (as its own copper would), so no other net's track shuts the way while that net may use it; a
+    // track by its own pad still may (the pad's way out), a via of another net never
+    for( const nlohmann::json& w : aArgs.value( "kept_ways", nlohmann::json::array() ) )
+    {
+        NETINFO_ITEM* owner = w.is_object() ? board->FindNet( wxString::FromUTF8( w.value( "net", std::string() ) ) ) : nullptr;
+
+        if( !owner || owner->GetNetCode() <= 0 || !w.contains( "a" ) || !w.contains( "b" ) )
+            continue;
+
+        const int l = (int) ( std::find_if( layers.begin(), layers.end(),
+                                            [&]( PCB_LAYER_ID aId ) { return str( board->GetLayerName( aId ) ) == w.value( "layer", std::string() ); } )
+                              - layers.begin() );
+
+        if( l >= L )
+            continue;
+
+        const SEG      seg( VECTOR2I( pcbIUScale.mmToIU( w["a"][0].get<double>() ), pcbIUScale.mmToIU( w["a"][1].get<double>() ) ),
+                            VECTOR2I( pcbIUScale.mmToIU( w["b"][0].get<double>() ), pcbIUScale.mmToIU( w["b"][1].get<double>() ) ) );
+        const int      half = pcbIUScale.mmToIU( w.value( "width_mm", 0.0 ) ) / 2;
+        const int      clr = pcbIUScale.mmToIU( w.value( "clearance_mm", 0.0 ) );
+        const uint16_t me = (uint16_t) owner->GetNetCode();
+
+        for( size_t c = 0; c < classes.size(); ++c )
+        {
+            const int trackReach = half + clr + classes[c].width / 2 + diag;
+            const int viaReach = half + clr + classes[c].viaDia / 2 + diag;
+            BOX2I     box( seg.A, seg.B - seg.A );
+            box.Normalize();
+            box.Inflate( std::max( trackReach, viaReach ) );
+
+            for( size_t i = 0; i < cells; ++i )
+            {
+                const VECTOR2I at = grid.Centre( (int) ( i % grid.nx ), (int) ( i / grid.nx ) );
+
+                if( !box.Contains( at ) )
+                    continue;
+
+                const int d = seg.Distance( at );
+
+                if( d < trackReach )
+                {
+                    uint16_t& o = ownTrack[c][(size_t) l * cells + i];
+
+                    if( o == 0 )
+                        o = me, keptGiven++;
+                    else if( o != me )
+                        keptHeld[o == 0xFFFF ? std::string( "(shut)" ) : str( UnescapeString( board->FindNet( o ) ? board->FindNet( o )->GetNetname() : wxString( "?" ) ) )]++;
+                }
+
+                // a via there shuts the way even by its own net's pad: none but the way's net's
+                if( vias && d < viaReach && ownVia[c][i] != me )
+                    ownVia[c][i] = ownVia[c][i] == 0 ? me : (uint16_t) 0xFFFF;
+            }
+        }
+    }
+
     // exact pad exits: a fine-pitch pin may have no cell a track centre of its net may take on the
     // pessimistic grid while a track of the net's width enters it on its axis at exactly the clearance
     // (as the router does): a stub along each of the pad's axes, checked on the true shapes, to the first
@@ -4413,6 +4473,15 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         constexpr int       misses = 16;
         std::vector<size_t> leg, best;
 
+        // the points other paths of the net start or end on: a path pulled tight still runs through them
+        std::set<size_t> anchors;
+
+        for( const std::vector<size_t>& p : aJob.paths )
+        {
+            if( !p.empty() )
+                anchors.insert( { p.front(), p.back() } );
+        }
+
         for( int pass = 0; pass < 2; ++pass )
         for( std::vector<size_t>& p : aJob.paths )
         {
@@ -4426,7 +4495,12 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 size_t end = a;
 
                 while( end + 1 < p.size() && p[end + 1] / cells == p[a] / cells )
+                {
                     ++end;
+
+                    if( anchors.count( p[end] ) )
+                        break;
+                }
 
                 size_t to = a + 1;
                 best = { p[a + 1] };
@@ -4822,6 +4896,9 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
     out["ms"] = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - started ).count();
     out["build_ms"] = buildMs;
     out["negotiate_ms"] = negotiateMs;
+
+    if( aArgs.contains( "kept_ways" ) )
+        out["kept_ways"] = { { "cells_given", keptGiven }, { "cells_held", keptHeld } };
 
     if( !region.empty() )
         out["region"] = { { "boxes", region.size() }, { "cells", cells } };
@@ -6284,24 +6361,93 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
         nlohmann::json passes = nlohmann::json::array();
         nlohmann::json left = openOf( r );
+        // the copper before the fan-ins (lanes, what the board had): a fan-in is what a member has besides
+        std::set<KIID> lanesAt;
 
-        for( int pass = 0; pass < 2 && !left.empty(); ++pass )
+        for( PCB_TRACK* t : board->Tracks() )
+            lanesAt.insert( t->m_Uuid );
+
+        // a member's name as the router reports it, to its name as it is asked for
+        std::map<std::string, std::string> memberOf;
+
+        for( const MEMBER& m : r.members )
+            memberOf[str( UnescapeString( board->FindNet( m.net )->GetNetname() ) )] = str( board->FindNet( m.net )->GetNetname() );
+
+        nlohmann::json first = nlohmann::json::array();
+        bool           boxedRetry = false;
+
+        for( int pass = 0; pass < ( boxedRetry ? 4 : 2 ) && !left.empty(); ++pass )
         {
-            KOPENAPI_RESULT fan = route->handler( aCtx, { { "nets", left }, { "rip_up", 0 }, { "vias", !own }, { "rivers", false },
+            const nlohmann::json nets = first.empty() ? left : first;
+            KOPENAPI_RESULT fan = route->handler( aCtx, { { "nets", nets }, { "rip_up", 0 }, { "vias", !own }, { "rivers", false },
                                                           { "layers", layers } } );
-            nlohmann::json failed = nlohmann::json::array();
+            nlohmann::json        failed = nlohmann::json::array();
+            std::set<std::string> boxed, by;
 
             for( const nlohmann::json& x : fan.body.value( "results", nlohmann::json::array() ) )
             {
                 if( !x.value( "routed", true ) )
                 {
-                    failed.push_back( { { "net", x.value( "net", std::string() ) }, { "from", x.value( "from", nlohmann::json() ) },
+                    const std::string net = x.value( "net", std::string() );
+                    failed.push_back( { { "net", net }, { "from", x.value( "from", nlohmann::json() ) },
                                         { "to", x.value( "to", nlohmann::json() ) }, { "reason", x.value( "reason", std::string() ) } } );
+                    boxed.insert( net );
+
+                    const nlohmann::json boxedIn = x.value( "boxed_in", nlohmann::json::object() );
+
+                    for( const nlohmann::json* list : { &x, &boxedIn } )
+                    {
+                        const char* key = list == &x ? "blocked_by" : "by";
+
+                        for( const nlohmann::json& b : list->value( key, nlohmann::json::array() ) )
+                        {
+                            const std::string other = b.value( "net", std::string() );
+
+                            if( other != net && memberOf.count( other ) )
+                                by.insert( other );
+                        }
+                    }
                 }
             }
 
-            passes.push_back( { { "nets", left.size() }, { "status", fan.status }, { "routed", fan.body.value( "routed", 0 ) },
+            passes.push_back( { { "nets", nets.size() }, { "status", fan.status }, { "routed", fan.body.value( "routed", 0 ) },
                                 { "connections", fan.body.value( "connections", 0 ) }, { "failed", failed } } );
+            first = nlohmann::json::array();
+
+            // a fan-in shut off its lane by other members' fan-ins on the retry too: theirs taken up, it laid
+            // first, they after it
+            for( const std::string& net : boxed )
+                by.erase( net );
+
+            if( pass == 1 && !boxed.empty() && !by.empty() && drop )
+            {
+                nlohmann::json ids = nlohmann::json::array();
+                nlohmann::json names = nlohmann::json::array();
+
+                for( PCB_TRACK* t : board->Tracks() )
+                {
+                    const std::string net = str( UnescapeString( t->GetNetname() ) );
+
+                    if( by.count( net ) && !lanesAt.count( t->m_Uuid ) )
+                        ids.push_back( str( t->m_Uuid.AsString() ) );
+                }
+
+                for( const std::string& net : by )
+                    names.push_back( net );
+
+                if( !ids.empty() && drop->handler( aCtx, { { "uuids", ids } } ).status < 400 )
+                {
+                    for( const std::string& net : boxed )
+                    {
+                        if( memberOf.count( net ) )
+                            first.push_back( memberOf[net] );
+                    }
+
+                    boxedRetry = true;
+                    passes.back()["taken_up_for_the_boxed"] = names;
+                }
+            }
+
             left = openOf( r );
         }
 
@@ -6669,6 +6815,7 @@ KOPENAPI_REGISTER( "pcb_route_oracle_joint",
                         "reroute":{"type":"string","enum":["all","every","sharing"],"default":"all","description":"each round reroute every net (all: passing a net whose path costs no more than when it was routed and in whose search window no copper was taken away since, its search would find the same way; every: none passed), or only those that share"},
                         "max_work_m":{"type":"number","default":20000,"description":"millions of search steps at most"},
                         "paths":{"type":"boolean","default":true},
+                        "kept_ways":{"type":"array","items":{"type":"object","properties":{"net":{"type":"string"},"layer":{"type":"string"},"a":{"type":"array","items":{"type":"number"}},"b":{"type":"array","items":{"type":"number"}},"width_mm":{"type":"number"},"clearance_mm":{"type":"number"}}},"description":"ways out kept open for pads whose connections wait: segments a to b of that width on that layer, whose free cells within clearance_mm go to that net alone (as its own copper would): no other net's track there, no other net's via even by its own pad (answer kept_ways: cells_given, cells_held by net)"},
                         "pull":{"type":"boolean","default":true,"description":"a path of a net no other net shares with: its staircases pulled into a straight and a diagonal leg over cells it may take"},
                         "claim_slack_mm":{"type":"number","minimum":0,"description":"the margin on each claim for centres off the true line (default a cell's diagonal: converged paths then keep the clearances; less: only DRC of the laid paths proves it)"},
                         "yield_tracks":{"type":"array","items":{"type":"string"},"description":"nets whose tracks and vias are no obstacle (their pads are): a guide path through copper that may move; such paths are not legal"},
