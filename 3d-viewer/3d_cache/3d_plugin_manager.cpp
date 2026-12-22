@@ -121,7 +121,7 @@ void S3D_PLUGIN_MANAGER::loadPlugins( void )
     wxFileName          fn;
 
 #ifndef __WXMAC__
-    if( wxGetEnv( wxT( "KICAD_RUN_FROM_BUILD_DIR" ), nullptr ) )
+    if( PATHS::RunningFromBuildDir() )
     {
         // set up to work from the build directory
         fn.Assign( wxStandardPaths::Get().GetExecutablePath() );
@@ -151,7 +151,7 @@ void S3D_PLUGIN_MANAGER::loadPlugins( void )
     fn.AssignDir( PATHS::GetStockPlugins3DPath() );
     checkPluginPath( std::string( fn.GetPathWithSep().ToUTF8() ), searchpaths );
 #else
-    if( wxGetEnv( wxT( "KICAD_RUN_FROM_BUILD_DIR" ), nullptr ) )
+    if( PATHS::RunningFromBuildDir() )
     {
     	// Exe will be at <build_dir>/pcbnew/pcbnew.app/Contents/MacOS/pcbnew for standalone
     	// Plugin will be at <build_dir>/kicad/KiCad.app/Contents/PlugIns/3d
@@ -325,7 +325,7 @@ void S3D_PLUGIN_MANAGER::checkPluginName( const wxString& aPath,
     }
 
     // prevent loading non-plugin dlls
-    if( wxGetEnv( wxT( "KICAD_RUN_FROM_BUILD_DIR" ), nullptr ) )
+    if( PATHS::RunningFromBuildDir() )
     {
         if( !path.GetName().StartsWith( "s3d_plugin" )
             && !path.GetName().StartsWith( "libs3d_plugin" ) )
@@ -434,19 +434,19 @@ SCENEGRAPH* S3D_PLUGIN_MANAGER::Load3DModel( const wxString& aFileName, std::str
     wxFileName raw( aFileName );
     wxString ext_to_find = raw.GetExt();
 
+    // .gz files are compressed versions that may have additional information in the previous
+    // extension.
+    if( ext_to_find.IsSameAs( wxT( "gz" ), false ) )
+    {
+        wxFileName second( raw.GetName() );
+        ext_to_find = second.GetExt() + wxT( "." ) + ext_to_find;
+    }
+
 #ifdef _WIN32
     // note: plugins only have a lowercase filter within Windows; including an uppercase
     // filter will result in duplicate file entries and should be avoided.
     ext_to_find.MakeLower();
 #endif
-
-    // .gz files are compressed versions that may have additional information in the previous
-    // extension.
-    if( ext_to_find == wxT( "gz" ) )
-    {
-        wxFileName second( raw.GetName() );
-        ext_to_find = second.GetExt() + wxT( ".gz" );
-    }
 
     std::pair < std::multimap< const wxString, KICAD_PLUGIN_LDR_3D* >::iterator,
         std::multimap< const wxString, KICAD_PLUGIN_LDR_3D* >::iterator > items;

@@ -37,6 +37,8 @@ public:
 
     virtual ~SCH_SHAPE() override {}
 
+    EDA_ITEM* AsEdaItem() override { return this; }
+
     void Serialize( google::protobuf::Any& aContainer ) const override;
     bool Deserialize( const google::protobuf::Any& aContainer ) override;
 
@@ -110,6 +112,18 @@ public:
     void AddPoint( const VECTOR2I& aPosition );
 
     /**
+     * Turn a polygon stored with its first point repeated at the end into a closed outline
+     * without that duplicate.
+     */
+    void NormalizeClosedPolygon();
+
+    /**
+     * Set the arc from three points, or a two-point polyline when they are collinear.  The schematic
+     * painter and writer handle polylines but not SEGMENT shapes.
+     */
+    void SetArcOrLine( const VECTOR2I& aStart, const VECTOR2I& aMid, const VECTOR2I& aEnd );
+
+    /**
     * Make a set of SHAPE objects representing the SCH_SHAPE.  Caller owns the objects.
     *
     * @param aEdgeOnly indicates only edges should be generated (even if 0 width), and no fill
@@ -117,7 +131,7 @@ public:
     */
     std::vector<SHAPE*> MakeEffectiveShapes( bool aEdgeOnly = false ) const override
     {
-        return makeEffectiveShapes( aEdgeOnly, true );
+        return makeEffectiveShapes( aEdgeOnly );
     }
 
     void Plot( PLOTTER* aPlotter, bool aBackground, const SCH_PLOT_OPTS& aPlotOpts,

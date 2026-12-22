@@ -18,6 +18,8 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <dialogs/dialog_export_older_version.h>
+#include <jobs/job_sym_downgrade.h>
 #include <sch_edit_frame.h>
 #include <settings/common_settings.h>
 #include <tools/sch_selection_tool.h>
@@ -25,8 +27,10 @@
 
 #include <advanced_config.h>
 #include <bitmaps/bitmap_types.h>
+#include <name_validation.h>
 #include <confirm.h>
 #include <dialogs/dialog_lib_fields_table.h>
+#include <dialogs/dialog_mdw_library_checkin.h>
 #include <gestfich.h> // To open with a text editor
 #include <kidialog.h>
 #include <kiway.h>
@@ -35,6 +39,7 @@
 #include <libraries/symbol_library_adapter.h>
 #include <pgm_base.h>
 #include <project_sch.h>
+#include <sch_file_versions.h>
 #include <sch_painter.h>
 #include <string_utils.h>
 #include <symbol_edit_frame.h>
@@ -54,11 +59,7 @@
 #include <dialogs/dialog_kicad_diff.h>
 #include <diff_merge/sym_lib_differ.h>
 #include <diff_merge/sym_diff_canvas_context.h>
-#include <widgets/widget_diff_canvas.h>
 #include <lib_symbol.h>
-#include <symbol_edit_frame.h>
-
-#include <map>
 
 
 bool SYMBOL_EDITOR_CONTROL::Init()
@@ -265,6 +266,20 @@ bool SYMBOL_EDITOR_CONTROL::Init()
         ctxMenu.AddItem( SCH_ACTIONS::saveSymbolAs,             symbolSelectedCondition, 10 );
         ctxMenu.AddItem( SCH_ACTIONS::saveSymbolCopyAs,         symbolSelectedCondition, 10 );
         ctxMenu.AddItem( ACTIONS::revert,                       symbolSelectedCondition || libInferredCondition, 10 );
+        libraryTreeTool->AddTeamLibraryMenuItems( this, *m_menu, ctxMenu, libSelectedCondition );
+
+        auto outdatedTeamLibraryCondition =
+                [this]( const SELECTION& aSel )
+                {
+                    SYMBOL_EDIT_FRAME* editFrame = getEditFrame<SYMBOL_EDIT_FRAME>();
+
+                    return editFrame
+                           && MdwCanUpgradeLibraryFormat( editFrame->GetTreeLIBID().GetLibNickname(),
+                                                          SEXPR_SYMBOL_LIB_FILE_VERSION );
+                };
+
+        ctxMenu.AddItem( SCH_ACTIONS::upgradeTeamLibraryFormat, libSelectedCondition && outdatedTeamLibraryCondition,
+                         10 );
 
         ctxMenu.AddSeparator( 20 );
         ctxMenu.AddItem( SCH_ACTIONS::importSymbol,             libInferredCondition, 20 );
@@ -642,16 +657,22 @@ int SYMBOL_EDITOR_CONTROL::RenameSymbol( const TOOL_EVENT& aEvent )
     if( !libTool->RenameLibrary( _( "Change Symbol Name" ), oldName,
             [&]( const wxString& aNewName ) -> RENAME_VERDICT
             {
-                newName = EscapeString( aNewName, CTX_LIBID );
+                newName = aNewName;
 
                 if( newName.IsEmpty() )
                     return { _( "Symbol must have a name." ), false };
 
+                if( LIB_ID::FixIllegalLibItemChars( newName ) != UTF8( newName ) )
+                {
+                    return { wxString::Format( _( "Symbol name may not contain '%s'." ),
+                                               GetLibFilenameForbiddenCharsForDisplay() ),
+                             false };
+                }
+
                 // If no change, accept it without prompting
                 if( newName != oldName && libMgr.SymbolNameInUse( newName, libName ) )
                 {
-                    return { wxString::Format( _( "Symbol '%s' already exists in library '%s'." ),
-                                               UnescapeString( newName ), libName )
+                    return { wxString::Format( _( "Symbol '%s' already exists in library '%s'." ), newName, libName )
                                      + wxS( " " ) + _( "OK again overwrites it." ),
                              true };
                 }
@@ -668,6 +689,10 @@ int SYMBOL_EDITOR_CONTROL::RenameSymbol( const TOOL_EVENT& aEvent )
     LIB_SYMBOL* libSymbol = libMgr.GetBufferedSymbol( oldName, libName );
 
     if( !libSymbol )
+        return 0;
+
+    // Renaming changes a released symbol, and replacing one removes it
+    if( editFrame->RefuseReleasedChange( libName, oldName ) || editFrame->RefuseReleasedChange( libName, newName ) )
         return 0;
 
     // Renaming the current symbol
@@ -738,7 +763,7 @@ int SYMBOL_EDITOR_CONTROL::ShowElectricalTypes( const TOOL_EVENT& aEvent )
     renderSettings->m_ShowPinsElectricalType = !renderSettings->m_ShowPinsElectricalType;
 
     // Update canvas
-    m_frame->GetCanvas()->GetView()->UpdateAllItems( KIGFX::REPAINT );
+    m_frame->GetCanvas()->GetView()->UpdateAllItems( KIGFX::LAYERS | KIGFX::GEOMETRY | KIGFX::REPAINT );
     m_frame->GetCanvas()->Refresh();
 
     return 0;
@@ -751,7 +776,7 @@ int SYMBOL_EDITOR_CONTROL::ShowPinNumbers( const TOOL_EVENT& aEvent )
     renderSettings->m_ShowPinNumbers = !renderSettings->m_ShowPinNumbers;
 
     // Update canvas
-    m_frame->GetCanvas()->GetView()->UpdateAllItems( KIGFX::REPAINT );
+    m_frame->GetCanvas()->GetView()->UpdateAllItems( KIGFX::LAYERS | KIGFX::GEOMETRY | KIGFX::REPAINT );
     m_frame->GetCanvas()->Refresh();
 
     return 0;
@@ -780,10 +805,9 @@ int SYMBOL_EDITOR_CONTROL::ToggleHiddenPins( const TOOL_EVENT& aEvent )
     SYMBOL_EDITOR_SETTINGS* cfg = m_frame->libeditconfig();
     cfg->m_ShowHiddenPins = !cfg->m_ShowHiddenPins;
 
-    getEditFrame<SYMBOL_EDIT_FRAME>()->GetRenderSettings()->m_ShowHiddenPins =
-            cfg->m_ShowHiddenPins;
+    getEditFrame<SYMBOL_EDIT_FRAME>()->GetRenderSettings()->m_ShowHiddenPins = cfg->m_ShowHiddenPins;
 
-    getView()->UpdateAllItems( KIGFX::REPAINT );
+    getView()->UpdateAllItems( KIGFX::LAYERS | KIGFX::GEOMETRY | KIGFX::REPAINT );
     m_frame->GetCanvas()->Refresh();
     return 0;
 }
@@ -799,7 +823,7 @@ int SYMBOL_EDITOR_CONTROL::ToggleHiddenFields( const TOOL_EVENT& aEvent )
 
     getEditFrame<SYMBOL_EDIT_FRAME>()->GetRenderSettings()->m_ShowHiddenFields = cfg->m_ShowHiddenFields;
 
-    getView()->UpdateAllItems( KIGFX::REPAINT );
+    getView()->UpdateAllItems( KIGFX::LAYERS | KIGFX::GEOMETRY | KIGFX::REPAINT );
     m_frame->GetCanvas()->Refresh();
     return 0;
 }
@@ -815,7 +839,7 @@ int SYMBOL_EDITOR_CONTROL::TogglePinAltIcons( const TOOL_EVENT& aEvent )
 
     m_frame->GetRenderSettings()->m_ShowPinAltIcons = cfg.m_ShowPinAltIcons;
 
-    getView()->UpdateAllItems( KIGFX::REPAINT );
+    getView()->UpdateAllItems( KIGFX::LAYERS | KIGFX::GEOMETRY | KIGFX::REPAINT );
     m_frame->GetCanvas()->Refresh();
     return 0;
 }
@@ -870,6 +894,57 @@ int SYMBOL_EDITOR_CONTROL::ExportSymbol( const TOOL_EVENT& aEvent )
 }
 
 
+int SYMBOL_EDITOR_CONTROL::ExportForOlderVersion( const TOOL_EVENT& aEvent )
+{
+    SYMBOL_EDIT_FRAME* editFrame = getEditFrame<SYMBOL_EDIT_FRAME>();
+
+    if( !editFrame )
+        return 0;
+
+    const wxString          title = _( "Export for Older KiCad Version" );
+    wxString                libName = editFrame->GetTargetLibId().GetLibNickname();
+    SYMBOL_LIBRARY_ADAPTER* adapter = PROJECT_SCH::SymbolLibAdapter( &editFrame->Prj() );
+
+    std::optional<LIBRARY_TABLE_ROW*> row = adapter ? adapter->GetRow( libName ) : std::nullopt;
+
+    if( !row )
+    {
+        wxMessageBox( _( "Select a library first." ), title, wxOK | wxICON_ERROR, editFrame );
+        return 0;
+    }
+
+    const wxString library = LIBRARY_MANAGER::ExpandURI( row.value()->URI(), editFrame->Prj() );
+
+    // The export reads the file on disk, which the editor has not written yet.
+    if( editFrame->IsContentModified()
+        && wxMessageBox( _( "A library editor has unsaved changes. The export uses the last saved "
+                            "library files. Continue?" ),
+                         title, wxYES_NO | wxICON_WARNING, editFrame )
+                   != wxYES )
+    {
+        return 0;
+    }
+
+    RunExportForOlderVersion( editFrame,
+                              [&]( const DOWNGRADE_EXPORT_PASS& aPass, DOWNGRADE_EXPORT_RESULT& aResult ) -> bool
+                              {
+                                  JOB_SYM_DOWNGRADE job;
+                                  job.m_libraryPath = library;
+
+                                  if( !aPass.m_dryRun )
+                                  {
+                                      wxFileName out( aPass.m_folder, wxFileName( library ).GetName() );
+                                      out.SetExt( FILEEXT::KiCadSymbolLibFileExtension );
+                                      job.m_outputLibraryPath = out.GetFullPath();
+                                  }
+
+                                  return RunDowngradeJob( editFrame->Kiway(), KIWAY::FACE_SCH, job, aPass, aResult );
+                              } );
+
+    return 0;
+}
+
+
 int SYMBOL_EDITOR_CONTROL::ExportSymbolAsSVG( const TOOL_EVENT& aEvent )
 {
     if( !m_isSymbolEditor )
@@ -919,7 +994,14 @@ int SYMBOL_EDITOR_CONTROL::FlattenSymbol( const TOOL_EVENT& aEvent )
         return 0;
     }
 
-    const LIB_SYMBOL*           symbol = libMgr.GetBufferedSymbol( symId.GetLibItemName(), symId.GetLibNickname() );
+    if( editFrame->RefuseReleasedChange( symId.GetLibNickname(), symId.GetLibItemName() ) )
+        return 0;
+
+    const LIB_SYMBOL* symbol = libMgr.GetBufferedSymbol( symId.GetLibItemName(), symId.GetLibNickname() );
+
+    if( !symbol )
+        return 0;
+
     std::unique_ptr<LIB_SYMBOL> flatSymbol = symbol->Flatten();
     wxCHECK_MSG( flatSymbol, 0, _( "Failed to flatten symbol" ) );
 
@@ -1122,6 +1204,15 @@ int SYMBOL_EDITOR_CONTROL::CloseTab( const TOOL_EVENT& aEvent )
 }
 
 
+int SYMBOL_EDITOR_CONTROL::UpgradeTeamLibraryFormat( const TOOL_EVENT& aEvent )
+{
+    if( SYMBOL_EDIT_FRAME* editFrame = getEditFrame<SYMBOL_EDIT_FRAME>() )
+        editFrame->UpgradeLibraryFormat( editFrame->GetTreeLIBID().GetLibNickname() );
+
+    return 0;
+}
+
+
 int SYMBOL_EDITOR_CONTROL::CompareLibraryWithFile( const TOOL_EVENT& aEvent )
 {
     SYMBOL_EDIT_FRAME* editFrame = getEditFrame<SYMBOL_EDIT_FRAME>();
@@ -1195,50 +1286,11 @@ int SYMBOL_EDITOR_CONTROL::CompareLibraryWithFile( const TOOL_EVENT& aEvent )
     KICAD_DIFF::SYM_LIB_DIFFER differ( beforeMap, afterMap, otherPath );
     KICAD_DIFF::DOCUMENT_DIFF  result = differ.Diff();
 
-    auto cloneHolder = std::make_shared<std::vector<std::unique_ptr<LIB_SYMBOL>>>();
-
     DIALOG_KICAD_DIFF dlgDiff( editFrame, currentLib, otherPath, result );
-
-    std::map<KIID_PATH, const KICAD_DIFF::ITEM_CHANGE*> changesById;
-
-    for( const KICAD_DIFF::ITEM_CHANGE& c : result.changes )
-        changesById[c.id] = &c;
-
-    dlgDiff.SetChangeSelectedHandler(
-            [&, cloneHolder]( const KIID_PATH& aId )
+    dlgDiff.DrawChosenLibraryItem(
+            [&]( WIDGET_DIFF_CANVAS& aCanvas, const wxString& aName )
             {
-                WIDGET_DIFF_CANVAS* canvas = dlgDiff.DiffCanvas();
-
-                if( !canvas )
-                    return;
-
-                auto it = changesById.find( aId );
-
-                if( it == changesById.end() || !it->second->refdes )
-                {
-                    KICAD_DIFF::ConfigureSymDiffCanvasContext( *canvas, nullptr, nullptr );
-                    cloneHolder->clear();
-                    return;
-                }
-
-                const wxString& name = *it->second->refdes;
-                auto            beforeIt = beforeMap.find( name );
-                auto            afterIt = afterMap.find( name );
-
-                std::unique_ptr<LIB_SYMBOL> beforeClone =
-                        beforeIt != beforeMap.end() ? beforeIt->second->Flatten() : nullptr;
-                std::unique_ptr<LIB_SYMBOL> afterClone =
-                        afterIt != afterMap.end() ? afterIt->second->Flatten() : nullptr;
-
-                KICAD_DIFF::ConfigureSymDiffCanvasContext( *canvas, beforeClone.get(), afterClone.get() );
-
-                cloneHolder->clear();
-
-                if( beforeClone )
-                    cloneHolder->push_back( std::move( beforeClone ) );
-
-                if( afterClone )
-                    cloneHolder->push_back( std::move( afterClone ) );
+                KICAD_DIFF::ShowSymbolPair( aCanvas, beforeMap, afterMap, aName );
             } );
 
     dlgDiff.ShowModal();
@@ -1249,6 +1301,7 @@ int SYMBOL_EDITOR_CONTROL::CompareLibraryWithFile( const TOOL_EVENT& aEvent )
 
 void SYMBOL_EDITOR_CONTROL::setTransitions()
 {
+    Go( &SYMBOL_EDITOR_CONTROL::ExportForOlderVersion, ACTIONS::exportForOlderVersion.MakeEvent() );
     Go( &SYMBOL_EDITOR_CONTROL::AddLibrary,            ACTIONS::newLibrary.MakeEvent() );
     Go( &SYMBOL_EDITOR_CONTROL::AddLibrary,            ACTIONS::addLibrary.MakeEvent() );
     Go( &SYMBOL_EDITOR_CONTROL::AddSymbol,             SCH_ACTIONS::newSymbol.MakeEvent() );
@@ -1303,6 +1356,7 @@ void SYMBOL_EDITOR_CONTROL::setTransitions()
 
     Go( &SYMBOL_EDITOR_CONTROL::CompareLibraryWithFile,
         SCH_ACTIONS::compareLibraryWithFile.MakeEvent() );
+    Go( &SYMBOL_EDITOR_CONTROL::UpgradeTeamLibraryFormat, SCH_ACTIONS::upgradeTeamLibraryFormat.MakeEvent() );
 
     Go( &SYMBOL_EDITOR_CONTROL::ChangeUnit,            SCH_ACTIONS::previousUnit.MakeEvent() );
     Go( &SYMBOL_EDITOR_CONTROL::ChangeUnit,            SCH_ACTIONS::nextUnit.MakeEvent() );

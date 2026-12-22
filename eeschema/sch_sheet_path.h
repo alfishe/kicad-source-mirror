@@ -28,8 +28,8 @@
 #define CLASS_DRAWSHEET_PATH_H
 
 #include <map>
-#include <memory>
 #include <optional>
+#include <unordered_map>
 
 #include <kiid.h>
 #include <lib_id.h>
@@ -38,6 +38,7 @@
 
 class SCH_SYMBOL;
 class SCH_SHEET;
+class SCH_SHEET_LIST;
 
 enum SYMBOL_FILTER
 {
@@ -130,6 +131,9 @@ struct SCH_SYMBOL_INSTANCE
     bool      m_ExcludedFromSim = false;
     bool      m_ExcludedFromBoard = false;
     bool      m_ExcludedFromPosFiles = false;
+
+    /// Set at load when the saved reference lacked its sheet suffix, cleared when the reference changes.
+    bool      m_RefLacksSuffix = false;
 
     /// A list of symbol variants.
     std::map<wxString, SCH_SYMBOL_VARIANT> m_Variants;
@@ -349,8 +353,8 @@ public:
      */
     int Cmp( const SCH_SHEET_PATH& aSheetPathToTest ) const;
 
-    void CachePageNumber() const { m_cached_page_number = GetPageNumber(); }
-    wxString GetCachedPageNumber() const { return m_cached_page_number; }
+    void            CachePageNumber() const { m_cached_page_number = GetPageNumber(); }
+    const wxString& GetCachedPageNumber() const { return m_cached_page_number; }
 
     /**
      * Compare sheets by their page number. If the actual page number is equal, use virtual page
@@ -438,6 +442,14 @@ public:
     wxString PathHumanReadable( bool aUseShortRootName = true,
                                 bool aStripTrailingSeparator = false,
                                 bool aEscapeSheetNames = false ) const;
+
+    /**
+     * Compose the reference suffixes of every sheet in this path, from the root down.
+     *
+     * Resolves text variables, so call it on the main thread.  Readers on other threads use
+     * SCHEMATIC::GetRefSuffix(), which returns the value cached by SCHEMATIC::RefreshHierarchy().
+     */
+    wxString ComposeRefSuffix() const;
 
     /**
      * Update all the symbol references for this sheet path.
@@ -542,9 +554,11 @@ public:
      * @param aPrefixSheetPath is the sheet path to prefix to this sheet path for the new symbol
      *        instance.
      * @param aProjectName is the name of the project for the new symbol instance data.
+     * @param aSourceSheets are the loaded sheets whose suffixes the copied references carry, or
+     *        nullptr when the copies are bases already.
      */
-    void AddNewSymbolInstances( const SCH_SHEET_PATH& aPrefixSheetPath,
-                                const wxString& aProjectName );
+    void AddNewSymbolInstances( const SCH_SHEET_PATH& aPrefixSheetPath, const wxString& aProjectName,
+                                const SCH_SHEET_LIST* aSourceSheets = nullptr );
 
     void RemoveSymbolInstances( const SCH_SHEET_PATH& aPrefixSheetPath );
 
@@ -652,7 +666,7 @@ public:
     /**
      * Fill an item cache for temporary use when many items need to be fetched.
      */
-    void FillItemMap( std::map<KIID, EDA_ITEM*>& aMap );
+    void FillItemMap( std::unordered_map<KIID, EDA_ITEM*>& aMap ) const;
 
     /**
      * Add a #SCH_REFERENCE object to \a aReferences for each symbol in the list of sheets.
@@ -856,9 +870,18 @@ public:
      *
      * @param aPrefixSheetPath is the sheet path to append the new symbol instances to.
      * @param aProjectName is the name of the project for the new symbol instance data.
+     * @param aStripRefSuffixes strips the suffix another project composed into a copied reference.
      */
-    void AddNewSymbolInstances( const SCH_SHEET_PATH& aPrefixSheetPath,
-                                const wxString& aProjectName );
+    void AddNewSymbolInstances( const SCH_SHEET_PATH& aPrefixSheetPath, const wxString& aProjectName,
+                                bool aStripRefSuffixes = false );
+
+    /**
+     * Return the suffix the source project composed into the instance of \a aSymbol at
+     * \a aInstancePath, which this list holds as loaded from that project's file.
+     *
+     * Ancestors above the loaded root are not in the file, so their part of the suffix is unknown.
+     */
+    wxString SourceRefSuffix( const SCH_SYMBOL& aSymbol, const KIID_PATH& aInstancePath ) const;
 
     void AddNewSheetInstances( const SCH_SHEET_PATH& aPrefixSheetPath,
                                int aLastVirtualPageNumber );
@@ -869,6 +892,30 @@ public:
 
     void CheckForMissingSymbolInstances( const wxString& aProjectName );
 
+    /**
+     * Recover the base references from the composed references a file stores.
+     *
+     * Run once after loading a project, before CheckForMissingSymbolInstances() copies references
+     * to new paths. A unit whose package an older version stored with another sheet's suffix loses
+     * that suffix; any other reference that lacks its path's suffix is kept whole.
+     */
+    void StripRefSuffixes();
+
+    /**
+     * Give a unit loaded by StripRefSuffixes() the base of a package in another top level sheet.
+     *
+     * Each top level sheet strips its references as it loads, before the others exist, so a unit
+     * of a package owned elsewhere keeps its whole reference or loses only its own suffix.
+     */
+    void RecoverPackageRefs();
+
+    /**
+     * Give every other instance of \a aSymbol's sheet the base reference and unit it has on \a aSource.
+     *
+     * @return the number of instances updated.
+     */
+    int ShareReusedSheetRef( SCH_SYMBOL* aSymbol, const SCH_SHEET_PATH& aSource ) const;
+
     bool HasPath( const KIID_PATH& aPath ) const;
 
     bool ContainsSheet( const SCH_SHEET* aSheet ) const;
@@ -876,8 +923,9 @@ public:
     /**
      * Return the ordinal sheet path of \a aScreen.
      *
-     * @warning In order for this method to work correctly, the sheet list must be sorted by page
-     *          number.
+     * The ordinal path anchors the reference designator and unit written into the symbol
+     * definitions of \a aScreen, so it is selected independently of this list's ordering.  The
+     * lowest page number wins, and equal page numbers are broken by the lowest #KIID_PATH.
      *
      * @return an optional #SCH_SHEET_PATH for the ordinal path of \a aScreen or an empty value
      *         if \a aScreen has no ordinal sheet path in the list.

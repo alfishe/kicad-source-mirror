@@ -20,11 +20,11 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#include <bitmaps.h>
 #include <common.h>     // For ExpandEnvVarSubstitutions
-#include "string_utils.h"
-#include "widgets/wx_html_report_panel.h"
-#include <widgets/std_bitmap_button.h>
+#include <string_utils.h>
+#include <widgets/wx_filepickerctrl.h>
+#include <widgets/wx_html_report_panel.h>
+#include <widgets/wx_dirpickerctrl.h>
 #include <dialog_plot_schematic.h>
 #include <eeschema_settings.h>
 #include <kiface_base.h>
@@ -40,9 +40,8 @@
 #include <pgm_base.h>
 #include <sch_edit_frame.h>
 #include <sch_painter.h>
-#include <wx/dirdlg.h>
-#include <wx/msgdlg.h>
 #include <kiplatform/environment.h>
+#include <kiplatform/ui.h>
 
 #include <jobs/job_export_sch_plot.h>
 #include <confirm.h>
@@ -63,8 +62,23 @@ DIALOG_PLOT_SCHEMATIC::DIALOG_PLOT_SCHEMATIC( SCH_EDIT_FRAME* aEditFrame, wxWind
 {
     if( !m_job )
     {
-        m_browseButton->SetBitmap( KiBitmapBundle( BITMAPS::small_folder ) );
+        m_outputPath->SetupPathHandlers(
+                [&]( const wxString& aRawPath )
+                {
+                    std::function<bool( wxString* )> textResolver =
+                            [&]( wxString* token ) -> bool
+                            {
+                                SCHEMATIC& schematic = m_editFrame->Schematic();
+                                return schematic.ResolveTextVar( &schematic.CurrentSheet(), token, 0 );
+                            };
+
+                    return ExpandPathVariables( aRawPath, &Prj(), &textResolver );
+                },
+                Prj().GetProjectPath() );
+
         m_MessagesBox->SetFileName( Prj().GetProjectPath() + wxT( "report.txt" ) );
+
+        m_sheetSizer->GetStaticBox()->Hide();
 
         SetupStandardButtons( { { wxID_OK,     _( "Plot All Pages" )    },
                                 { wxID_APPLY,  _( "Plot Current Page" ) },
@@ -72,13 +86,37 @@ DIALOG_PLOT_SCHEMATIC::DIALOG_PLOT_SCHEMATIC( SCH_EDIT_FRAME* aEditFrame, wxWind
     }
     else
     {
+        OptOut( this );
         SetTitle( m_job->GetSettingsDialogTitle() );
 
-        m_browseButton->Hide();
+        m_outputPath->HideBrowseButton();
         m_MessagesBox->Hide();
 
         m_sdbSizer1Apply->Hide();
         m_openFileAfterPlot->Hide();
+
+        if( !m_job->GetOutputPathIsDirectory() )
+        {
+            m_outputPathLabel->SetLabel( _( "Output file:" ) );
+            m_outputPath->SetToolTip( _( "Target file for the plot. Can be absolute or relative to the schematic "
+                                         "main file location." ) );
+        }
+
+        m_drawingSheetPicker->SetupPathHandlers(
+                [this]( const wxString& aRawPath )
+                {
+                    std::function<bool( wxString* )> textResolver =
+                            [&]( wxString* token ) -> bool
+                            {
+                                SCHEMATIC& schematic = m_editFrame->Schematic();
+                                return schematic.ResolveTextVar( &schematic.CurrentSheet(), token, 0 );
+                            };
+
+                    return ExpandPathVariables( aRawPath, &Prj(), &textResolver );
+                },
+                Prj().GetProjectPath() );
+
+        m_drawingSheetPicker->SetWildcard( FILEEXT::DrawingSheetFileWildcard() );
 
         SetupStandardButtons();
     }
@@ -103,8 +141,15 @@ bool DIALOG_PLOT_SCHEMATIC::TransferDataToWindow()
 {
     if( !m_job )
     {
+        // When editing a schematic that is not part of a project in the stand alone mode, the
+        // project path is not defined so point to the users document path to save the plot files.
+        if( m_outputPath->GetPath().IsEmpty() && Prj().IsNullProject() )
+        {
+            m_outputPath->SetPath( KIPLATFORM::ENV::GetDocumentsPath() );
+        }
+
         EESCHEMA_SETTINGS* cfg = dynamic_cast<EESCHEMA_SETTINGS*>( Kiface().KifaceSettings() );
-        wxASSERT( cfg );
+        wxCHECK( cfg, false );
 
         if( m_lineWidthCtrl->GetValue().IsEmpty() && cfg )
         {
@@ -113,6 +158,9 @@ bool DIALOG_PLOT_SCHEMATIC::TransferDataToWindow()
             // The default line width is stored in mils in config
             m_defaultLineWidth.SetValue( schIUScale.MilsToIU( cfg->m_Drawing.default_line_thickness ) );
         }
+
+        wxCommandEvent dummy;
+        onPlotFormatSelection( dummy );
     }
     else
     {
@@ -145,16 +193,19 @@ bool DIALOG_PLOT_SCHEMATIC::TransferDataToWindow()
         case SCH_PLOT_FORMAT::HPGL: /* no longer supported */           break;
         }
 
+        wxCommandEvent dummy;
+        onPlotFormatSelection( dummy );
+
+        // And then hide it
+        m_plotFormatOpt->Hide();
+
         if( JOB_EXPORT_SCH_PLOT_PNG* pngJob = dynamic_cast<JOB_EXPORT_SCH_PLOT_PNG*>( m_job ) )
         {
             m_pngDPI->SetValue( pngJob->m_dpi );
             m_pngAntialias->SetValue( pngJob->m_antialias );
         }
 
-        // And then hide it
-        m_plotFormatOpt->Hide();
-
-        m_outputPath->SetValue( m_job->GetConfiguredOutputPath() );
+        m_outputPath->SetPath( m_job->GetConfiguredOutputPath() );
 
         // The job exposes both a scalar (m_variant, dialog-edited) and a list (m_variantNames,
         // CLI-populated).  Prefer the scalar when present, fall back to the first list entry.
@@ -171,61 +222,14 @@ bool DIALOG_PLOT_SCHEMATIC::TransferDataToWindow()
                 m_variantChoiceCtrl->SetSelection( idx );
         }
 
+        m_drawingSheetPicker->SetPath( m_job->m_drawingSheet );
+
         // Must readjust dialog sizing after hiding plot format
         Layout();
         GetSizer()->SetSizeHints( this );
     }
 
-    wxCommandEvent dummy;
-    onPlotFormatSelection( dummy );
-
     return true;
-}
-
-
-/**
- * @todo Copy of DIALOG_PLOT::onOutputDirectoryBrowseClicked in dialog_plot.cpp, maybe merge to
- *       a common method.
- */
-void DIALOG_PLOT_SCHEMATIC::onOutputDirectoryBrowseClicked( wxCommandEvent& event )
-{
-    // Build the absolute path of current output directory to preselect it in the file browser.
-    wxString path = ExpandEnvVarSubstitutions( m_outputPath->GetValue(), &Prj() );
-
-    // When editing a schematic that is not part of a project in the stand alone mode, the
-    // project path is not defined so point to the users document path to save the plot files.
-    if( Prj().IsNullProject() )
-    {
-        path = KIPLATFORM::ENV::GetDocumentsPath();
-    }
-    else
-    {
-        // Build the absolute path of current output directory to preselect it in the file browser.
-        path = ExpandEnvVarSubstitutions( m_outputPath->GetValue(), &Prj() );
-        path = Prj().AbsolutePath( path );
-    }
-
-    wxDirDialog dirDialog( this, _( "Select Output Directory" ), path );
-
-    if( dirDialog.ShowModal() == wxID_CANCEL )
-        return;
-
-    wxFileName dirName = wxFileName::DirName( dirDialog.GetPath() );
-
-    wxFileName fn( Prj().AbsolutePath( m_editFrame->Schematic().Root().GetFileName() ) );
-    wxString defaultPath = fn.GetPathWithSep();
-    wxFileName relPathTest; // Used to test if we can make the path relative
-
-    relPathTest.Assign( dirDialog.GetPath() );
-
-    // Test if making the path relative is possible before asking the user if they want to do it
-    if( relPathTest.MakeRelativeTo( defaultPath ) )
-    {
-        if( IsOK( this, wxString::Format( _( "Do you want to use a path relative to\n'%s'?" ), defaultPath ) ) )
-            dirName.MakeRelativeTo( defaultPath );
-    }
-
-    m_outputPath->SetValue( dirName.GetFullPath() );
 }
 
 
@@ -339,7 +343,7 @@ void DIALOG_PLOT_SCHEMATIC::OnPlotAll( wxCommandEvent& event )
         m_job->m_PDFMetadata = m_plotPDFMetadata->GetValue();
         m_job->m_plotDrawingSheet = m_plotDrawingSheet->GetValue();
         m_job->m_plotAll = true;
-        m_job->SetConfiguredOutputPath( m_outputPath->GetValue() );
+        m_job->SetConfiguredOutputPath( m_outputPath->GetPath() );
         m_job->m_theme = getColorSettings()->GetName();
         // Keep m_variant (scalar) and m_variantNames (list) in sync so reload + edit + run
         // honors the dialog selection regardless of which field the executor consults.
@@ -354,6 +358,8 @@ void DIALOG_PLOT_SCHEMATIC::OnPlotAll( wxCommandEvent& event )
             pngJob->m_dpi = m_pngDPI->GetValue();
             pngJob->m_antialias = m_pngAntialias->GetValue();
         }
+
+        m_job->m_drawingSheet = m_drawingSheetPicker->GetPath();
 
         event.Skip(); // Allow normal close action
     }
@@ -402,20 +408,9 @@ wxString DIALOG_PLOT_SCHEMATIC::getOutputPath()
     wxString extMsg = wxString::Format( _( "Falling back to user path '%s'." ),
                                           KIPLATFORM::ENV::GetDocumentsPath() );
 
+    wxString path = m_outputPath->GetResolvedPath();
+
     wxFileName fn;
-
-    // Build the absolute path of current output directory to preselect it in the file browser.
-    std::function<bool( wxString* )> textResolver =
-            [&]( wxString* token ) -> bool
-            {
-                SCHEMATIC& schematic = m_editFrame->Schematic();
-                return schematic.ResolveTextVar( &schematic.CurrentSheet(), token, 0 );
-            };
-
-    wxString path = m_outputPath->GetValue();
-    path = ExpandTextVars( path, &textResolver, INTERNAL );
-    path = ExpandEnvVarSubstitutions( path, &Prj() );
-
     fn.SetPath( path );
 
     // If the contents of the path edit control results in an absolute path, return it as is.

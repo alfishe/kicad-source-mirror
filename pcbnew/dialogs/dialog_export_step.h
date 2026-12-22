@@ -62,7 +62,7 @@ public:
                                          wxString& aErrorDetail );
 
 protected:
-    void onBrowseClicked( wxCommandEvent& aEvent ) override;
+    void onFilenameChanged( wxFileDirPickerEvent& event ) override;
     void onUpdateXPos( wxUpdateUIEvent& aEvent ) override;
     void onUpdateYPos( wxUpdateUIEvent& aEvent ) override;
     void onExportButton( wxCommandEvent& aEvent ) override;
@@ -74,6 +74,7 @@ protected:
     void OnFmtChoiceOptionChanged();
 
     wxString getSelectedVariant() const;
+    wxString resolveOutputPath( const wxString& aPath ) const;
 
     /**
      * Return the component filter implied by the component mode radio buttons.

@@ -279,7 +279,7 @@ static KOPENAPI_RESULT h_pcb_lib_footprint_rename( KOPENAPI_CONTEXT&, const nloh
                     return io.FootprintExists( library, aName );
                 } );
 
-        if( check == FOOTPRINT_RENAME_CHECK::EMPTY )
+        if( check == FOOTPRINT_RENAME_CHECK::EMPTY || check == FOOTPRINT_RENAME_CHECK::ILLEGAL )
             return KOPENAPI_RESULT::Error( 400, str( FootprintRenameMessage( check, newName, nickname ) ) );
 
         const bool overwrite = check == FOOTPRINT_RENAME_CHECK::EXISTS;

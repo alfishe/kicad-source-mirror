@@ -22,6 +22,8 @@ Current test suites:
     - `Header` - tests on the header data parsing and any specific checks related to the header data
     - `Blocks` - tests on the parsing of individual blocks and/or conversion of block data to DB_OBJ form.
       These tests are strictly block-specific, so they don't have the wide board context.
+- `AllegroFootprints` - tests on the import of `.dra` package symbols as footprints, using the
+    files in the `footprints/` directory.
 
 Tests in the `AllegroBlocks` and `AllegroBoards` suites are generated from the data in the `board_data_registry.json` file.
 These tests are organised into sub-suites based on the board name.
@@ -102,6 +104,7 @@ Current expectation types include:
     - If not given, the expectation is that there should be at least one matching item
   - `parentExpr`: if the item has a parent (e.g. footprint or group), the expression that should match
     and items that match `expr`.
+  - `totalSegments` - checks the total number of segments for matching polygonal graphic (arcs count as one segment each)
 - `net` - checks net properties
   - `count` - checks the number of nets (same structure as `expr` count)
   - `name` - checks that there are nets with names matching this pattern (can be a glob). If count is

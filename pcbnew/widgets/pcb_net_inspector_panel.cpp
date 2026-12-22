@@ -73,6 +73,8 @@ PCB_NET_INSPECTOR_PANEL::PCB_NET_INSPECTOR_PANEL( wxWindow* parent, PCB_EDIT_FRA
 
     // Connect to board events
     m_frame->Bind( EDA_EVT_UNITS_CHANGED, &PCB_NET_INSPECTOR_PANEL::onUnitsChanged, this );
+    m_frame->Bind( EDA_EVT_BOARD_CHANGING, &PCB_NET_INSPECTOR_PANEL::onFrameBoardChanging, this );
+    m_frame->Bind( EDA_EVT_BOARD_CHANGED, &PCB_NET_INSPECTOR_PANEL::onFrameBoardChanged, this );
 
     // Connect to wxDataViewCtrl events
     m_netsList->Bind( wxEVT_DATAVIEW_ITEM_EXPANDED, &PCB_NET_INSPECTOR_PANEL::OnExpandCollapseRow, this );
@@ -91,6 +93,8 @@ PCB_NET_INSPECTOR_PANEL::~PCB_NET_INSPECTOR_PANEL()
 
     // Disconnect from board events
     m_frame->Unbind( EDA_EVT_UNITS_CHANGED, &PCB_NET_INSPECTOR_PANEL::onUnitsChanged, this );
+    m_frame->Unbind( EDA_EVT_BOARD_CHANGING, &PCB_NET_INSPECTOR_PANEL::onFrameBoardChanging, this );
+    m_frame->Unbind( EDA_EVT_BOARD_CHANGED, &PCB_NET_INSPECTOR_PANEL::onFrameBoardChanged, this );
 
     // Connect to wxDataViewCtrl events
     m_netsList->Unbind( wxEVT_DATAVIEW_ITEM_EXPANDED, &PCB_NET_INSPECTOR_PANEL::OnExpandCollapseRow, this );
@@ -114,58 +118,62 @@ void PCB_NET_INSPECTOR_PANEL::buildColumns()
     m_columns.clear();
 
     // Set up the column display vector
-    m_columns.emplace_back( 0u, UNDEFINED_LAYER, _( "Name" ), _( "Net Name" ), CSV_COLUMN_DESC::CSV_QUOTE, false );
-    m_columns.emplace_back( 1u, UNDEFINED_LAYER, _( "Net Chain" ), _( "Net Chain" ), CSV_COLUMN_DESC::CSV_QUOTE, false );
-    m_columns.emplace_back( 2u, UNDEFINED_LAYER, _( "Netclass" ), _( "Netclass" ), CSV_COLUMN_DESC::CSV_QUOTE, false );
+    m_columns.emplace_back( 0u, UNDEFINED_LAYER, _( "Name" ), _( "Net Name" ), CSV_COLUMN_DESC::CSV_QUOTE,
+                            std::nullopt );
+    m_columns.emplace_back( 1u, UNDEFINED_LAYER, _( "Net Chain" ), _( "Net Chain" ), CSV_COLUMN_DESC::CSV_QUOTE,
+                            std::nullopt );
+    m_columns.emplace_back( 2u, UNDEFINED_LAYER, _( "Netclass" ), _( "Netclass" ), CSV_COLUMN_DESC::CSV_QUOTE,
+                            std::nullopt );
 
     if( m_showTimeDomainDetails )
     {
         m_columns.emplace_back( 3u, UNDEFINED_LAYER, _( "Total Delay" ), _( "Net Delay" ), CSV_COLUMN_DESC::CSV_NONE,
-                                true );
+                                EDA_DATA_TYPE::TIME );
     }
     else
     {
         m_columns.emplace_back( 3u, UNDEFINED_LAYER, _( "Total Length" ), _( "Net Length" ), CSV_COLUMN_DESC::CSV_NONE,
-                                true );
+                                EDA_DATA_TYPE::DISTANCE );
     }
 
     if( m_showTimeDomainDetails )
     {
         m_columns.emplace_back( 4u, UNDEFINED_LAYER, _( "Net Chain Delay" ), _( "Net Chain Delay" ),
-                                CSV_COLUMN_DESC::CSV_NONE, true );
+                                CSV_COLUMN_DESC::CSV_NONE, EDA_DATA_TYPE::TIME );
     }
     else
     {
         m_columns.emplace_back( 4u, UNDEFINED_LAYER, _( "Net Chain Length" ), _( "Net Chain Length" ),
-                                CSV_COLUMN_DESC::CSV_NONE, true );
+                                CSV_COLUMN_DESC::CSV_NONE, EDA_DATA_TYPE::DISTANCE );
     }
 
-    m_columns.emplace_back( 5u, UNDEFINED_LAYER, _( "Via Count" ), _( "Via Count" ), CSV_COLUMN_DESC::CSV_NONE, false );
+    m_columns.emplace_back( 5u, UNDEFINED_LAYER, _( "Via Count" ), _( "Via Count" ), CSV_COLUMN_DESC::CSV_NONE,
+                            std::nullopt );
 
     if( m_showTimeDomainDetails )
     {
         m_columns.emplace_back( 6u, UNDEFINED_LAYER, _( "Via Delay" ), _( "Via Delay" ), CSV_COLUMN_DESC::CSV_NONE,
-                                true );
+                                EDA_DATA_TYPE::TIME );
         m_columns.emplace_back( 7u, UNDEFINED_LAYER, _( "Track Delay" ), _( "Track Delay" ), CSV_COLUMN_DESC::CSV_NONE,
-                                true );
+                                EDA_DATA_TYPE::TIME );
         m_columns.emplace_back( 8u, UNDEFINED_LAYER, _( "Die Delay" ), _( "Die Delay" ), CSV_COLUMN_DESC::CSV_NONE,
-                                true );
+                                EDA_DATA_TYPE::TIME );
     }
     else
     {
         m_columns.emplace_back( 6u, UNDEFINED_LAYER, _( "Via Length" ), _( "Via Length" ), CSV_COLUMN_DESC::CSV_NONE,
-                                true );
+                                EDA_DATA_TYPE::DISTANCE );
         m_columns.emplace_back( 7u, UNDEFINED_LAYER, _( "Track Length" ), _( "Track Length" ),
-                                CSV_COLUMN_DESC::CSV_NONE, true );
+                                CSV_COLUMN_DESC::CSV_NONE, EDA_DATA_TYPE::DISTANCE );
         m_columns.emplace_back( 8u, UNDEFINED_LAYER, _( "Die Length" ), _( "Die Length" ), CSV_COLUMN_DESC::CSV_NONE,
-                                true );
+                                EDA_DATA_TYPE::DISTANCE );
     }
 
     m_columns.emplace_back( 9u, UNDEFINED_LAYER, _( "Unrouted Length" ), _( "Unrouted Length" ),
-                            CSV_COLUMN_DESC::CSV_NONE, true );
+                            CSV_COLUMN_DESC::CSV_NONE, EDA_DATA_TYPE::DISTANCE );
 
     m_columns.emplace_back( 10u, UNDEFINED_LAYER, _( "Pad Count" ), _( "Pad Count" ), CSV_COLUMN_DESC::CSV_NONE,
-                            false );
+                            std::nullopt );
 
     const std::vector<std::function<void( void )>> add_col{
         [&]()
@@ -237,20 +245,7 @@ void PCB_NET_INSPECTOR_PANEL::buildColumns()
         }
     };
 
-    // If we have not yet loaded the first board, use a dummy local settings object to ensure we
-    // don't over-write existing board settings (note that PCB_EDIT_FRAME loads the local settings
-    // object prior to loading the board; the two are not synced and we need to account for that)
-    PANEL_NET_INSPECTOR_SETTINGS* cfg = nullptr;
-
-    if( m_boardLoaded )
-    {
-        PROJECT_LOCAL_SETTINGS& localSettings = Pgm().GetSettingsManager().Prj().GetLocalSettings();
-        cfg = &localSettings.m_NetInspectorPanel;
-    }
-    else
-    {
-        cfg = new PANEL_NET_INSPECTOR_SETTINGS();
-    }
+    PANEL_NET_INSPECTOR_SETTINGS* cfg = &settings();
 
     // Reset the column display settings if column count doesn't match
     const int totalNumColumns = (int) add_col.size() + m_board->GetCopperLayerCount();
@@ -268,10 +263,15 @@ void PCB_NET_INSPECTOR_PANEL::buildColumns()
         }
     }
 
-    // Check that all rows are unique to protect against corrupted settings data
+    // Check that all columns are unique and in range to protect against corrupted settings data
     std::set<int> col_order_set( cfg->col_order.begin(), cfg->col_order.end() );
+    bool          invalidColumn = std::any_of( cfg->col_order.begin(), cfg->col_order.end(),
+                                               [totalNumColumns]( int aColumn )
+                                               {
+                                                   return aColumn < 0 || aColumn >= totalNumColumns;
+                                               } );
 
-    if( col_order_set.size() != cfg->col_order.size() )
+    if( col_order_set.size() != cfg->col_order.size() || invalidColumn )
     {
         for( std::size_t i = 0; i < cfg->col_order.size(); ++i )
             cfg->col_order[i] = static_cast<int>( i );
@@ -284,7 +284,8 @@ void PCB_NET_INSPECTOR_PANEL::buildColumns()
             continue;
 
         m_columns.emplace_back( m_columns.size(), layer, m_board->GetLayerName( layer ), m_board->GetLayerName( layer ),
-                                CSV_COLUMN_DESC::CSV_NONE, true );
+                                CSV_COLUMN_DESC::CSV_NONE,
+                                m_showTimeDomainDetails ? EDA_DATA_TYPE::TIME : EDA_DATA_TYPE::DISTANCE );
     }
 
     // Add display columns in settings order
@@ -311,10 +312,6 @@ void PCB_NET_INSPECTOR_PANEL::buildColumns()
     }
 
     adjustListColumnSizes( cfg );
-
-    // Delete the temporary config if used
-    if( !m_boardLoaded )
-        delete cfg;
 }
 
 
@@ -483,13 +480,13 @@ void PCB_NET_INSPECTOR_PANEL::buildNetsList( const bool rebuildColumns )
 
     m_netsList->Freeze();
 
-    PROJECT_LOCAL_SETTINGS& localSettings = Pgm().GetSettingsManager().Prj().GetLocalSettings();
-    PANEL_NET_INSPECTOR_SETTINGS* cfg = &localSettings.m_NetInspectorPanel;
+    PANEL_NET_INSPECTOR_SETTINGS* cfg = &settings();
 
     // Refresh all filtering / grouping settings
     m_filterByNetName = cfg->filter_by_net_name;
     m_filterByNetclass = cfg->filter_by_netclass;
     m_showZeroPadNets = cfg->show_zero_pad_nets;
+    m_showUnconnectedNets = cfg->show_unconnected_nets;
     m_showTimeDomainDetails = cfg->show_time_domain_details;
     m_groupByNetclass = cfg->group_by_netclass;
     m_groupByNetChain = cfg->group_by_net_chain;
@@ -499,7 +496,7 @@ void PCB_NET_INSPECTOR_PANEL::buildNetsList( const bool rebuildColumns )
     m_dataModel->SetIsTimeDomain( m_showTimeDomainDetails );
 
     // Attempt to keep any expanded groups open
-    if( m_boardLoaded && !m_boardLoading )
+    if( !m_boardLoading )
     {
         cfg->expanded_rows.clear();
         DATA_MODEL* model = static_cast<DATA_MODEL*>( m_netsList->GetModel() );
@@ -579,28 +576,24 @@ void PCB_NET_INSPECTOR_PANEL::buildNetsList( const bool rebuildColumns )
     }
 
     // Try to restore the expanded groups
-    if( m_boardLoaded )
+    m_rowExpanding = true;
+
+    std::vector<std::pair<wxString, wxDataViewItem>> groupItems = m_dataModel->getGroupDataViewItems();
+
+    for( wxString& groupName : cfg->expanded_rows )
     {
-        m_rowExpanding = true;
-
-        std::vector<std::pair<wxString, wxDataViewItem>> groupItems = m_dataModel->getGroupDataViewItems();
-
-        for( wxString& groupName : cfg->expanded_rows )
+        auto pred = [&groupName]( const std::pair<wxString, wxDataViewItem>& item )
         {
-            auto pred =
-                    [&groupName]( const std::pair<wxString, wxDataViewItem>& item )
-                    {
-                        return groupName == item.first;
-                    };
+            return groupName == item.first;
+        };
 
-            auto tableItem = std::ranges::find_if( groupItems, pred );
+        auto tableItem = std::ranges::find_if( groupItems, pred );
 
-            if( tableItem != groupItems.end() )
-                m_netsList->Expand( tableItem->second );
-        }
-
-        m_rowExpanding = false;
+        if( tableItem != groupItems.end() )
+            m_netsList->Expand( tableItem->second );
     }
+
+    m_rowExpanding = false;
 
     // Try to restore the selected rows
     sel.Clear();
@@ -630,14 +623,10 @@ void PCB_NET_INSPECTOR_PANEL::buildNetsList( const bool rebuildColumns )
 }
 
 
-bool PCB_NET_INSPECTOR_PANEL::netFilterMatches( NETINFO_ITEM*                 aNet,
-                                                PANEL_NET_INSPECTOR_SETTINGS* cfg ) const
+bool PCB_NET_INSPECTOR_PANEL::netFilterMatches( NETINFO_ITEM* aNet, const PANEL_NET_INSPECTOR_SETTINGS* cfg ) const
 {
     if( cfg == nullptr )
-    {
-        PROJECT_LOCAL_SETTINGS& localSettings = Pgm().GetSettingsManager().Prj().GetLocalSettings();
-        cfg = &localSettings.m_NetInspectorPanel;
-    }
+        cfg = &settings();
 
     // Never show an unconnected net
     if( aNet->GetNetCode() <= 0 )
@@ -983,18 +972,20 @@ void PCB_NET_INSPECTOR_PANEL::updateDisplayedRowValues( const std::optional<LIST
  * ***************************************************************************************/
 
 
-void PCB_NET_INSPECTOR_PANEL::OnBoardChanged()
+void PCB_NET_INSPECTOR_PANEL::OnBoardChanged( bool aBoardLoaded )
 {
     m_board = m_frame->GetBoard();
 
     if( m_board )
         m_board->AddListener( this );
 
-    m_boardLoaded = true;
+    m_boardLoaded = aBoardLoaded;
     m_boardLoading = true;
 
-    const PROJECT_LOCAL_SETTINGS& localSettings = Pgm().GetSettingsManager().Prj().GetLocalSettings();
-    auto&                   cfg = localSettings.m_NetInspectorPanel;
+    if( !aBoardLoaded )
+        m_fallbackSettings = PANEL_NET_INSPECTOR_SETTINGS();
+
+    const PANEL_NET_INSPECTOR_SETTINGS& cfg = settings();
     // ChangeValue avoids the wxEVT_TEXT that SetValue fires, which doubled buildNetsList() below
     m_searchCtrl->ChangeValue( cfg.filter_text );
 
@@ -1158,10 +1149,59 @@ void PCB_NET_INSPECTOR_PANEL::OnBoardItemsRemoved( BOARD& aBoard, std::vector<BO
 
 void PCB_NET_INSPECTOR_PANEL::OnBoardNetSettingsChanged( BOARD& aBoard )
 {
-    if( !IsShownOnScreen() )
+    if( IsShownOnScreen() )
+        scheduleNetsListRebuild( false );
+}
+
+
+void PCB_NET_INSPECTOR_PANEL::OnBoardRatsnestChanged( BOARD& aBoard )
+{
+    if( IsShownOnScreen() )
+        scheduleNetsListRebuild( false );
+}
+
+
+PANEL_NET_INSPECTOR_SETTINGS& PCB_NET_INSPECTOR_PANEL::settings()
+{
+    // The frame loads a project's settings before its board, so use them only once that board is loaded
+    if( m_boardLoaded )
+        return Pgm().GetSettingsManager().Prj().GetLocalSettings().m_NetInspectorPanel;
+
+    return m_fallbackSettings;
+}
+
+
+const PANEL_NET_INSPECTOR_SETTINGS& PCB_NET_INSPECTOR_PANEL::settings() const
+{
+    if( m_boardLoaded )
+        return Pgm().GetSettingsManager().Prj().GetLocalSettings().m_NetInspectorPanel;
+
+    return m_fallbackSettings;
+}
+
+
+void PCB_NET_INSPECTOR_PANEL::scheduleNetsListRebuild( bool aRebuildColumns )
+{
+    m_rebuildColumnsPending |= aRebuildColumns;
+
+    if( m_rebuildPending )
         return;
 
-    buildNetsList();
+    // One settings change can sync nets several times, so rebuild once after the last
+    m_rebuildPending = true;
+
+    CallAfter(
+            [this]()
+            {
+                bool rebuildColumns = m_rebuildColumnsPending;
+
+                m_rebuildPending = false;
+                m_rebuildColumnsPending = false;
+
+                // Columns follow the stackup, and OnShowPanel() does not rebuild them
+                if( rebuildColumns || IsShownOnScreen() )
+                    buildNetsList( rebuildColumns );
+            } );
 }
 
 
@@ -1371,8 +1411,12 @@ void PCB_NET_INSPECTOR_PANEL::onClearHighlighting()
 {
     m_highlightingNets = true;
 
-    m_frame->GetCanvas()->GetView()->GetPainter()->GetSettings()->SetHighlight( false );
-    m_frame->GetCanvas()->GetView()->UpdateAllLayersColor();
+    RENDER_SETTINGS*    renderSettings = m_frame->GetCanvas()->GetView()->GetPainter()->GetSettings();
+    const bool          wasEnabled = renderSettings->IsHighlightEnabled();
+    const std::set<int> wasNetcodes = renderSettings->GetHighlightNetCodes();
+
+    renderSettings->SetHighlight( false );
+    m_frame->GetCanvas()->GetView()->UpdateNetHighlightColors( wasEnabled, wasNetcodes );
     m_frame->GetCanvas()->Refresh();
 
     m_highlightingNets = false;
@@ -1404,8 +1448,7 @@ void PCB_NET_INSPECTOR_PANEL::OnHeaderContextMenu( wxDataViewEvent& event )
 
 void PCB_NET_INSPECTOR_PANEL::OnConfigButton( wxCommandEvent& event )
 {
-    PROJECT_LOCAL_SETTINGS& localSettings = Pgm().GetSettingsManager().Prj().GetLocalSettings();
-    auto&                   cfg = localSettings.m_NetInspectorPanel;
+    PANEL_NET_INSPECTOR_SETTINGS& cfg = settings();
 
     const LIST_ITEM* selItem = nullptr;
 
@@ -1691,11 +1734,11 @@ void PCB_NET_INSPECTOR_PANEL::generateReport()
     {
         txt += '"';
 
-        if( col.has_units )
+        if( col.unit_type )
         {
-            txt += wxString::Format( _( "%s (%s)" ),
-                                     col.csv_name,
-                                     EDA_UNIT_UTILS::GetLabel( m_frame->GetUserUnits() ) );
+            txt += wxString::Format(
+                    wxS( "%s (%s)" ), col.csv_name,
+                    EDA_UNIT_UTILS::GetLabel( m_frame->GetUnitsFromType( *col.unit_type ), *col.unit_type ) );
         }
         else
         {
@@ -1751,7 +1794,9 @@ void PCB_NET_INSPECTOR_PANEL::highlightSelectedNets()
 
     m_highlightingNets = true;
 
-    RENDER_SETTINGS* renderSettings = m_frame->GetCanvas()->GetView()->GetPainter()->GetSettings();
+    RENDER_SETTINGS*    renderSettings = m_frame->GetCanvas()->GetView()->GetPainter()->GetSettings();
+    const bool          wasEnabled = renderSettings->IsHighlightEnabled();
+    const std::set<int> wasNetcodes = renderSettings->GetHighlightNetCodes();
 
     if( m_netsList->HasSelection() )
     {
@@ -1780,7 +1825,7 @@ void PCB_NET_INSPECTOR_PANEL::highlightSelectedNets()
         renderSettings->SetHighlight( false );
     }
 
-    m_frame->GetCanvas()->GetView()->UpdateAllLayersColor();
+    m_frame->GetCanvas()->GetView()->UpdateNetHighlightColors( wasEnabled, wasNetcodes );
     m_frame->GetCanvas()->Refresh();
 
     m_highlightingNets = false;
@@ -1797,7 +1842,35 @@ void PCB_NET_INSPECTOR_PANEL::OnColumnSorted( wxDataViewEvent& event )
 void PCB_NET_INSPECTOR_PANEL::OnParentSetupChanged()
 {
     // Rebuilt the nets list, and force rebuild of columns in case the stackup has changed
-    buildNetsList( true );
+    scheduleNetsListRebuild( true );
+}
+
+
+void PCB_NET_INSPECTOR_PANEL::OnNetlistUpdated()
+{
+    // Item updates only refresh the nets that items moved to, not the nets they left
+    if( IsShownOnScreen() )
+        scheduleNetsListRebuild( false );
+}
+
+
+void PCB_NET_INSPECTOR_PANEL::onFrameBoardChanging( wxCommandEvent& aEvent )
+{
+    if( m_board )
+        m_board->RemoveListener( this );
+
+    // Settings belong to the outgoing project until OnBoardChanged() takes the next board
+    m_boardLoaded = false;
+    m_dataModel->deleteAllItems();
+    aEvent.Skip();
+}
+
+
+void PCB_NET_INSPECTOR_PANEL::onFrameBoardChanged( wxCommandEvent& aEvent )
+{
+    // Listen from OnBoardChanged(), since the first net sync of a fresh board would queue a second full solve
+    m_board = m_frame->GetBoard();
+    aEvent.Skip();
 }
 
 
@@ -2031,8 +2104,7 @@ void PCB_NET_INSPECTOR_PANEL::onUnitsChanged( wxCommandEvent& event )
 
 void PCB_NET_INSPECTOR_PANEL::SaveSettings()
 {
-    // Don't save settings if a board has not yet been loaded or the panel hasn't been displayed.
-    // Events fire while we set up the panel which overwrite the settings we haven't yet loaded.
+    // Skip while a board loads or before the panel is shown, when setup events would overwrite unloaded settings
     bool displayed = false;
 
     for( unsigned int ii = 0; ii < m_dataModel->columnCount() && !displayed; ++ii )
@@ -2041,11 +2113,10 @@ void PCB_NET_INSPECTOR_PANEL::SaveSettings()
             displayed = true;
     }
 
-    if( !displayed || !m_boardLoaded || m_boardLoading )
+    if( !displayed || m_boardLoading )
         return;
 
-    PROJECT_LOCAL_SETTINGS& localSettings = Pgm().GetSettingsManager().Prj().GetLocalSettings();
-    auto&                   cfg = localSettings.m_NetInspectorPanel;
+    PANEL_NET_INSPECTOR_SETTINGS& cfg = settings();
 
     // User-defined filters / grouping
     cfg.filter_text = m_searchCtrl->GetValue();

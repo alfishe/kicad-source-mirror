@@ -27,6 +27,8 @@
 #include <wx/mstream.h>
 #include <wx/wfstream.h>
 
+#include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -192,13 +194,8 @@ wxString EMBEDDED_FILES::EMBEDDED_FILE::GetLink() const
 
 EMBEDDED_FILES::EMBEDDED_FILE* EMBEDDED_FILES::AddFile( const wxFileName& aName, bool aOverwrite )
 {
-    if( HasFile( aName.GetFullName() ) )
-    {
-        if( !aOverwrite )
-            return m_files[aName.GetFullName()].get();
-
-        m_files.erase( aName.GetFullName() );
-    }
+    if( HasFile( aName.GetFullName() ) && !aOverwrite )
+        return m_files[aName.GetFullName()].get();
 
     wxFFileInputStream file( aName.GetFullPath() );
     wxMemoryBuffer     buffer;
@@ -207,6 +204,9 @@ EMBEDDED_FILES::EMBEDDED_FILE* EMBEDDED_FILES::AddFile( const wxFileName& aName,
         return nullptr;
 
     wxFileOffset length = file.GetLength();
+
+    if( length < 0 )
+        return nullptr;
 
     std::shared_ptr<EMBEDDED_FILE> efile = std::make_shared<EMBEDDED_FILE>();
     efile->name = aName.GetFullName();
@@ -241,9 +241,16 @@ EMBEDDED_FILES::EMBEDDED_FILE* EMBEDDED_FILES::AddFile( const wxFileName& aName,
         file.Read( data, length - total_read );
 
         size_t read = file.LastRead();
+
+        if( read == 0 )
+            break;
+
         data += read;
         total_read += read;
     }
+
+    if( total_read != length )
+        return nullptr;
 
     efile->SetData( std::move( content ) );
 
@@ -252,6 +259,7 @@ EMBEDDED_FILES::EMBEDDED_FILE* EMBEDDED_FILES::AddFile( const wxFileName& aName,
 
     efile->is_valid = true;
 
+    // Swap in only after the new file is complete so a failed read keeps the old one
     EMBEDDED_FILE* result = efile.get();
     m_files[aName.GetFullName()] = std::move( efile );
 
@@ -259,6 +267,28 @@ EMBEDDED_FILES::EMBEDDED_FILE* EMBEDDED_FILES::AddFile( const wxFileName& aName,
         m_fileAddedCallback( result );
 
     return result;
+}
+
+
+EMBEDDED_FILES::EMBEDDED_FILE* EMBEDDED_FILES::AddFont( const wxFileName& aName )
+{
+    std::string hash;
+
+    if( !HasFile( aName.GetFullName() ) && ComputeFileHash( aName, hash ) == RETURN_CODE::OK )
+    {
+        for( const auto& [name, file] : m_files )
+        {
+            if( file->type == EMBEDDED_FILE::FILE_TYPE::FONT && file->data_hash == hash )
+                return file.get();
+        }
+    }
+
+    EMBEDDED_FILE* file = AddFile( aName, false );
+
+    if( file )
+        file->type = EMBEDDED_FILE::FILE_TYPE::FONT;
+
+    return file;
 }
 
 
@@ -334,6 +364,17 @@ void EMBEDDED_FILES::ClearEmbeddedFonts()
 void EMBEDDED_FILES::WriteEmbeddedFiles( OUTPUTFORMATTER& aOut, bool aWriteData ) const
 {
     ssize_t MIME_BASE64_LENGTH = 76;
+
+    // Files without data are skipped, and an empty block would vanish on the next save
+    if( std::all_of( m_files.begin(), m_files.end(),
+                     []( const auto& aEntry )
+                     {
+                         return aEntry.second->compressedEncodedData.empty();
+                     } ) )
+    {
+        return;
+    }
+
     aOut.Print( "(embedded_files " );
 
     for( const auto& [name, entry] : m_files )
@@ -452,6 +493,11 @@ EMBEDDED_FILES::RETURN_CODE decodeContent( const std::string& aEncoded, std::str
     // the modulo 4 padding of the base64 encoding
     compressedSize = wxBase64Decode( compressed, compressedSize, aEncoded );
 
+    if( compressedSize == wxCONV_FAILED )
+    {
+        return EMBEDDED_FILES::RETURN_CODE::OUT_OF_MEMORY;
+    }
+
     unsigned long long estDecompressedSize = ZSTD_getFrameContentSize( compressed, compressedSize );
 
     if( estDecompressedSize > 1e9 ) // Limit to 1GB
@@ -556,25 +602,35 @@ EMBEDDED_FILES::RETURN_CODE EMBEDDED_FILES::ComputeFileHash( const wxFileName& a
     if( !file.IsOk() )
         return RETURN_CODE::FILE_NOT_FOUND;
 
-    wxFileOffset length = file.GetLength();
-    std::vector<char> data( length );
+    const wxFileOffset length = file.GetLength();
 
-    if( !data.data() )
-        return RETURN_CODE::OUT_OF_MEMORY;
+    if( length == wxInvalidOffset )
+        return RETURN_CODE::PERMISSIONS_ERROR;
 
-    char* dataPtr = data.data();
-    wxFileOffset totalRead = 0;
+    // Hashed in pieces, since extraction hashes files on disk that may be far larger than any model
+    std::array<uint8_t, 65536> buffer;
+    MMH3_HASH                  hash( EMBEDDED_FILES::Seed() );
+    wxFileOffset               totalRead = 0;
 
-    while( !file.Eof() && totalRead < length )
+    while( !file.Eof() )
     {
-        file.Read( dataPtr, length - totalRead );
-        size_t bytesRead = file.LastRead();
-        dataPtr += bytesRead;
+        file.Read( buffer.data(), buffer.size() );
+        const size_t bytesRead = file.LastRead();
+
+        // A read error, or a file that changed size since GetLength(), leaves a hash of other bytes
+        if( file.GetFile()->Error() || totalRead + (wxFileOffset) bytesRead > length )
+            return RETURN_CODE::PERMISSIONS_ERROR;
+
+        if( bytesRead == 0 )
+            break;
+
+        hash.addData( buffer.data(), bytesRead );
         totalRead += bytesRead;
     }
 
-    MMH3_HASH hash( EMBEDDED_FILES::Seed() );
-    hash.add( data );
+    if( totalRead != length )
+        return RETURN_CODE::PERMISSIONS_ERROR;
+
     aHash = hash.digest().ToString();
 
     return RETURN_CODE::OK;
@@ -797,11 +853,21 @@ wxFileName EMBEDDED_FILES::GetTemporaryFileName( const wxString& aName ) const
     }
 
     wxFileName inputName( aName );
+    wxString   ext = inputName.GetExt();
+
+    // 3D plugins pick the format of a .gz model from the inner extension
+    if( ext.IsSameAs( wxS( "gz" ), false ) )
+    {
+        wxString innerExt = wxFileName( inputName.GetName() ).GetExt();
+
+        if( innerExt.IsSameAs( wxS( "step" ), false ) || innerExt.IsSameAs( wxS( "stp" ), false ) )
+            ext = innerExt + wxS( "." ) + ext;
+    }
 
     // Store the cache file name using the data hash to allow for shared data between
     // multiple projects using the same files as well as deconflicting files with the same name
     cacheFile.SetName( "kicad_embedded_" + it->second->data_hash );
-    cacheFile.SetExt( inputName.GetExt() );
+    cacheFile.SetExt( ext );
 
     if( cacheFile.FileExists() && cacheFile.IsFileReadable() )
         return cacheFile;

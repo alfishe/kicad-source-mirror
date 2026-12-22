@@ -72,6 +72,9 @@ if( APPLE )
     # Apple, in their infinite wisdom, has decided to mark OpenGL as deprecated.
     # Luckily we can silence warnings about its deprecation.
     add_compile_definitions( GL_SILENCE_DEPRECATION=1 )
+
+    # Per-source LANGUAGE OBJCXX on the Metal backend only takes effect once the language is enabled here.
+    enable_language( OBJCXX )
 endif()
 
 # Create a flag to identify the non-Apple unix systems
@@ -179,6 +182,10 @@ mark_as_advanced( KICAD_USE_CMAKE_FINDPROTOBUF )
 option( KICAD_INSTALL_DEMOS
     "Install KiCad demos and examples (default ON)"
     ON )
+
+option( KICAD_INSTALL_DEV
+    "Install the headers and static runtime an out-of-tree workspace backend builds against (default OFF)"
+    OFF )
 
 option( KICAD_I18N_UNIX_STRICT_PATH
     "Use standard Unix locale lookup path (default OFF)."
@@ -446,7 +453,7 @@ if( CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang" )
         set( CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -g1 -ggdb1" )
     else()
         set( CMAKE_C_FLAGS_DEBUG   "${CMAKE_C_FLAGS_DEBUG} -g3 -ggdb3" )
-        set( CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUGS} -g3 -ggdb3" )
+        set( CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -g3 -ggdb3" )
     endif()
 
     check_cxx_compiler_flag( "-ftrivial-auto-var-init=pattern" COMPILER_SUPPORTS_TRIVIAL_PATTERN_INIT )
@@ -621,6 +628,9 @@ if( MSVC )
     foreach( type EXE SHARED MODULE)
         # /DEBUG: create PDB
         string( APPEND CMAKE_${type}_LINKER_FLAGS " /DEBUG /MANIFEST:NO" )
+        # /PDBPAGESIZE: the default 4 KiB pages cap a PDB at 4 GiB, which an incrementally linked
+        # debug eeschema reaches
+        string( APPEND CMAKE_${type}_LINKER_FLAGS_DEBUG " /PDBPAGESIZE:8192" )
         # /OPT:REF: omit unreferenced code
         string( APPEND CMAKE_${type}_LINKER_FLAGS_RELEASE " /OPT:REF" )
         string( APPEND CMAKE_${type}_LINKER_FLAGS_RELWITHDEBINFO " /OPT:REF" )
@@ -801,6 +811,7 @@ mark_as_advanced( KICAD_BIN
     KICAD_TEMPLATE )
 
 include( Functions )
+include( RHIShaderCompilation )
 
 include( ExternalProject )
 
@@ -854,6 +865,27 @@ find_package( libgit2 1.5 REQUIRED )
 
 # Set include directories for libgit
 include_directories(${LIBGIT2_INCLUDE_DIRS})
+
+# Find SQLite3, required by the database library backend
+find_package( SQLite3 REQUIRED )
+
+# The SDK library of macOS fails to read a write-ahead log database that no program has open, and the only
+# workaround writes to the user's database, so a build must link Homebrew or vcpkg SQLite instead
+if( APPLE )
+    if( SQLite3_LIBRARY MATCHES "^/usr/lib/" OR SQLite3_LIBRARY MATCHES "\\.sdk/" OR SQLite3_LIBRARY MATCHES "/SDKs/" )
+        message( FATAL_ERROR "SQLite3 was found in the macOS SDK (${SQLite3_LIBRARY}), which cannot read WAL "
+                             "databases KiCad promises to read.  Set SQLite3_ROOT to a Homebrew or vcpkg SQLite, for "
+                             "example -DSQLite3_ROOT=/opt/homebrew/opt/sqlite, and remove SQLite3_LIBRARY and "
+                             "SQLite3_INCLUDE_DIR from the CMake cache if it already found the SDK copy." )
+    endif()
+endif()
+
+# Newer CMake renames the imported target and deprecates the old name
+if( TARGET SQLite3::SQLite3 )
+    set( KICAD_SQLITE3_TARGET SQLite3::SQLite3 )
+else()
+    set( KICAD_SQLITE3_TARGET SQLite::SQLite3 )
+endif()
 
 #
 # Find Boost headers and libraries, required.
@@ -1143,12 +1175,6 @@ add_subdirectory( doxygen )
 configure_file( ${PROJECT_SOURCE_DIR}/cmake/config.h.cmake
     ${CMAKE_BINARY_DIR}/config.h )
 
-# Generate the shared S-expression file-format version header for standalone tools
-# (bitmap2component) that cannot link pcbnew/eeschema. The values are extracted from the
-# authoritative ledgers so they can never drift.
-include( ${KICAD_CMAKE_MODULE_PATH}/WriteSexprVersionHeader.cmake )
-
-
 #================================================
 # "make uninstall" rules
 #================================================
@@ -1182,21 +1208,31 @@ endif()
 
 # Binaries ( CMake targets )
 add_subdirectory( api )
+add_subdirectory( mdw/proto )
 add_subdirectory( resources )
 add_subdirectory( thirdparty )
 add_subdirectory( libs )
+add_subdirectory( mdw/runtime )
 add_subdirectory( common )
 add_subdirectory( 3d-viewer )
 add_subdirectory( eeschema )
 add_subdirectory( gerbview )
 add_subdirectory( pcbnew )
 add_subdirectory( pagelayout_editor )
-add_subdirectory( bitmap2component )
 add_subdirectory( pcb_calculator )
 add_subdirectory( plugins )             # 3D plugins must be built before kicad
 add_subdirectory( cvpcb )               # must be after pcbnew
 add_subdirectory( kicad )               # should follow pcbnew, eeschema, api
 add_subdirectory( kicadopenapi/bridge ) # kicad-mcp-bridge, placed next to kicad-cli
+
+# Install rules run in order (CMP0082), and the macOS install under kicad/ empties <prefix>/lib when Sentry is on
+if( KICAD_INSTALL_DEV )
+    install( TARGETS mdw_runtime
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        COMPONENT dev
+        )
+endif()
+
 add_subdirectory( tools )
 add_subdirectory( utils )
 

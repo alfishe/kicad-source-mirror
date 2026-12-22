@@ -455,7 +455,8 @@ ASCH_ARC::ASCH_ARC( const std::map<wxString, wxString>& aProps ) :
         ASCH_FILL_INTERFACE( aProps )
 {
     m_IsElliptical = ReadRecord( aProps ) == ALTIUM_SCH_RECORD::ELLIPTICAL_ARC;
-    wxASSERT( ReadRecord( aProps ) == ALTIUM_SCH_RECORD::ARC || m_IsElliptical );
+    wxASSERT( ReadRecord( aProps ) == ALTIUM_SCH_RECORD::ARC || ReadRecord( aProps ) == ALTIUM_SCH_RECORD::PIECHART
+              || m_IsElliptical );
 
     m_Center = VECTOR2I( ReadKiCadUnitFrac( aProps, "LOCATION.X" ),
                          -ReadKiCadUnitFrac( aProps, "LOCATION.Y" ) );
@@ -982,6 +983,19 @@ ASCH_PARAMETER::ASCH_PARAMETER( const std::map<wxString, wxString>& aProps ) :
     isShowName = ALTIUM_PROPS_UTILS::ReadBool( aProps, "SHOWNAME", false );
 
     fontId = ALTIUM_PROPS_UTILS::ReadInt( aProps, "FONTID", 0 );
+}
+
+
+ASCH_PARAMETER_SET::ASCH_PARAMETER_SET( const std::map<wxString, wxString>& aProps ) :
+        ASCH_OWNER_INTERFACE( aProps )
+{
+    wxASSERT( ReadRecord( aProps ) == ALTIUM_SCH_RECORD::PARAMETER_SET );
+
+    location = VECTOR2I( ReadKiCadUnitFrac( aProps, "LOCATION.X" ), -ReadKiCadUnitFrac( aProps, "LOCATION.Y" ) );
+
+    orientation = ReadEnum<ASCH_RECORD_ORIENTATION>( aProps, "ORIENTATION", 0, 3, ASCH_RECORD_ORIENTATION::RIGHTWARDS );
+
+    name = ALTIUM_PROPS_UTILS::ReadString( aProps, "NAME", "" );
 }
 
 

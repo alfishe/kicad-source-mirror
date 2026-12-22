@@ -25,8 +25,10 @@
 #include <set>
 
 #include <eeschema_helpers.h>
+#include <json_common.h>
 #include <lib_fields_data_model.h>
 #include <lib_symbol.h>
+#include <symbol_editor/symbol_editor_settings.h>
 #include <symbol_fields_data_model.h>
 #include <locale_io.h>
 #include <richio.h>
@@ -548,7 +550,7 @@ BOOST_FIXTURE_TEST_CASE( RenamingAndDeletingVariantsRetargetsPendingEdits, ISSUE
     model->SetCurrentVariant( wxS( "A" ) );
     model->SetValue( m_row, m_col, wxS( "A staged" ) );
     model->RenameStoredVariant( wxS( "A" ), wxS( "Renamed" ) );
-    m_schematic->RenameVariant( wxS( "A" ), wxS( "Renamed" ) );
+    m_schematic->RenameVariant( wxS( "A" ), wxS( "Renamed" ), nullptr );
     BOOST_CHECK_EQUAL( model->GetCurrentVariant(), wxS( "Renamed" ) );
     BOOST_CHECK_EQUAL( model->GetValue( m_row, m_col ), wxS( "A staged" ) );
 
@@ -556,7 +558,7 @@ BOOST_FIXTURE_TEST_CASE( RenamingAndDeletingVariantsRetargetsPendingEdits, ISSUE
     model->SetCurrentVariant( wxS( "Deleted" ) );
     model->SetValue( m_row, m_col, wxS( "discarded" ) );
     model->DeleteStoredVariant( wxS( "Deleted" ) );
-    m_schematic->DeleteVariant( wxS( "Deleted" ) );
+    m_schematic->DeleteVariant( wxS( "Deleted" ), nullptr );
     model->SetCurrentVariant( wxS( "Renamed" ) );
     Apply( *model );
 
@@ -768,6 +770,22 @@ BOOST_AUTO_TEST_CASE( DerivedFieldsDisplayPendingInheritanceWithoutCreatingOverr
     childOnlyModel.RebuildRows();
     BOOST_CHECK_EQUAL( childOnlyModel.GetResolvedValue( 0, 0 ), wxS( "new parent keywords" ) );
 
+    model.SetFilterScope( BOM_FILTER_SCOPE::ALL );
+    model.SetFilter( wxS( "*parent keywords*" ) );
+    model.RebuildRows();
+    BOOST_REQUIRE_EQUAL( model.GetNumberRows(), 3 );
+
+    model.SetGroupingEnabled( true );
+    model.SetGroupColumn( 1, true );
+    model.RebuildRows();
+    BOOST_REQUIRE_EQUAL( model.GetNumberRows(), 1 );
+    BOOST_CHECK_EQUAL( model.GetRowReferences( 0 ).size(), 3 );
+
+    model.SetGroupingEnabled( false );
+    model.SetFilterScope( BOM_FILTER_SCOPE::REFERENCE );
+    model.SetFilter( wxEmptyString );
+    model.RebuildRows();
+
     // A grouped cell containing a root must not offer to clear its value.
     model.SetValue( childRow, 1, wxS( "new parent keywords" ) );
     model.SetValue( grandchildRow, 1, wxS( "new parent keywords" ) );
@@ -805,6 +823,15 @@ BOOST_AUTO_TEST_CASE( MixedVariablesResolveStagedFieldsAndLiveFallbacks )
 }
 
 
+BOOST_AUTO_TEST_CASE( EscapedExpressionsRemainLiteralInDisplayAndExport )
+{
+    m_model.SetValue( 0, 3, wxS( "Literal \\@{1+2}, evaluated @{1+2}" ) );
+    const wxString expected = wxS( "Literal @{1+2}, evaluated 3" );
+    BOOST_CHECK_EQUAL( m_model.GetResolvedValue( 0, 3 ), expected );
+    BOOST_CHECK( m_model.Export( BOM_FMT_PRESET() ).Contains( expected ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( StagedVariableCyclesRemainBounded )
 {
     m_model.SetValue( 0, 1, wxS( "${PartNumber}" ) );
@@ -818,3 +845,72 @@ BOOST_AUTO_TEST_CASE( StagedVariableCyclesRemainBounded )
 
 
 BOOST_AUTO_TEST_SUITE_END()
+
+
+BOOST_AUTO_TEST_CASE( MigrateSymbolLibraryFieldWidthsFrom10 )
+{
+    SYMBOL_EDITOR_SETTINGS settings;
+    settings.Set<int>( "meta.version", 1 );
+    settings.Set<int>( "lib_field_editor.field_widths.Keywords", 312 );
+    settings.Set<int>( "lib_field_editor.field_widths.Power", 148 );
+    settings.Set<int>( "lib_field_editor.field_widths.Manufacturer", 200 );
+
+    BOOST_REQUIRE( settings.Migrate() );
+    settings.Load();
+
+    const auto& widths = settings.m_LibFieldEditor.field_widths;
+    BOOST_REQUIRE_EQUAL( widths.size(), 3 );
+    BOOST_CHECK_EQUAL( widths.at( "${SYMBOL_KEYWORDS}" ), 312 );
+    BOOST_CHECK_EQUAL( widths.at( "${SYMBOL_IS_POWER}" ), 148 );
+    BOOST_CHECK_EQUAL( widths.at( "Manufacturer" ), 200 );
+}
+
+
+BOOST_AUTO_TEST_CASE( MigrateSymbolLibraryFieldPresets )
+{
+    SYMBOL_EDITOR_SETTINGS settings;
+    settings.Load();
+
+    BOM_PRESET legacy = BOM_PRESET::DefaultEditing();
+    legacy.name = "Legacy";
+    legacy.fieldsOrdered = { { "Keywords", "Tags", true, true },
+                             { "Power", "Power", false, false },
+                             { "LocalPower", "Local", true, false },
+                             { "Symbol Name", "Name", true, false } };
+    legacy.sortField = "Keywords";
+
+    BOM_PRESET current = legacy;
+    current.name = "Current";
+    current.filterScope = BOM_FILTER_SCOPE::VISIBLE;
+    current.fieldsOrdered.push_back( { "${SYMBOL_KEYWORDS}", "Symbol keywords", true, false } );
+
+    settings.m_LibFieldEditorBom.m_BomSettings = legacy;
+    settings.m_LibFieldEditorBom.m_BomPresets = { legacy, current };
+    settings.Store();
+    settings.Set<int>( "meta.version", 1 );
+    settings.At( "lib_field_editor.bom_settings" ).erase( "filter_scope" );
+    BOOST_REQUIRE( settings.Migrate() );
+    BOOST_CHECK( !settings.At( "lib_field_editor.bom_settings" ).contains( "filter_scope" ) );
+    settings.Load();
+
+    const BOM_PRESET& migrated = settings.m_LibFieldEditorBom.m_BomSettings;
+    BOOST_REQUIRE_EQUAL( migrated.fieldsOrdered.size(), 4 );
+    BOOST_CHECK_EQUAL( migrated.fieldsOrdered[0].name, "${SYMBOL_KEYWORDS}" );
+    BOOST_CHECK_EQUAL( migrated.fieldsOrdered[0].label, "Tags" );
+    BOOST_CHECK( migrated.fieldsOrdered[0].groupBy );
+    BOOST_CHECK_EQUAL( migrated.fieldsOrdered[1].name, "${SYMBOL_IS_POWER}" );
+    BOOST_CHECK_EQUAL( migrated.fieldsOrdered[2].name, "${SYMBOL_IS_LOCAL_POWER}" );
+    BOOST_CHECK_EQUAL( migrated.fieldsOrdered[3].name, "${SYMBOL_NAME}" );
+    BOOST_CHECK_EQUAL( migrated.sortField, "${SYMBOL_KEYWORDS}" );
+    BOOST_CHECK( migrated.filterScope == BOM_FILTER_SCOPE::REFERENCE );
+
+    BOOST_REQUIRE_EQUAL( settings.m_LibFieldEditorBom.m_BomPresets.size(), 2 );
+    const BOM_PRESET& legacyPreset = settings.m_LibFieldEditorBom.m_BomPresets.front();
+    BOOST_CHECK_EQUAL( legacyPreset.fieldsOrdered.front().name, "${SYMBOL_KEYWORDS}" );
+    BOOST_CHECK_EQUAL( legacyPreset.sortField, "${SYMBOL_KEYWORDS}" );
+
+    const BOM_PRESET& userPreset = settings.m_LibFieldEditorBom.m_BomPresets.back();
+    BOOST_CHECK_EQUAL( userPreset.sortField, "Keywords" );
+    BOOST_CHECK_EQUAL( userPreset.fieldsOrdered.front().name, "Keywords" );
+    BOOST_CHECK( userPreset.filterScope == BOM_FILTER_SCOPE::VISIBLE );
+}

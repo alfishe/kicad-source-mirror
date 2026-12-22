@@ -30,17 +30,20 @@ class SCH_BASE_FRAME;
 class DIALOG_SHIM;
 class EMBEDDED_FILES;
 class SCH_LABEL_BASE;
+class SCH_SHEET;
 
 
 wxString BuildFootprintChooserSymbolNetlist( const LIB_SYMBOL* aSymbol );
 wxString BuildFootprintChooserSymbolNetlist( const std::vector<LIB_SYMBOL*>& aSymbols );
 
 
+std::vector<SCH_FIELD> GetSheetFieldsForEditing( const SCH_SHEET& aSheet );
+
+
 class FIELDS_GRID_TRICKS : public GRID_TRICKS
 {
 public:
-    FIELDS_GRID_TRICKS( WX_GRID* aGrid, DIALOG_SHIM* aDialog,
-                        std::vector<EMBEDDED_FILES*> aFilesStack,
+    FIELDS_GRID_TRICKS( WX_GRID* aGrid, DIALOG_SHIM* aDialog, std::vector<EMBEDDED_FILES*> aFilesStack,
                         std::function<void( wxCommandEvent& )> aAddHandler ) :
         GRID_TRICKS( aGrid, std::move( aAddHandler ) ),
         m_dlg( aDialog ),
@@ -89,13 +92,13 @@ class FIELDS_GRID_TABLE : public WX_GRID_TABLE_BASE, public std::vector<SCH_FIEL
 {
 public:
     FIELDS_GRID_TABLE( DIALOG_SHIM* aDialog, SCH_BASE_FRAME* aFrame, WX_GRID* aGrid,
-                       LIB_SYMBOL* aSymbol, std::vector<EMBEDDED_FILES*> aFilesStack );
+                       LIB_SYMBOL* aSymbol, std::vector<EMBEDDED_FILES*>& aFilesStack );
     FIELDS_GRID_TABLE( DIALOG_SHIM* aDialog, SCH_EDIT_FRAME* aFrame, WX_GRID* aGrid,
-                       SCH_SYMBOL* aSymbol, std::vector<EMBEDDED_FILES*> aFilesStack );
+                       SCH_SYMBOL* aSymbol, LIB_SYMBOL* aPart, std::vector<EMBEDDED_FILES*>& aFilesStack );
     FIELDS_GRID_TABLE( DIALOG_SHIM* aDialog, SCH_EDIT_FRAME* aFrame, WX_GRID* aGrid,
-                       SCH_SHEET* aSheet );
+                       SCH_SHEET* aSheet, std::vector<EMBEDDED_FILES*>& aFilesStack );
     FIELDS_GRID_TABLE( DIALOG_SHIM* aDialog, SCH_EDIT_FRAME* aFrame, WX_GRID* aGrid,
-                       SCH_LABEL_BASE* aLabel );
+                       SCH_LABEL_BASE* aLabel, std::vector<EMBEDDED_FILES*>& aFilesStack );
     ~FIELDS_GRID_TABLE() override;
 
     int GetNumberRows() override { return getVisibleRowCount(); }
@@ -159,8 +162,6 @@ public:
 
     void DetachFields();
 
-    const std::vector<EMBEDDED_FILES*>& GetEmbeddedFilesStack() const { return m_filesStack; }
-
 protected:
     void initGrid( WX_GRID* aGrid );
 
@@ -174,18 +175,13 @@ protected:
     SCH_FIELD& getField( int aRow );
 
 private:
-    SCH_BASE_FRAME*              m_frame;
-    DIALOG_SHIM*                 m_dialog;
-    KICAD_T                      m_parentType;
-
-    // Owns a private copy of the schematic symbol's library part when the source is a unique_ptr
-    // that the still-live schematic could free while this quasi-modal dialog is open.  Null for
-    // the symbol-editor path, where m_part points at an externally-owned working symbol.
-    std::unique_ptr<LIB_SYMBOL>  m_ownedPart;
-    LIB_SYMBOL*                  m_part;
-    std::vector<EMBEDDED_FILES*> m_filesStack;
-    wxString                     m_symbolNetlist;
-    wxString                     m_curdir;
+    SCH_BASE_FRAME*               m_frame;
+    DIALOG_SHIM*                  m_dialog;
+    KICAD_T                       m_parentType;
+    LIB_SYMBOL*                   m_part;
+    std::vector<EMBEDDED_FILES*>& m_filesStack;
+    wxString                      m_symbolNetlist;
+    wxString                      m_curdir;
 
     FIELD_VALIDATOR   m_fieldNameValidator;
     FIELD_VALIDATOR   m_referenceValidator;

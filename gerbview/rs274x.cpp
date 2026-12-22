@@ -107,6 +107,8 @@ enum RS274X_PARAMETERS {
 
     LOAD_POLARITY  = CODE( 'L', 'P' ),          //LPC or LPD. Default: Dark (LPD)
     LOAD_NAME      = CODE( 'L', 'N' ),          // Deprecated: equivalent to G04
+    TO_SKIP        = CODE( 'I', 'C' )           // sometimes in oldfiles %ICAS*% is found and
+                                                // is illegal. Just skip it
 };
 
 
@@ -680,6 +682,22 @@ bool GERBER_FILE_IMAGE::ExecuteRS274XCommand( int aCommand, char* aBuff,
 
         break;
 
+    case TO_SKIP:
+        // %ICAS*% is sometimes found in old files. It is illegal and has no meaning. Just skip it
+        if( strncasecmp( aText, "AS*", 3 ) == 0 )        // "IC" is aleady read
+        {
+            #if 0       // I am not sure this warning must be shown
+            AddMessageToList( _( "ICAS Gerber command found but is illegal. Skip it" ) );
+            #endif
+
+            while( *aText && *aText != '*' )
+                aText++;    // Skip text
+        }
+        else
+            ok = false;
+
+        break;
+
     case IMAGE_POLARITY:
         // Note: these commands IPPOS and IPNEG are deprecated since 2012.
         if( strncasecmp( aText, "NEG", 3 ) == 0 )
@@ -710,7 +728,9 @@ bool GERBER_FILE_IMAGE::ExecuteRS274XCommand( int aCommand, char* aBuff,
     case AP_MACRO:  // lines like %AMMYMACRO*
                     // 5,1,8,0,0,1.08239X$1,22.5*
                     // %
-        /*ok = */ReadApertureMacro( aBuff, aBuffSize, aText, m_Current_File );
+        // A malformed macro is reported and skipped. Only a macro cut off at the end of the file
+        // stops the command, through GetEndOfBlock below.
+        ReadApertureMacro( aBuff, aBuffSize, aText, m_Current_File );
         break;
 
     case AP_DEFINITION:
@@ -941,6 +961,11 @@ bool GERBER_FILE_IMAGE::ExecuteRS274XCommand( int aCommand, char* aBuff,
 
 bool GERBER_FILE_IMAGE::GetEndOfBlock( char* aBuff, unsigned int aBuffSize, char*& aText, FILE* gerber_file )
 {
+    // aText is null at end of file, even if syntactically invalid.
+    // For example, in the aperture-macro reader when the macro is truncated.
+    if( aText == nullptr )
+        return false;
+
     for( ; ; )
     {
         while( (aText < aBuff + aBuffSize) && *aText )

@@ -23,6 +23,7 @@
 #define __PNS_KICAD_IFACE_H
 
 #include <map>
+#include <set>
 #include <unordered_set>
 #include <unordered_map>
 #include <vector>
@@ -31,9 +32,11 @@
 
 class PNS_PCBNEW_RULE_RESOLVER;
 class PNS_PCBNEW_DEBUG_DECORATOR;
+class ROUTER_PREVIEW_ITEM;
 
 class BOARD;
 class BOARD_COMMIT;
+class BOARD_CONNECTED_ITEM;
 class PCB_TEXT;
 class PCB_DISPLAY_OPTIONS;
 class PCB_TOOL_BASE;
@@ -80,8 +83,8 @@ public:
     void UpdateItem( PNS::ITEM* aItem ) override;
     void RemoveItem( PNS::ITEM* aItem ) override;
     void Commit() override {}
-    bool ImportSizes( PNS::SIZES_SETTINGS& aSizes, PNS::ITEM* aStartItem, PNS::NET_HANDLE aNet,
-                      VECTOR2D aStartPosition ) override;
+    bool ImportSizes( PNS::SIZES_SETTINGS& aSizes, PNS::ITEM* aStartItem, int aLayer,
+                      PNS::NET_HANDLE aNet, VECTOR2D aStartPosition ) override;
     int StackupHeight( int aFirstLayer, int aSecondLayer ) const override;
 
     int GetNetCode( PNS::NET_HANDLE aNet ) const override { return -1; }
@@ -108,13 +111,17 @@ public:
     long long GetNetBoardLength( PNS::NET_HANDLE aNet ) const override;
     void RemoveBoardConnected( const std::vector<const PNS::ITEM*>& aJoined,
                                std::set<PNS::ITEM*>& aItems ) const override;
-
-    void SetStartLayerFromPCBNew( PCB_LAYER_ID aLayer );
-    void SetStartLayerFromPNS( int aLayer ) { m_startLayer = aLayer; }
+    bool TouchesCopperZone( const PNS::ITEM* aItem ) const override;
 
     PNS_LAYER_RANGE SetLayersFromPCBNew( PCB_LAYER_ID aStartLayer, PCB_LAYER_ID aEndLayer );
 
     virtual PNS::NODE* GetWorld() const override { return m_world; };
+
+    /**
+     * @return true if the board has not changed since the world was synced from it, apart from
+     *         router commits the world already holds.
+     */
+    bool IsWorldInSync() const;
 
     BOARD* GetBoard() const { return m_board; }
 
@@ -135,6 +142,8 @@ public:
     std::vector<LENGTH_DELAY_CALCULATION_ITEM> GetLengthDelayCalculationItems( const PNS::ITEM_SET& aLine,
                                                                                const NETCLASS*      aNetClass ) const;
 
+    void ResyncObstacles( PNS::NODE* aWorld, BOARD_ITEM* aItem );
+
 protected:
     PNS_PCBNEW_RULE_RESOLVER* m_ruleResolver;
     PNS::DEBUG_DECORATOR* m_debugDecorator;
@@ -152,15 +161,26 @@ protected:
     virtual void reportMalformedZone( ZONE* aZone );
 
     bool syncBarcode( PNS::NODE* aWorld, PCB_BARCODE* aBarcode );
-    bool inheritTrackWidthAndDpGap( PNS::ITEM* aItem, const VECTOR2I& aStartPosition, int* aInheritedWidth, int *aInheritedGap );
+    bool inheritTrackWidthAndDpGap( PNS::ITEM* aItem, const VECTOR2I& aStartPosition, int aLayer,
+                                    int* aInheritedWidth, int* aInheritedGap );
     std::vector<LENGTH_DELAY_CALCULATION_ITEM> getLengthDelayCalculationItems( const PNS::ITEM_SET& aLine,
                                                                                const NETCLASS*      aNetClass ) const;
 
 protected:
     PNS::NODE* m_world;
     BOARD*     m_board;
-    int        m_startLayer; // The starting layer, in PNS layer coordinates
     std::map<int, int> m_explicitDiffPairs;
+    int        m_syncedTimeStamp = -1;
+
+private:
+    /// @brief A rule resolver for the board as it is now, in place of the one before
+    void createRuleResolver();
+
+    const std::vector<BOARD_CONNECTED_ITEM*>& boardConnectedItems( BOARD_CONNECTED_ITEM* aItem ) const;
+
+    // The leading ratline asks on every mouse move while the board itself does not change
+    mutable std::unordered_map<const BOARD_ITEM*, std::vector<BOARD_CONNECTED_ITEM*>> m_boardConnectedCache;
+    mutable int                                                                     m_boardConnectedStamp = 0;
 };
 
 class PNS_KICAD_IFACE : public PNS_KICAD_IFACE_BASE
@@ -195,11 +215,21 @@ public:
 
     void SetCommitFlags( int aCommitFlags ) { m_commitFlags = aCommitFlags; }
 
+    /// Pads that move on their own. A moved pad otherwise carries its footprint.
+    void SetIndependentPads( const std::set<PAD*>& aPads ) { m_independentPads = aPads; }
+
 protected:
     void reportMalformedZone( ZONE* aZone ) override;
 
     BOARD_CONNECTED_ITEM* createBoardItem( PNS::ITEM* aItem );
-    void                  modifyBoardItem( PNS::ITEM* aItem );
+    void                  modifyBoardItem( PNS::ITEM* aItem, BOARD_COMMIT& aCommit );
+
+    void clearPreviewItems();
+
+    /**
+     * Add a preview item to the view and take ownership of it.
+     */
+    void addPreviewItem( ROUTER_PREVIEW_ITEM* aItem );
 
     struct OFFSET
     {
@@ -207,11 +237,16 @@ protected:
     };
 
     std::map<PAD*, OFFSET>          m_fpOffsets;
+    std::set<PAD*>                  m_independentPads;
     KIGFX::VIEW*                    m_view;
-    KIGFX::VIEW_GROUP*              m_previewItems;
+
+    /** Each preview item is in the view directly so it draws at its own layer's place */
+    std::vector<ROUTER_PREVIEW_ITEM*> m_previewItems;
+
     std::unordered_set<BOARD_ITEM*> m_hiddenItems;
 
     std::unordered_map<BOARD_ITEM*, EDA_GROUP*>               m_itemGroups;
+    std::unordered_set<BOARD_ITEM*>                           m_removedItems;
     std::unordered_map<BOARD_ITEM*, std::vector<BOARD_ITEM*>> m_replacementMap;
 
     PCB_TOOL_BASE*                  m_tool;

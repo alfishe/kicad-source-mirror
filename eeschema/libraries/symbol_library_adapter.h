@@ -79,9 +79,10 @@ public:
 
     std::vector<SUB_LIBRARY> GetSubLibraries( const wxString& aNickname ) const;
 
-    bool SupportsConfigurationDialog( const wxString& aNickname ) const override;
+    bool SupportsConfigurationDialog( const LIBRARY_TABLE_ROW& aRow ) const override;
 
-    int ShowConfigurationDialog( const wxString& aNickname, wxWindow* aParent ) const override;
+    int ShowConfigurationDialog( const LIBRARY_TABLE_ROW& aRow, LIBRARY_TABLE_SCOPE aScope,
+                                 wxWindow* aParent ) override;
 
     enum class SYMBOL_TYPE
     {
@@ -113,6 +114,10 @@ public:
     {
         return LoadSymbol( aLibId.GetLibNickname(), aLibId.GetLibItemName() );
     }
+
+    /// True when the loaded library @a aNickname holds @a aName, read from the library itself rather than from an
+    /// editor's buffer. A library that cannot be read holds nothing.
+    bool SymbolExists( const wxString& aNickname, const wxString& aName );
 
     /**
      * The set of return values from SaveSymbol() below.

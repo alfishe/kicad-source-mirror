@@ -1072,16 +1072,12 @@ void PCB_IO_KICAD_LEGACY::loadSETUP()
         }
         else if( TESTLINE( "PadSize" ) )
         {
-            BIU x = biuParse( line + SZ( "PadSize" ), &data );
-            BIU y = biuParse( data );
-
-            bds.m_Pad_Master->SetPadstackMode( PADSTACK::MODE::NORMAL );
-            bds.m_Pad_Master->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( x, y ) );
+            biuParse( line + SZ( "PadSize" ), &data ); // x
+            biuParse( data );                          // y
         }
         else if( TESTLINE( "PadDrill" ) )
         {
-            BIU tmp = biuParse( line + SZ( "PadDrill" ) );
-            bds.m_Pad_Master->SetDrillSize( VECTOR2I( tmp, tmp ) );
+            biuParse( line + SZ( "PadDrill" ) ); // drill size
         }
         else if( TESTLINE( "Pad2MaskClearance" ) )
         {
@@ -1150,24 +1146,23 @@ void PCB_IO_KICAD_LEGACY::loadSETUP()
      * Sort lists by by increasing value and remove duplicates
      * (the first value is not tested, because it is the netclass value)
      */
-    BOARD_DESIGN_SETTINGS& designSettings = m_board->GetDesignSettings();
-    sort( designSettings.m_ViasDimensionsList.begin() + 1, designSettings.m_ViasDimensionsList.end() );
-    sort( designSettings.m_TrackWidthList.begin() + 1, designSettings.m_TrackWidthList.end() );
+    sort( bds.m_ViasDimensionsList.begin() + 1, bds.m_ViasDimensionsList.end() );
+    sort( bds.m_TrackWidthList.begin() + 1, bds.m_TrackWidthList.end() );
 
-    for( int ii = 1; ii < (int) designSettings.m_ViasDimensionsList.size() - 1; ii++ )
+    for( int ii = 1; ii < (int) bds.m_ViasDimensionsList.size() - 1; ii++ )
     {
-        if( designSettings.m_ViasDimensionsList[ii] == designSettings.m_ViasDimensionsList[ii + 1] )
+        if( bds.m_ViasDimensionsList[ii] == bds.m_ViasDimensionsList[ii + 1] )
         {
-            designSettings.m_ViasDimensionsList.erase( designSettings.m_ViasDimensionsList.begin() + ii );
+            bds.m_ViasDimensionsList.erase( bds.m_ViasDimensionsList.begin() + ii );
             ii--;
         }
     }
 
-    for( int ii = 1; ii < (int) designSettings.m_TrackWidthList.size() - 1; ii++ )
+    for( int ii = 1; ii < (int) bds.m_TrackWidthList.size() - 1; ii++ )
     {
-        if( designSettings.m_TrackWidthList[ii] == designSettings.m_TrackWidthList[ii + 1] )
+        if( bds.m_TrackWidthList[ii] == bds.m_TrackWidthList[ii + 1] )
         {
-            designSettings.m_TrackWidthList.erase( designSettings.m_TrackWidthList.begin() + ii );
+            bds.m_TrackWidthList.erase( bds.m_TrackWidthList.begin() + ii );
             ii--;
         }
     }
@@ -1548,21 +1543,24 @@ void PCB_IO_KICAD_LEGACY::loadPAD( FOOTPRINT* aFootprint )
         else if( TESTLINE( ".ZoneConnection" ) )
         {
             int tmp = intParse( line + SZ( ".ZoneConnection" ) );
-            pad->SetLocalZoneConnection( (ZONE_CONNECTION) tmp );
+            // Legacy format pre-dates complex padstacks
+            pad->SetLocalZoneConnection( PADSTACK::ALL_LAYERS, (ZONE_CONNECTION) tmp );
         }
         else if( TESTLINE( ".ThermalWidth" ) )
         {
             BIU tmp = biuParse( line + SZ( ".ThermalWidth" ) );
-            pad->SetLocalThermalSpokeWidthOverride( tmp );
+            // Legacy format pre-dates complex padstacks
+            pad->SetLocalThermalSpokeWidthOverride( PADSTACK::ALL_LAYERS, tmp );
         }
         else if( TESTLINE( ".ThermalGap" ) )
         {
             BIU tmp = biuParse( line + SZ( ".ThermalGap" ) );
-            pad->SetLocalThermalGapOverride( tmp );
+            // Legacy format pre-dates complex padstacks
+            pad->SetLocalThermalGapOverride( PADSTACK::ALL_LAYERS, tmp );
         }
         else if( TESTLINE( "$EndPAD" ) )
         {
-            if( pad->GetSizeX() > 0 && pad->GetSizeY() > 0 )
+            if( pad->GetSize( PADSTACK::ALL_LAYERS ).x > 0 && pad->GetSize( PADSTACK::ALL_LAYERS ).y > 0 )
             {
                 aFootprint->Add( pad.release() );
             }
@@ -2031,20 +2029,17 @@ void PCB_IO_KICAD_LEGACY::loadNETINFO_ITEM()
             // if it is not the net 0, or if the net 0 does not exists.
             if( net && ( net->GetNetCode() > 0 || m_board->FindNet( 0 ) == nullptr ) )
             {
-                m_board->Add( net );
+                NETINFO_ITEM* boardNet = m_board->FindOrAddNet( net->GetNetname(), net->GetNetCode() );
 
                 // Be sure we have room to store the net in m_netCodes
                 if( (int)m_netCodes.size() <= netCode )
                     m_netCodes.resize( netCode+1 );
 
-                m_netCodes[netCode] = net->GetNetCode();
-                net = nullptr;
+                m_netCodes[netCode] = boardNet->GetNetCode();
             }
-            else
-            {
-                delete net;
-                net = nullptr;     // Avoid double deletion.
-            }
+
+            delete net;
+            net = nullptr;     // Avoid double deletion.
 
             return;     // preferred exit
         }
@@ -2359,8 +2354,7 @@ void PCB_IO_KICAD_LEGACY::loadNETCLASS()
             ReadDelimitedText( buf, line + SZ( "AddNet" ), sizeof(buf) );
             netname = ConvertToNewOverbarNotation( From_UTF8( buf ) );
 
-            m_board->GetDesignSettings().m_NetSettings->SetNetclassPatternAssignment(
-                    netname, nc->GetName() );
+            m_board->GetDesignSettings().m_NetSettings->SetNetclassPatternAssignment( netname, nc->GetName() );
         }
         else if( TESTLINE( "Clearance" ) )
         {
@@ -3025,8 +3019,7 @@ struct LP_CACHE
 
     PCB_IO_KICAD_LEGACY*  m_owner;            // my owner, I need its PCB_IO_KICAD_LEGACY::loadFOOTPRINT()
     wxString        m_lib_path;
-    FOOTPRINT_MAP   m_footprints;       // map or tuple of footprint_name vs. FOOTPRINT*
-    bool            m_writable;
+    FOOTPRINT_MAP         m_footprints; // map or tuple of footprint_name vs. FOOTPRINT*
 
     bool            m_cache_dirty;      // Stored separately because it's expensive to check
                                         // m_cache_timestamp against all the files.
@@ -3036,11 +3029,10 @@ struct LP_CACHE
 
 
 LP_CACHE::LP_CACHE( PCB_IO_KICAD_LEGACY* aOwner, const wxString& aLibraryPath ) :
-    m_owner( aOwner ),
-    m_lib_path( aLibraryPath ),
-    m_writable( true ),
-    m_cache_dirty( true ),
-    m_cache_timestamp( 0 )
+        m_owner( aOwner ),
+        m_lib_path( aLibraryPath ),
+        m_cache_dirty( true ),
+        m_cache_timestamp( 0 )
 {
 }
 
@@ -3316,16 +3308,6 @@ bool PCB_IO_KICAD_LEGACY::DeleteLibrary( const wxString& aLibraryPath,
     }
 
     return true;
-}
-
-
-bool PCB_IO_KICAD_LEGACY::IsLibraryWritable( const wxString& aLibraryPath )
-{
-    init( nullptr );
-
-    cacheLib( aLibraryPath );
-
-    return m_cache->m_writable;
 }
 
 

@@ -76,6 +76,9 @@ void EDITOR::process( const SCH_SHEET_PATH& aSheetPath, SCH_ITEM* aItem )
 
     if( EDA_TEXT* eda_text = dynamic_cast<EDA_TEXT*>( aItem ) )
     {
+        bool       positioningModified = false;
+        SCH_FIELD* field = dynamic_cast<SCH_FIELD*>( aItem );
+
         if( m_opt.textSize )
             eda_text->SetTextSize( VECTOR2I( *m_opt.textSize, *m_opt.textSize ) );
 
@@ -84,34 +87,35 @@ void EDITOR::process( const SCH_SHEET_PATH& aSheetPath, SCH_ITEM* aItem )
 
         if( m_opt.hAlign )
         {
-            GR_TEXT_H_ALIGN_T hAlign = *m_opt.hAlign;
-            SCH_SYMBOL*       parentSymbol = dynamic_cast<SCH_SYMBOL*>( aItem->GetParent() );
-
-            if( parentSymbol && parentSymbol->GetTransform().x1 < 0 )
+            if( field )
             {
-                if( hAlign == GR_TEXT_H_ALIGN_LEFT )
-                    hAlign = GR_TEXT_H_ALIGN_RIGHT;
-                else if( hAlign == GR_TEXT_H_ALIGN_RIGHT )
-                    hAlign = GR_TEXT_H_ALIGN_LEFT;
+                positioningModified |= field->GetEffectiveHorizJustify() != *m_opt.hAlign;
+                field->SetEffectiveHorizJustify( *m_opt.hAlign );
             }
-
-            eda_text->SetHorizJustify( hAlign );
+            else
+            {
+                eda_text->SetHorizJustify( *m_opt.hAlign );
+            }
         }
 
         if( m_opt.vAlign )
         {
-            GR_TEXT_V_ALIGN_T vAlign = *m_opt.vAlign;
-            SCH_SYMBOL*       parentSymbol = dynamic_cast<SCH_SYMBOL*>( aItem->GetParent() );
-
-            if( parentSymbol && parentSymbol->GetTransform().y1 < 0 )
+            if( field )
             {
-                if( vAlign == GR_TEXT_V_ALIGN_TOP )
-                    vAlign = GR_TEXT_V_ALIGN_BOTTOM;
-                else if( vAlign == GR_TEXT_V_ALIGN_BOTTOM )
-                    vAlign = GR_TEXT_V_ALIGN_TOP;
+                positioningModified |= field->GetEffectiveVertJustify() != *m_opt.vAlign;
+                field->SetEffectiveVertJustify( *m_opt.vAlign );
             }
+            else
+            {
+                eda_text->SetVertJustify( *m_opt.vAlign );
+            }
+        }
 
-            eda_text->SetVertJustify( vAlign );
+        // Keep a later autoplace from undoing the new justification
+        if( positioningModified )
+        {
+            if( SCH_ITEM* parent = dynamic_cast<SCH_ITEM*>( aItem->GetParent() ) )
+                parent->SetFieldsAutoplaced( AUTOPLACE_NONE );
         }
 
         if( m_opt.italic )
@@ -274,7 +278,8 @@ void EDITOR::Visit( const SCH_SHEET_PATH& aSheetPath, SCH_ITEM* aItem )
 
         if( m_opt.sheetBorders )
         {
-            if( !m_opt.selectedOnly || sheet->IsSelected() )
+            if( ( !m_opt.selectedOnly || sheet->IsSelected() )
+                && ( m_opt.lineWidth || m_opt.lineColor || m_opt.fillColor ) )
             {
                 m_commit.Modify( sheet, aSheetPath.LastScreen() );
                 m_changed.push_back( { sheet, aSheetPath } );

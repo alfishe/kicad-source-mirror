@@ -42,14 +42,14 @@ class EMBEDDED_FILES;
 
 struct GRID_CELL_URL_EDITOR_CONTEXT
 {
-    // Files searched when opening an embedded URI, in lookup order.
-    // For a lib symbol row, this is going to go up the parent symbol.
+    // Files searched when opening an embedded URI, in most-global to most-local order.  Files will be
+    // searched from the top of the "stack" (ie: back of the std::vector).  For a lib symbol row, this is
+    // going to go up the parent symbol.
     std::vector<EMBEDDED_FILES*> m_filesStack;
 
-    // All the things that are going to end up having the newly selected
-    // file embeddeded in them. E.g. you have a lib symbol table row
-    // with a collapsed bunch of symbols and you select a datasheet for one of them,
-    // it should be embedded in all of them.
+    // All the things that are going to end up having the newly selected file embeddeded in them. E.g.
+    // you have a lib symbol table row with a collapsed bunch of symbols and you select a datasheet for
+    // one of them, it should be embedded in all of them.
     std::vector<EMBEDDED_FILES*> m_embedTargets;
 };
 
@@ -117,7 +117,7 @@ public:
                         std::vector<EMBEDDED_FILES*> embedTargets;
 
                         if( !aFilesStack.empty() )
-                            embedTargets.push_back( aFilesStack.front() );
+                            embedTargets.push_back( aFilesStack.back() );
 
                         return MakeGridCellUrlEditorContext( embedTargets, aFilesStack );
                     } )
@@ -239,18 +239,19 @@ class KICOMMON_API GRID_CELL_RUN_FUNCTION_EDITOR : public GRID_CELL_TEXT_BUTTON,
 {
 public:
     GRID_CELL_RUN_FUNCTION_EDITOR( DIALOG_SHIM* aParent, const std::function<void( int, int )> aFunction,
-                                   const bool aIsNullable = false ) :
+                                   BITMAPS aButtonBitmap, const bool aIsNullable = false ) :
             GRID_CELL_NULLABLE_INTERFACE( aIsNullable ),
             m_dlg( aParent ),
             m_row( -1 ),
             m_col( -1 ),
-            m_function( aFunction )
+            m_function( aFunction ),
+            m_buttonBitmap( aButtonBitmap )
     {
     }
 
     wxGridCellEditor* Clone() const override
     {
-        return new GRID_CELL_RUN_FUNCTION_EDITOR( m_dlg, m_function, IsNullable() );
+        return new GRID_CELL_RUN_FUNCTION_EDITOR( m_dlg, m_function, m_buttonBitmap, IsNullable() );
     }
 
     void Create( wxWindow* aParent, wxWindowID aId, wxEvtHandler* aEventHandler ) override;
@@ -262,6 +263,7 @@ protected:
     int          m_row;
     int          m_col;
     std::function<void( int, int )> m_function;
+    BITMAPS                         m_buttonBitmap;
 };
 
 #endif  // GRID_TEXT_BUTTON_HELPERS_H

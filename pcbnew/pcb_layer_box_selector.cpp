@@ -37,6 +37,7 @@ PCB_LAYER_BOX_SELECTOR::PCB_LAYER_BOX_SELECTOR( wxWindow* parent, wxWindowID id,
         LAYER_BOX_SELECTOR( parent, id, pos, size, n, choices ),
         m_boardFrame( nullptr ),
         m_showNotEnabledBrdlayers( false ),
+        m_allowIndeterminateState( false ),
         m_layerPresentation( std::make_unique<PCB_LAYER_PRESENTATION>( nullptr ) ) // The parent isn't always the frame
 {
 }
@@ -58,8 +59,8 @@ void PCB_LAYER_BOX_SELECTOR::Resync()
 
     const int size = 14;
 
-    LSET show = ( LSET::AllCuMask() | LSET::AllNonCuMask() ) & ~m_layerMaskDisable;
-    LSET activated = getEnabledLayers() & ~m_layerMaskDisable;
+    LSET     show = LSET::AllLayersMask() & ~m_layerMaskDisable;
+    LSET     activated = getEnabledLayers() & ~m_layerMaskDisable;
     wxString layerstatus;
 
     for( PCB_LAYER_ID layerid : show.UIOrder() )
@@ -110,7 +111,9 @@ void PCB_LAYER_BOX_SELECTOR::Resync()
     SetMinSize( wxSize( -1, -1 ) );
     wxSize bestSize = GetBestSize();
 
+#ifdef __WX_MAC__  // Mac widget GetBestSize() already includes icon width
     bestSize.x = GetBestSize().x + size + 10;
+#endif
     SetMinSize( bestSize );
 
     SetSelection( wxNOT_FOUND );

@@ -33,6 +33,7 @@
 #include <pcb_field.h>
 #include <pcb_group.h>
 #include <pcb_point.h>
+#include <pcb_3d_body.h>
 #include <pcb_text.h>
 #include <zone.h>
 
@@ -174,6 +175,7 @@ static std::vector<std::pair<T*, T*>> matchItemsBySimilarity( const std::vector<
 
 
 void BOARD::ExchangeFootprint( FOOTPRINT* aExisting, FOOTPRINT* aNew, BOARD_COMMIT& aCommit,
+                               FLIP_DIRECTION aFlipDirection,
                                bool aMatchPadPositions,
                                bool aDeleteExtraTexts,
                                bool aResetTextLayers,
@@ -227,7 +229,7 @@ void BOARD::ExchangeFootprint( FOOTPRINT* aExisting, FOOTPRINT* aNew, BOARD_COMM
     aNew->SetPosition( position );
 
     if( aNew->GetLayer() != aExisting->GetLayer() )
-        aNew->Flip( aNew->GetPosition(), FLIP_DIRECTION::TOP_BOTTOM );
+        aNew->Flip( aNew->GetPosition(), aFlipDirection );
 
     if( aNew->GetOrientation() != orientation )
         aNew->SetOrientation( orientation );
@@ -249,6 +251,7 @@ void BOARD::ExchangeFootprint( FOOTPRINT* aExisting, FOOTPRINT* aNew, BOARD_COMM
     aNew->SetUuid( aExisting->m_Uuid );
     aNew->Reference().SetUuid( aExisting->Reference().m_Uuid );
     aNew->Value().SetUuid( aExisting->Value().m_Uuid );
+    aNew->SetHeight( aExisting->GetHeight() );
 
     std::vector<PAD*> oldPads;
     oldPads.reserve( aExisting->Pads().size() );
@@ -275,6 +278,23 @@ void BOARD::ExchangeFootprint( FOOTPRINT* aExisting, FOOTPRINT* aNew, BOARD_COMM
         newPad->SetLocalRatsnestVisible( oldPad->GetLocalRatsnestVisible() );
         newPad->SetPinFunction( oldPad->GetPinFunction() );
         newPad->SetPinType( oldPad->GetPinType() );
+
+        if( !aResetClearanceOverrides )
+        {
+            newPad->SetLocalClearance( oldPad->GetLocalClearance() );
+            newPad->SetLocalSolderMaskMargin( oldPad->GetLocalSolderMaskMargin() );
+            newPad->SetLocalSolderPasteMargin( oldPad->GetLocalSolderPasteMargin() );
+            newPad->SetLocalSolderPasteMarginRatio( oldPad->GetLocalSolderPasteMarginRatio() );
+
+            newPad->Padstack().ForEachUniqueLayer(
+                    [&]( PCB_LAYER_ID layer )
+                    {
+                        newPad->Padstack().ZoneConnection( layer ) = oldPad->Padstack().ZoneConnection( layer );
+                        newPad->Padstack().ThermalSpokeAngle( layer ) = oldPad->Padstack().ThermalSpokeAngle( layer );
+                        newPad->Padstack().ThermalSpokeWidth( layer ) = oldPad->Padstack().ThermalSpokeWidth( layer );
+                        newPad->Padstack().ThermalGap( layer ) = oldPad->Padstack().ThermalGap( layer );
+                    } );
+        }
 
         if( newPad->IsOnCopperLayer() )
             newPad->SetNetCode( oldPad->GetNetCode() );
@@ -569,7 +589,9 @@ void BOARD::ExchangeFootprint( FOOTPRINT* aExisting, FOOTPRINT* aNew, BOARD_COMM
         }
         else
         {
+            // The old footprint is still on the board, so its field's uuid is not reused
             newField = new PCB_FIELD( *oldField );
+            newField->ResetUuidDirect();
             handledFields.insert( newField );
             aNew->Add( newField );
         }
@@ -653,10 +675,8 @@ void BOARD::ExchangeFootprint( FOOTPRINT* aExisting, FOOTPRINT* aNew, BOARD_COMM
         aNew->Models() = aExisting->Models();
 
         // Preserve extruded 3D body settings.
-        if( aExisting->HasExtrudedBody() )
-            aNew->SetExtrudedBody( std::make_unique<EXTRUDED_3D_BODY>( *aExisting->GetExtrudedBody() ) );
-        else
-            aNew->ClearExtrudedBody();
+        for( PCB_3D_BODY* body : aExisting->Bodies() )
+            aNew->Add( static_cast<PCB_3D_BODY*>( body->Clone() ), ADD_MODE::APPEND );
 
         for( const auto& [name, file] : aExisting->GetEmbeddedFiles()->EmbeddedFileMap() )
         {
@@ -673,7 +693,9 @@ void BOARD::ExchangeFootprint( FOOTPRINT* aExisting, FOOTPRINT* aNew, BOARD_COMM
     aNew->SetSheetfile( aExisting->GetSheetfile() );
     aNew->SetSheetname( aExisting->GetSheetname() );
     aNew->SetFilters( aExisting->GetFilters() );
-    aNew->SetStaticComponentClass( aExisting->GetComponentClass() );
+    aNew->SetStaticComponentClass( aExisting->GetStaticComponentClass() );
+    aNew->SetVariants( aExisting->GetVariants() );
+    aNew->SetUnitInfo( aExisting->GetUnitInfo() );
 
     if( *aUpdated == false )
     {

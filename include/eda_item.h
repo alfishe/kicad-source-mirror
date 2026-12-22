@@ -548,6 +548,8 @@ public:
 
     virtual std::vector<int> ViewGetLayers() const override;
 
+    uint64_t ViewOrderTiebreak() const override { return m_Uuid.Hash(); }
+
     virtual EMBEDDED_FILES* GetEmbeddedFiles() { return nullptr; }
     virtual const std::vector<wxString>* GetEmbeddedFonts() { return nullptr; }
 
@@ -616,11 +618,10 @@ protected:
 
     std::map<wxString, wxString> m_customProperties;
 
-    /// Per-key cache of dynamic property descriptors for m_customProperties,
-    /// owned by this object. Mirrors the per-object field-property caches used
-    /// by FOOTPRINT / SCH_SYMBOL / SCH_SHEET; entries linger after a key is
-    /// removed but are simply not enumerated.
-    mutable std::map<wxString, std::unique_ptr<PROPERTY_BASE>> m_dynamicCustomPropsCache;
+    /// Per-key cache of dynamic property descriptors for m_customProperties, owned by this
+    /// object.  Mirrors the per-object caches used by FOOTPRINT, SCH_SYMBOL and SCH_SHEET.
+    /// Entries linger after a key is removed but are simply not enumerated.
+    mutable std::map<wxString, std::unique_ptr<PROPERTY_BASE>> m_customPropsStorageCache;
 };
 
 

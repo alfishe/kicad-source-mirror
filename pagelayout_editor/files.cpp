@@ -32,7 +32,6 @@
 
 #include "pl_editor_frame.h"
 #include "pl_editor_id.h"
-#include "properties_frame.h"
 
 #include <wx/filedlg.h>
 #include <wx/filename.h>
@@ -214,6 +213,9 @@ void PL_EDITOR_FRAME::Files_io( wxCommandEvent& event )
 
         if( fn.GetExt() != FILEEXT::DrawingSheetFileExtension )
             filename << wxT( "." ) << FILEEXT::DrawingSheetFileExtension;
+
+        if( !ConfirmAddedExtensionOverwrite( this, openFileDialog.GetPath(), filename ) )
+            return;
 
         if( !SaveDrawingSheetFile( filename ) )
         {

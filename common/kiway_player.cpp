@@ -29,6 +29,7 @@
 #include <wx/evtloop.h>
 #include <wx/socket.h>
 #include <core/raii.h>
+#include <kiplatform/ui.h>
 #include <wx/log.h>
 
 
@@ -113,7 +114,7 @@ bool KIWAY_PLAYER::ShowModal( wxString* aResult, wxWindow* aResultantFocusWindow
     Show( true );
     Raise();    // Needed on some Window managers to always display the frame
 
-    SetFocus();
+    KIPLATFORM::UI::SetFocusWhenActive( this );
 
     {
         // Using wxWindowDisabler() has two issues: it will disable top-level windows that are
@@ -127,9 +128,28 @@ bool KIWAY_PLAYER::ShowModal( wxString* aResult, wxWindow* aResultantFocusWindow
 
         WINDOW_DISABLER raii_parent_disabler( parent );
 
+        // When the disabled parent gets activated by alt-tab, redirect focus to this
+        // modal frame so the user doesn't get stuck behind a disabled window.
+        auto onParentActivate = [this]( wxActivateEvent& evt )
+        {
+            if( evt.GetActive() && IsShown() )
+            {
+                Raise();
+                SetFocus();
+            }
+
+            evt.Skip();
+        };
+
+        if( parent )
+            parent->Bind( wxEVT_ACTIVATE, onParentActivate );
+
         wxGUIEventLoop event_loop;
         m_modal_loop = &event_loop;
         event_loop.Run();
+
+        if( parent )
+            parent->Unbind( wxEVT_ACTIVATE, onParentActivate );
     }
 
     if( aResult )
@@ -142,7 +162,7 @@ bool KIWAY_PLAYER::ShowModal( wxString* aResult, wxWindow* aResultantFocusWindow
         // have the final say, after wxWindowDisabler reenables my parent and
         // the events settle down, set the focus
         wxSafeYield();
-        aResultantFocusWindow->SetFocus();
+        KIPLATFORM::UI::SetFocusWhenActive( aResultantFocusWindow );
     }
 
     return m_modal_ret_val;

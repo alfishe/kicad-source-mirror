@@ -153,6 +153,33 @@ const char* getPinShapeToken( GRAPHIC_PINSHAPE aShape )
 }
 
 
+const char* getPinNumberDisplayToken( PIN_NUMBER_DISPLAY aDisplay )
+{
+    switch( aDisplay )
+    {
+    case PIN_NUMBER_DISPLAY::ALL:
+        return SCHEMATIC_LEXER::TokenName( T_all );
+
+    case PIN_NUMBER_DISPLAY::FIRST:
+        return SCHEMATIC_LEXER::TokenName( T_first );
+
+    case PIN_NUMBER_DISPLAY::FIRST_AND_ICON:
+        return SCHEMATIC_LEXER::TokenName( T_first_and_icon );
+
+    case PIN_NUMBER_DISPLAY::FIRST_AND_COUNT:
+        return SCHEMATIC_LEXER::TokenName( T_first_and_count );
+
+    case PIN_NUMBER_DISPLAY::ICON_ONLY:
+        return SCHEMATIC_LEXER::TokenName( T_icon_only );
+
+    default:
+        wxFAIL_MSG( "Missing symbol library pin number display type" );
+    }
+
+    return emptyString;
+}
+
+
 EDA_ANGLE getPinAngle( PIN_ORIENTATION aOrientation )
 {
     switch( aOrientation )
@@ -246,6 +273,7 @@ void formatArc( OUTPUTFORMATTER* aFormatter, EDA_SHAPE* aArc, bool aIsPrivate,
     if( aLocked )
         KICAD_FORMAT::FormatBool( aFormatter, "locked", true );
 
+    KICAD_FORMAT::FormatCustomProperties( aFormatter, *aArc->AsEdaItem() );
     aFormatter->Print( ")" );
 }
 
@@ -268,6 +296,7 @@ void formatCircle( OUTPUTFORMATTER* aFormatter, EDA_SHAPE* aCircle, bool aIsPriv
     if( aLocked )
         KICAD_FORMAT::FormatBool( aFormatter, "locked", true );
 
+    KICAD_FORMAT::FormatCustomProperties( aFormatter, *aCircle->AsEdaItem() );
     aFormatter->Print( ")" );
 }
 
@@ -292,6 +321,7 @@ void formatRect( OUTPUTFORMATTER* aFormatter, EDA_SHAPE* aRect, bool aIsPrivate,
     if( aLocked )
         KICAD_FORMAT::FormatBool( aFormatter, "locked", true );
 
+    KICAD_FORMAT::FormatCustomProperties( aFormatter, *aRect->AsEdaItem() );
     aFormatter->Print( ")" );
 }
 
@@ -322,6 +352,7 @@ void formatBezier( OUTPUTFORMATTER* aFormatter, EDA_SHAPE* aBezier, bool aIsPriv
     if( aLocked )
         KICAD_FORMAT::FormatBool( aFormatter, "locked", true );
 
+    KICAD_FORMAT::FormatCustomProperties( aFormatter, *aBezier->AsEdaItem() );
     aFormatter->Print( ")" );
 }
 
@@ -343,8 +374,17 @@ void formatPoly( OUTPUTFORMATTER* aFormatter, EDA_SHAPE* aPolyLine, bool aIsPriv
     }
     else
     {
-        for( const VECTOR2I& pt : aPolyLine->GetPolyShape().Outline( 0 ).CPoints() )
+        const SHAPE_LINE_CHAIN& outline = aPolySet.Outline( 0 );
+
+        for( const VECTOR2I& pt : outline.CPoints() )
             aFormatter->Print( "(xy %s)", formatIU( pt, aInvertY ).c_str() );
+
+        // A rule area is closed by its own token, so it needs no repeat.
+        bool repeatFirstPoint = aPolyLine->AsEdaItem()->Type() != SCH_RULE_AREA_T && outline.IsClosed()
+                                && outline.PointCount() > 1 && outline.CPoint( -1 ) != outline.CPoint( 0 );
+
+        if( repeatFirstPoint )
+            aFormatter->Print( "(xy %s)", formatIU( outline.CPoint( 0 ), aInvertY ).c_str() );
     }
 
     aFormatter->Print( ")" );  // Closes pts token
@@ -360,6 +400,7 @@ void formatPoly( OUTPUTFORMATTER* aFormatter, EDA_SHAPE* aPolyLine, bool aIsPriv
     if( aLocked )
         KICAD_FORMAT::FormatBool( aFormatter, "locked", true );
 
+    KICAD_FORMAT::FormatCustomProperties( aFormatter, *aPolyLine->AsEdaItem() );
     aFormatter->Print( ")" );
 }
 
@@ -383,6 +424,7 @@ void formatEllipse( OUTPUTFORMATTER* aFormatter, EDA_SHAPE* aEllipse, bool aIsPr
     if( aLocked )
         KICAD_FORMAT::FormatBool( aFormatter, "locked", true );
 
+    KICAD_FORMAT::FormatCustomProperties( aFormatter, *aEllipse->AsEdaItem() );
     aFormatter->Print( ")" );
 }
 
@@ -401,6 +443,8 @@ void formatEllipseArc( OUTPUTFORMATTER* aFormatter, EDA_SHAPE* aEllipseArc, bool
                        EDA_UNIT_UTILS::FormatAngle( aEllipseArc->GetEllipseEndAngle() ).c_str() );
 
     aStroke.Format( aFormatter, schIUScale );
+    aEllipseArc->GetStartEnding().Format( aFormatter, schIUScale, "start_shape" );
+    aEllipseArc->GetEndEnding().Format( aFormatter, schIUScale, "end_shape" );
     formatFill( aFormatter, aFillMode, aFillColor );
 
     if( aUuid != niluuid )
@@ -409,5 +453,6 @@ void formatEllipseArc( OUTPUTFORMATTER* aFormatter, EDA_SHAPE* aEllipseArc, bool
     if( aLocked )
         KICAD_FORMAT::FormatBool( aFormatter, "locked", true );
 
+    KICAD_FORMAT::FormatCustomProperties( aFormatter, *aEllipseArc->AsEdaItem() );
     aFormatter->Print( ")" );
 }

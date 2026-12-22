@@ -46,6 +46,7 @@
 #include <wx/regex.h>
 
 #include <algorithm>
+#include <optional>
 
 
 DIALOG_FIND_BY_PROPERTIES::DIALOG_FIND_BY_PROPERTIES( PCB_EDIT_FRAME* aParent ) :
@@ -130,22 +131,10 @@ void DIALOG_FIND_BY_PROPERTIES::OnSelectionChanged()
 
 wxVariant DIALOG_FIND_BY_PROPERTIES::anyToVariant( const wxAny& aValue )
 {
-    if( aValue.CheckType<int>() )
-        return wxVariant( aValue.As<int>() );
-    else if( aValue.CheckType<long>() )
-        return wxVariant( aValue.As<long>() );
-    else if( aValue.CheckType<long long>() )
-        // Use double to avoid truncation on platforms where long is 32-bit
-        return wxVariant( static_cast<double>( aValue.As<long long>() ) );
-    else if( aValue.CheckType<double>() )
-        return wxVariant( aValue.As<double>() );
-    else if( aValue.CheckType<bool>() )
-        return wxVariant( aValue.As<bool>() );
-    else if( aValue.CheckType<wxString>() )
-        return wxVariant( aValue.As<wxString>() );
-
     wxVariant variant;
 
+    // wxAny shares one value type across every signed integer width, so CheckType<int>() answers
+    // for a long long too and As<int>() would truncate it. Leave the widths to wx.
     if( aValue.GetAs( &variant ) )
         return variant;
 
@@ -264,40 +253,24 @@ wxString formatFindByPropertiesDisplayValue( PCB_EDIT_FRAME* aFrame, PROPERTY_BA
     if( !aProperty )
         return aValue.GetString();
 
-    wxVariant     valueCopy = aValue;
-    wxPGProperty* pgProperty = nullptr;
-
     if( aProperty->TypeHash() == TYPE_HASH( PCB_LAYER_ID ) )
     {
-        wxASSERT( aProperty->HasChoices() );
+        BOARD*       board = aFrame->GetBoard();
+        PCB_LAYER_ID layer = board->GetLayerID( aValue.GetString() );
 
-        const wxPGChoices& canonicalLayers = aProperty->Choices();
-        wxArrayString      boardLayerNames;
-        wxArrayInt         boardLayerIDs;
+        if( layer != UNDEFINED_LAYER )
+            return board->GetLayerName( layer );
 
-        for( int ii = 0; ii < (int) canonicalLayers.GetCount(); ++ii )
-        {
-            int layer = canonicalLayers.GetValue( ii );
-
-            boardLayerNames.push_back( aFrame->GetBoard()->GetLayerName( ToLAYER_ID( layer ) ) );
-            boardLayerIDs.push_back( layer );
-        }
-
-        auto layerProp = new PGPROPERTY_COLORENUM( new wxPGChoices( boardLayerNames, boardLayerIDs ) );
-        layerProp->SetLabel( wxGetTranslation( aProperty->Name() ) );
-        layerProp->SetName( aProperty->Name() );
-        layerProp->SetHelpString( wxGetTranslation( aProperty->Name() ) );
-        layerProp->SetClientData( const_cast<PROPERTY_BASE*>( aProperty ) );
-        pgProperty = layerProp;
+        return aValue.GetString();
     }
-    else
-    {
-        pgProperty = PGPropertyFactory( aProperty, aFrame );
-    }
+
+    wxPGProperty* pgProperty = PGPropertyFactory( aProperty, aFrame );
 
     if( pgProperty )
     {
-        wxString formatted = pgProperty->ValueToString( valueCopy, 0 );
+        wxVariant valueCopy = aValue;
+        wxString  formatted = pgProperty->ValueToString( valueCopy );
+
         delete pgProperty;
 
         if( !formatted.IsEmpty() )
@@ -334,6 +307,23 @@ wxString normalizeFormattedValueForExpression( PROPERTY_BASE* aProperty, const w
 }
 
 
+/**
+ * Wrap @p aValue in an expression string literal.
+ *
+ * Returns an empty string when the value cannot be expressed as one, so callers report the row as
+ * unmatchable instead of emitting a query the tokenizer cannot parse.
+ */
+wxString formatExpressionStringLiteral( const wxString& aValue )
+{
+    std::optional<wxString> escaped = LIBEVAL::EscapeStringLiteral( aValue );
+
+    if( !escaped )
+        return wxEmptyString;
+
+    return wxString::Format( wxT( "'%s'" ), *escaped );
+}
+
+
 bool isExprIdentChar( wxChar aCh )
 {
     return wxIsalnum( aCh ) || aCh == wxT( '_' );
@@ -342,9 +332,9 @@ bool isExprIdentChar( wxChar aCh )
 
 std::set<wxString> getQueryableFootprintFieldNames( const std::vector<PROPERTY_ROW_DATA>& aRows )
 {
-    // Reference must stay a property lookup so A.Reference still matches R1's pads.
+    // Mandatory fields are properties and must stay property lookups so A.Value still matches R1's pads.
     // getField() only answers on the footprint itself.
-    std::set<wxString> fieldNames = { _HKI( "Value" ), _HKI( "Datasheet" ), _HKI( "Description" ) };
+    std::set<wxString> fieldNames;
 
     for( const PROPERTY_ROW_DATA& row : aRows )
     {
@@ -391,14 +381,17 @@ wxString normalizeQueryFieldAliases( const wxString& aExpression, const std::vec
 
     for( const wxString& fieldName : getQueryableFootprintFieldNames( aRows ) )
     {
+        std::optional<wxString> escapedFieldName = LIBEVAL::EscapeStringLiteral( fieldName );
+
+        // A name the tokenizer cannot round-trip has no valid rewrite; leave the compiler to report it.
+        if( !escapedFieldName )
+            continue;
+
         wxString exprName = fieldName;
         exprName.Replace( wxT( " " ), wxT( "_" ) );
 
-        wxString escapedFieldName = fieldName;
-        escapedFieldName.Replace( wxT( "'" ), wxT( "\\'" ) );
-
         aliases.push_back(
-                { wxT( "A." ) + exprName, wxString::Format( wxT( "A.getField('%s')" ), escapedFieldName ) } );
+                { wxT( "A." ) + exprName, wxString::Format( wxT( "A.getField('%s')" ), *escapedFieldName ) } );
     }
 
     std::sort( aliases.begin(), aliases.end(),
@@ -1010,6 +1003,12 @@ wxString DIALOG_FIND_BY_PROPERTIES::propNameToExprField( const wxString& aPropNa
 {
     wxString result = aPropName;
     result.Replace( wxT( " " ), wxT( "_" ) );
+
+    // We store netcodes internally for performance, but compares need to be done against the string
+    // (which is represented by the property "NetName").
+    if( result.CmpNoCase( wxS( "Net" ) ) == 0 )
+        result = wxS( "NetName" );
+
     return result;
 }
 
@@ -1020,19 +1019,20 @@ wxString DIALOG_FIND_BY_PROPERTIES::formatValueForExpression( PROPERTY_BASE* aPr
         return aValue.GetBool() ? wxT( "true" ) : wxT( "false" );
 
     if( aProp && aProp->HasChoices() )
-    {
-        wxString val = formatFindByPropertiesDisplayValue( m_frame, aProp, aValue );
-
-        val.Replace( wxT( "'" ), wxT( "\\'" ) );
-
-        return wxString::Format( wxT( "'%s'" ), val );
-    }
+        return formatExpressionStringLiteral( formatFindByPropertiesDisplayValue( m_frame, aProp, aValue ) );
 
     if( aProp )
     {
         switch( aProp->Display() )
         {
         case PROPERTY_DISPLAY::PT_COORD:
+        {
+            PGPROPERTY_COORD rawCoord( m_frame, ORIGIN_TRANSFORMS::NOT_A_COORD );
+            wxVariant        valueCopy = aValue;
+
+            return normalizeFormattedValueForExpression( aProp, rawCoord.ValueToString( valueCopy ) );
+        }
+
         case PROPERTY_DISPLAY::PT_SIZE:
         case PROPERTY_DISPLAY::PT_DEGREE:
         case PROPERTY_DISPLAY::PT_DECIDEGREE:
@@ -1044,14 +1044,19 @@ wxString DIALOG_FIND_BY_PROPERTIES::formatValueForExpression( PROPERTY_BASE* aPr
         }
     }
 
-    if( aValue.GetType() == wxT( "double" ) || aValue.GetType() == wxT( "long" ) )
+    if( aValue.GetType() == wxT( "double" ) || aValue.GetType() == wxT( "long" )
+        || aValue.GetType() == wxT( "longlong" ) )
+    {
         return aValue.GetString();
+    }
 
-    wxString val = aProp ? formatFindByPropertiesDisplayValue( m_frame, aProp, aValue ) : aValue.GetString();
+    // The evaluator compares the string a property stores, which keeps KiCad's escape tokens, so a
+    // string property cannot go through the display formatter; that unescapes them.
+    if( aProp && aProp->TypeHash() == TYPE_HASH( wxString ) )
+        return formatExpressionStringLiteral( aValue.GetString() );
 
-    val.Replace( wxT( "'" ), wxT( "\\'" ) );
-
-    return wxString::Format( wxT( "'%s'" ), val );
+    return formatExpressionStringLiteral( aProp ? formatFindByPropertiesDisplayValue( m_frame, aProp, aValue )
+                                                : aValue.GetString() );
 }
 
 

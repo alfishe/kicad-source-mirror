@@ -980,12 +980,17 @@ void KICAD_OPENAPI_SERVICE::IMPL::ensureKifaces() const
     if( kifacesLoaded.load() || !ctx.kiway )
         return;
 
-    KIWAY*         kiway = ctx.kiway;
-    nlohmann::json failures = nlohmann::json::array();
+    KIWAY* kiway = ctx.kiway;
 
     runInMain( alive, waker,
-               [kiway, &failures]()
+               [this, kiway]()
                {
+                   // two calls may wait here: KiFACE() tells why a load failed once, the first call keeps it
+                   if( kifacesLoaded.load() )
+                       return KOPENAPI_RESULT::Ok( nlohmann::json::object() );
+
+                   nlohmann::json failures = nlohmann::json::array();
+
                    for( KIWAY::FACE_T face : { KIWAY::FACE_SCH, KIWAY::FACE_PCB } )
                    {
                        const uint64_t since = KOPENAPI_JOURNAL::Summary().value( "last_seq", uint64_t( 0 ) );
@@ -1014,20 +1019,35 @@ void KICAD_OPENAPI_SERVICE::IMPL::ensureKifaces() const
                        for( const nlohmann::json& entry : KOPENAPI_JOURNAL::Entries( since, 8, "error" ) )
                            system.push_back( entry.value( "message", "" ) );
 
+                       // the load failed before this call (an editor opened by hand): its lines are in the journal
+                       if( system.empty() )
+                       {
+                           const std::string library = face == KIWAY::FACE_SCH ? "_eeschema" : "_pcbnew";
+
+                           for( const nlohmann::json& entry : KOPENAPI_JOURNAL::Entries( 0, 1000, "error" ) )
+                           {
+                               if( entry.value( "message", "" ).find( library ) != std::string::npos )
+                                   system.push_back( entry.value( "message", "" ) );
+                           }
+                       }
+
+                       // KiFACE() logs why and returns null; its own line names the library
+                       if( error == "the kiface did not start" && !system.empty() )
+                           error = system.back().get<std::string>();
+
                        failures.push_back( { { "kiface", face == KIWAY::FACE_SCH ? "eeschema" : "pcbnew" },
                                              { "error", error },
                                              { "system", system } } );
                    }
 
+                   {
+                       std::lock_guard<std::mutex> lock( kifaceMutex );
+                       kifaceFailures = std::move( failures );
+                   }
+
+                   kifacesLoaded.store( true );
                    return KOPENAPI_RESULT::Ok( nlohmann::json::object() );
                } );
-
-    {
-        std::lock_guard<std::mutex> lock( kifaceMutex );
-        kifaceFailures = std::move( failures );
-    }
-
-    kifacesLoaded.store( true );
 }
 
 

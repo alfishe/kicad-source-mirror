@@ -45,7 +45,8 @@
 #include "pl_editor_frame.h"
 #include "pl_editor_id.h"
 #include "pl_editor_settings.h"
-#include "properties_frame.h"
+#include "widgets/pl_properties_panel.h"
+#include <wx/choice.h>
 #include <toolbars_pl_editor.h>
 #include "tools/pl_actions.h"
 #include "tools/pl_selection_tool.h"
@@ -62,6 +63,8 @@
 #include <wx/msgdlg.h>
 #include <wx/log.h>
 #include <kiplatform/ui.h>
+
+#include "widgets/kistatusbar.h"
 
 #if defined(__linux__) || defined(__FreeBSD__)
 #include <spacenav/spnav_2d_plugin.h>
@@ -141,46 +144,49 @@ PL_EDITOR_FRAME::PL_EDITOR_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     configureToolbars();
     RecreateToolbars();
 
-    wxStatusBar* stsbar = GetStatusBar();
-    int          spacer = KIUI::GetTextSize( wxT( "M" ), stsbar ).x * 2;
+    if( KISTATUSBAR* statusBar = dynamic_cast<KISTATUSBAR*>( GetStatusBar() ) )
+    {
+        int spacer = KIUI::GetTextSize( wxT( "M" ), statusBar ).x * 2;
 
-    int dims[] = {
+        int dims[] = {
 
-        // balance of status bar on far left is set to a default or whatever is left over.
-        -1,
+            // balance of status bar on far left is set to a default or whatever is left over.
+            -1,
 
-        // When using GetTextSize() remember the width of '1' is not the same
-        // as the width of '0' unless the font is fixed width, and it usually won't be.
+            // When using GetTextSize() remember the width of '1' is not the same
+            // as the width of '0' unless the font is fixed width, and it usually won't be.
 
-        // zoom:
-        KIUI::GetTextSize( wxT( "Z 762000" ), stsbar ).x + spacer,
+            // zoom:
+            KIUI::GetTextSize( wxT( "Z 762000" ), statusBar ).x + spacer,
 
-        // cursor coords
-        KIUI::GetTextSize( wxT( "X 0234.567  Y 0234.567" ), stsbar ).x + spacer,
+            // cursor coords
+            KIUI::GetTextSize( wxT( "X 0234.567  Y 0234.567" ), statusBar ).x + spacer,
 
-        // delta distances
-        KIUI::GetTextSize( wxT( "dx 0234.567  dx 0234.567" ), stsbar ).x + spacer,
+            // delta distances
+            KIUI::GetTextSize( wxT( "dx 0234.567  dx 0234.567" ), statusBar ).x + spacer,
 
-        // grid size
-        KIUI::GetTextSize( wxT( "grid 0234.567" ), stsbar ).x + spacer,
+            // grid size
+            KIUI::GetTextSize( wxT( "grid 0234.567" ), statusBar ).x + spacer,
 
-        // Coord origin (use the bigger message)
-        KIUI::GetTextSize( _( "coord origin: Right Bottom page corner" ), stsbar ).x + spacer,
+            // Coord origin (use the bigger message)
+            KIUI::GetTextSize( _( "coord origin: Right Bottom page corner" ), statusBar ).x + spacer,
 
-        // units display, Inches is bigger than mm
-        KIUI::GetTextSize( _( "Inches" ), stsbar ).x + spacer,
+            // units display, Inches is bigger than mm
+            KIUI::GetTextSize( _( "Inches" ), statusBar ).x + spacer,
 
-        // constraint mode
-        KIUI::GetTextSize( _( "Constrain to H, V, 45" ), stsbar ).x + spacer
-    };
+            // constraint mode
+            KIUI::GetTextSize( _( "Constrain to H, V, 45" ), statusBar ).x + spacer
+        };
 
-    if( stsbar )
-        stsbar->SetFieldsCount( arrayDim( dims ), dims );
+        statusBar->SetFieldsCount( arrayDim( dims ), dims );
+    }
 
     m_auimgr.SetManagedWindow( this );
 
     CreateInfoBar();
-    m_propertiesPagelayout = new PROPERTIES_FRAME( this );
+    m_propertiesPagelayout = new PL_PROPERTIES_PANEL( this );
+    m_propertiesPagelayout->SetSplitterProportion(
+            static_cast<PL_EDITOR_SETTINGS*>( config() )->m_PropertiesSplitter );
 
     // Rows; layers 4 - 6
     m_auimgr.AddPane( m_tbTopMain, EDA_PANE().HToolbar().Name( "TopMainToolbar" )
@@ -306,7 +312,7 @@ void PL_EDITOR_FRAME::setupUIConditions()
     ACTION_MANAGER*   mgr = m_toolManager->GetActionManager();
     EDITOR_CONDITIONS cond( this );
 
-    wxASSERT( mgr );
+    wxCHECK2( mgr, return );
 
 #define ENABLE( x ) ACTION_CONDITIONS().Enable( x )
 #define CHECK( x )  ACTION_CONDITIONS().Check( x )
@@ -413,12 +419,8 @@ void PL_EDITOR_FRAME::OnExit( wxCommandEvent& aEvent )
 bool PL_EDITOR_FRAME::canCloseWindow( wxCloseEvent& aEvent )
 {
     // Shutdown blocks must be determined and vetoed as early as possible
-    if( KIPLATFORM::APP::SupportsShutdownBlockReason()
-            && aEvent.GetId() == wxEVT_QUERY_END_SESSION
-            && IsContentModified() )
-    {
+    if( isBlockableSessionEnd() && IsContentModified() )
         return false;
-    }
 
     if( IsContentModified() )
     {
@@ -554,6 +556,7 @@ void PL_EDITOR_FRAME::SaveSettings( APP_SETTINGS_BASE* aCfg )
     m_propertiesFrameWidth = m_propertiesPagelayout->GetSize().x;
 
     cfg->m_PropertiesFrameWidth = m_propertiesFrameWidth;
+    cfg->m_PropertiesSplitter   = m_propertiesPagelayout->SplitterProportion();
     cfg->m_CornerOrigin         = m_originSelectChoice;
     cfg->m_BlackBackground      = GetDrawBgColor() == BLACK;
     cfg->m_LastPaperSize        = GetPageSettings().GetTypeAsString();
@@ -818,15 +821,7 @@ void PL_EDITOR_FRAME::HardRedraw()
 {
     GetCanvas()->DisplayDrawingSheet();
 
-    PL_SELECTION_TOOL*  selTool = m_toolManager->GetTool<PL_SELECTION_TOOL>();
-    PL_SELECTION&       selection = selTool->GetSelection();
-    DS_DATA_ITEM*       item = nullptr;
-
-    if( selection.GetSize() == 1 )
-        item = static_cast<DS_DRAW_ITEM_BASE*>( selection.Front() )->GetPeer();
-
-    m_propertiesPagelayout->CopyPrmsFromItemToPanel( item );
-    m_propertiesPagelayout->CopyPrmsFromGeneralToPanel();
+    m_propertiesPagelayout->UpdateData();
     UpdateMsgPanelInfo();
     GetCanvas()->Refresh();
 }
@@ -900,7 +895,7 @@ DS_DATA_ITEM* PL_EDITOR_FRAME::CreateDrawingSheetItem( int aType )
 
 void PL_EDITOR_FRAME::SyncDataItem( DS_DATA_ITEM* aItem )
 {
-    DS_DRAW_ITEM_LIST dummy( drawSheetIUScale );
+    DS_DRAW_ITEM_LIST dummy( drawSheetIUScale, FOR_CANVAS );
     dummy.SetPaperFormat( GetPageSettings().GetTypeAsString() );
     dummy.SetTitleBlock( &GetTitleBlock() );
     dummy.SetProject( &Prj() );
@@ -915,8 +910,7 @@ void PL_EDITOR_FRAME::OnNewDrawingSheet()
     GetScreen()->SetContentModified( false );
     GetCanvas()->DisplayDrawingSheet();
 
-    m_propertiesPagelayout->CopyPrmsFromItemToPanel( nullptr );
-    m_propertiesPagelayout->CopyPrmsFromGeneralToPanel();
+    m_propertiesPagelayout->UpdateData();
 
     UpdateTitleAndInfo();
 

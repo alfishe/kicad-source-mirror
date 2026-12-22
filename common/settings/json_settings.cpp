@@ -76,7 +76,9 @@ JSON_SETTINGS::JSON_SETTINGS( const wxString& aFilename, SETTINGS_LOC aLocation,
         m_writeFile( aWriteFile ),
         m_modified( false ),
         m_fileSynced( false ),
+        m_lastSaveFailed( false ),
         m_deleteLegacyAfterMigration( true ),
+        m_writeImplicitly( true ),
         m_resetParamsIfMissing( true ),
         m_schemaVersion( aSchemaVersion ),
         m_isFutureFormat( false ),
@@ -273,63 +275,30 @@ bool JSON_SETTINGS::LoadFromFile( const wxString& aDirectory )
         if( !path.IsFileWritable() )
             m_writeFile = false;
 
-        try
-        {
-            wxFFileInputStream fp( path.GetFullPath(), wxT( "rt" ) );
-            wxStdInputStream fstream( fp );
-
-            if( fp.IsOk() )
-            {
-                *static_cast<nlohmann::json*>( m_internals.get() ) = nlohmann::json::parse( fstream, nullptr,
-                                                                                            ALLOW_EXCEPTIONS,
-                                                                                            IGNORE_COMMENTS );
-
-                // Save whatever we loaded, before doing any migration etc
-                m_internals->m_original = *static_cast<nlohmann::json*>( m_internals.get() );
-
-                // If parse succeeds, check if schema migration is required
-                int filever = -1;
-
-                try
+        bool parseError = false;
+        bool parsed = parseAndMigrate(
+                [&]( nlohmann::json& aDoc )
                 {
-                    filever = m_internals->Get<int>( "meta.version" );
-                }
-                catch( ... )
-                {
-                    wxLogTrace( traceSettings, wxT( "%s: file version could not be read!" ), GetFullFilename() );
-                    success = false;
-                }
+                    wxFFileInputStream fp( path.GetFullPath(), wxT( "rt" ) );
+                    wxStdInputStream   fstream( fp );
 
-                if( filever >= 0 && filever < m_schemaVersion )
-                {
-                    wxLogTrace( traceSettings, wxT( "%s: attempting migration from version %d to %d" ),
-                                GetFullFilename(), filever, m_schemaVersion );
-
-                    if( Migrate() )
+                    if( !fp.IsOk() )
                     {
-                        migrated = true;
+                        wxLogTrace( traceSettings, wxT( "%s exists but can't be opened for read" ),
+                                    GetFullFilename() );
+                        return false;
                     }
-                    else
-                    {
-                        wxLogTrace( traceSettings, wxT( "%s: migration failed!" ), GetFullFilename() );
-                    }
-                }
-                else if( filever > m_schemaVersion )
-                {
-                    wxLogTrace( traceSettings, wxT( "%s: warning: file version %d is newer than latest (%d)" ),
-                                GetFullFilename(), filever, m_schemaVersion );
-                    m_isFutureFormat = true;
-                }
-            }
-            else
-            {
-                wxLogTrace( traceSettings, wxT( "%s exists but can't be opened for read" ), GetFullFilename() );
-            }
-        }
-        catch( nlohmann::json::parse_error& error )
-        {
+
+                    aDoc = nlohmann::json::parse( fstream, nullptr, ALLOW_EXCEPTIONS, IGNORE_COMMENTS );
+                    return true;
+                },
+                migrated, parseError );
+
+        if( !parsed )
             success = false;
-            wxLogTrace( traceSettings, wxT( "Json parse error reading %s: %s" ), path.GetFullPath(), error.what() );
+
+        if( parseError )
+        {
             wxLogTrace( traceSettings, wxT( "Attempting migration in case file is in legacy format" ) );
             migrateFromLegacy( path );
         }
@@ -344,13 +313,17 @@ bool JSON_SETTINGS::LoadFromFile( const wxString& aDirectory )
 
     wxLogTrace( traceSettings, wxT( "Loaded <%s> with schema %d" ), GetFullFilename(), m_schemaVersion );
 
+    // Settle migration and default fill in the store so that only a later change is a modification
+    if( !m_writeImplicitly )
+        Store();
+
     m_modified = false;
 
     // A missing backing file leaves the store empty, which must not count as synchronized
     m_fileSynced = success;
 
     // Skip writeback when running QA tests
-    bool doWrite = m_writeFile && !wxGetEnv( wxT( "KICAD_INHIBIT_SETTINGS_WRITES" ), nullptr );
+    bool doWrite = m_writeFile && m_writeImplicitly && !wxGetEnv( wxT( "KICAD_INHIBIT_SETTINGS_WRITES" ), nullptr );
 
     // If we migrated, clean up the legacy file (with no extension). Save the migrated
     // contents FIRST so that if the save fails we still have the legacy file on disk to
@@ -372,6 +345,98 @@ bool JSON_SETTINGS::LoadFromFile( const wxString& aDirectory )
             }
         }
     }
+
+    return success;
+}
+
+
+bool JSON_SETTINGS::parseAndMigrate( const std::function<bool( nlohmann::json& )>& aParse, bool& aMigrated,
+                                     bool& aParseError )
+{
+    bool success = true;
+
+    try
+    {
+        nlohmann::json& doc = *static_cast<nlohmann::json*>( m_internals.get() );
+
+        if( !aParse( doc ) )
+            return true;
+
+        // Save whatever we loaded, before doing any migration etc
+        m_internals->m_original = doc;
+
+        // If parse succeeds, check if schema migration is required
+        int filever = -1;
+
+        try
+        {
+            filever = m_internals->Get<int>( "meta.version" );
+        }
+        catch( ... )
+        {
+            wxLogTrace( traceSettings, wxT( "%s: file version could not be read!" ), GetFullFilename() );
+            success = false;
+        }
+
+        if( filever >= 0 && filever < m_schemaVersion )
+        {
+            wxLogTrace( traceSettings, wxT( "%s: attempting migration from version %d to %d" ), GetFullFilename(),
+                        filever, m_schemaVersion );
+
+            if( Migrate() )
+            {
+                aMigrated = true;
+
+                // A save must not bring back keys the migration renamed or removed
+                m_internals->m_original = doc;
+            }
+            else
+            {
+                wxLogTrace( traceSettings, wxT( "%s: migration failed!" ), GetFullFilename() );
+            }
+        }
+        else if( filever > m_schemaVersion )
+        {
+            wxLogTrace( traceSettings, wxT( "%s: warning: file version %d is newer than latest (%d)" ),
+                        GetFullFilename(), filever, m_schemaVersion );
+            m_isFutureFormat = true;
+        }
+    }
+    catch( nlohmann::json::parse_error& error )
+    {
+        success = false;
+        aParseError = true;
+
+        // The message text can carry a token of the document, which may be a password
+        wxLogTrace( traceSettings, wxT( "Json parse error reading %s (id %d, byte %d)" ), GetFullFilename(),
+                    error.id, static_cast<int>( error.byte ) );
+    }
+
+    return success;
+}
+
+
+bool JSON_SETTINGS::LoadFromBuffer( const std::string& aContents )
+{
+    m_internals->clear();
+    Load();
+
+    // No LOCALE_IO here, this runs on library load threads and a wxLocale would race the GUI thread
+    bool migrated = false;
+    bool parseError = false;
+
+    bool success = parseAndMigrate(
+            [&]( nlohmann::json& aDoc )
+            {
+                aDoc = nlohmann::json::parse( aContents, nullptr, ALLOW_EXCEPTIONS, IGNORE_COMMENTS );
+                return true;
+            },
+            migrated, parseError );
+
+    Load();
+
+    m_modified = false;
+    m_fileSynced = success;
 
     return success;
 }
@@ -419,6 +484,8 @@ std::map<std::string, nlohmann::json> JSON_SETTINGS::GetFileHistories()
 
 bool JSON_SETTINGS::SaveToFile( const wxString& aDirectory, bool aForce )
 {
+    m_lastSaveFailed = false;
+
     if( !m_writeFile )
         return false;
 
@@ -444,21 +511,6 @@ bool JSON_SETTINGS::SaveToFile( const wxString& aDirectory, bool aForce )
         wxLogTrace( traceSettings,
                     wxT( "File for %s doesn't exist and m_createIfMissing == false; not saving" ),
                     GetFullFilename() );
-        return false;
-    }
-
-    // Ensure the path exists, and create it if not.
-    if( !path.DirExists() && !path.Mkdir() )
-    {
-        wxLogTrace( traceSettings, wxT( "Warning: could not create path %s, can't save %s" ),
-                    path.GetPath(), GetFullFilename() );
-        return false;
-    }
-
-    if(   ( path.FileExists() && !path.IsFileWritable() )
-       || ( !path.FileExists() && !path.IsDirWritable() ) )
-    {
-        wxLogTrace( traceSettings, wxT( "File for %s is read-only; not saving" ), GetFullFilename() );
         return false;
     }
 
@@ -512,7 +564,22 @@ bool JSON_SETTINGS::SaveToFile( const wxString& aDirectory, bool aForce )
             }
         }
 
-        if( !KIPLATFORM::IO::AtomicWriteFile( path.GetFullPath(), payload.data(), payload.size(), &writeError ) )
+        // The destination is only checked once there is something to write, so that a store with
+        // no changes is skipped rather than reported as a failure to save
+        if( !path.DirExists() && !path.Mkdir() )
+        {
+            wxLogTrace( traceSettings, wxT( "Warning: could not create path %s, can't save %s" ),
+                        path.GetPath(), GetFullFilename() );
+            success = false;
+        }
+        else if(   ( path.FileExists() && !path.IsFileWritable() )
+                || ( !path.FileExists() && !path.IsDirWritable() ) )
+        {
+            wxLogTrace( traceSettings, wxT( "File for %s is read-only; not saving" ), GetFullFilename() );
+            success = false;
+        }
+        else if( !KIPLATFORM::IO::AtomicWriteFile( path.GetFullPath(), payload.data(), payload.size(),
+                                                   &writeError ) )
         {
             wxLogTrace( traceSettings, wxT( "Warning: could not save %s: %s" ), GetFullFilename(), writeError );
             success = false;
@@ -536,6 +603,8 @@ bool JSON_SETTINGS::SaveToFile( const wxString& aDirectory, bool aForce )
         m_fileSynced = true;
     }
 
+    m_lastSaveFailed = !success;
+
     return success;
 }
 
@@ -554,6 +623,25 @@ bool JSON_SETTINGS::flushToStore()
     modified |= Store();
 
     return modified;
+}
+
+
+const nlohmann::json& JSON_SETTINGS::originalJson() const
+{
+    return m_internals->m_original;
+}
+
+
+void JSON_SETTINGS::eraseKey( const std::string& aPath )
+{
+    const nlohmann::json::json_pointer key = JSON_SETTINGS_INTERNALS::PointerFromString( aPath );
+
+    // A save merges memory over the file as loaded, so the key has to leave both
+    for( nlohmann::json* json : { static_cast<nlohmann::json*>( m_internals.get() ), &m_internals->m_original } )
+    {
+        if( json->contains( key ) )
+            json->at( key.parent_pointer() ).erase( key.back() );
+    }
 }
 
 
@@ -612,7 +700,8 @@ bool JSON_SETTINGS::LoadFromRawFile( const wxString& aPath )
     }
     catch( nlohmann::json::parse_error& error )
     {
-        wxLogTrace( traceSettings, wxT( "Json parse error reading %s: %s" ), aPath, error.what() );
+        wxLogTrace( traceSettings, wxT( "Json parse error reading %s (id %d, byte %d)" ), aPath, error.id,
+                    static_cast<int>( error.byte ) );
 
         return false;
     }

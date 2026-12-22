@@ -22,7 +22,7 @@
 #include <advanced_config.h>
 #include <board.h>
 #include <drc/drc_engine.h>
-#include <drc/drc_test_provider.h>
+#include <drc/drc_provider.h>
 #include <font/font.h>
 #include <pcbexpr_evaluator.h>
 #include <pcb_track.h>
@@ -233,20 +233,20 @@ BOOST_AUTO_TEST_CASE( DrcProvidersPerEngine )
     first->InitEngine( wxFileName() );
     second->InitEngine( wxFileName() );
 
-    std::vector<DRC_TEST_PROVIDER*> a = first->GetTestProviders();
-    std::vector<DRC_TEST_PROVIDER*> b = second->GetTestProviders();
+    std::vector<DRC_PROVIDER*> a = first->GetProviders();
+    std::vector<DRC_PROVIDER*> b = second->GetProviders();
 
     BOOST_REQUIRE( !a.empty() );
     BOOST_CHECK_EQUAL( a.size(), b.size() );
 
-    std::set<DRC_TEST_PROVIDER*> seen( a.begin(), a.end() );
+    std::set<DRC_PROVIDER*> seen( a.begin(), a.end() );
 
-    for( DRC_TEST_PROVIDER* provider : b )
+    for( DRC_PROVIDER* provider : b )
         BOOST_CHECK( !seen.count( provider ) );
 
     first.reset();
 
-    for( DRC_TEST_PROVIDER* provider : b )
+    for( DRC_PROVIDER* provider : b )
         BOOST_CHECK( !provider->GetName().IsEmpty() );
 }
 

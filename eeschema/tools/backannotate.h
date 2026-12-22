@@ -33,9 +33,8 @@
 class REPORTER;
 class SCH_SHEET_LIST;
 class SCH_EDIT_FRAME;
+class SCH_CONTEXT;
 class SCH_COMMIT;
-class SCHEMATIC;
-class TOOL_MANAGER;
 
 struct BACKANNOTATE_UNIT_SWAP_CANDIDATE
 {
@@ -81,6 +80,26 @@ bool CollectBackannotatePcbNets( const SCH_SYMBOL& aSymbol, const SCH_SHEET_PATH
 BACKANNOTATE_UNIT_SWAP_PLAN PlanBackannotateUnitSwaps(
         const std::vector<BACKANNOTATE_UNIT_SWAP_CANDIDATE>& aCandidates,
         const std::map<wxString, wxString>& aPcbPinMap );
+
+struct BACKANNOTATE_REF
+{
+    wxString m_base;      ///< Base reference the instance takes, when m_error is empty
+    wxString m_error;
+};
+
+/**
+ * Turn the references footprints carry into the base references of their schematic instances.
+ *
+ * A board reference must end with its instance's sheet suffix, which is dropped.  When
+ * \a aShareBases is set, as in suffix annotation mode, all instances of a symbol share one base,
+ * so a symbol whose instances ask for different bases is refused as a whole.
+ *
+ * @param aRequests pairs each instance with the reference of its footprint.
+ * @return one result per request, in order.
+ */
+std::vector<BACKANNOTATE_REF>
+ResolveBackannotatedRefs( const std::vector<std::pair<const SCH_REFERENCE*, wxString>>& aRequests,
+                          bool aShareBases );
 
 /**
  * Back annotation algorithm class used to receive, check, and apply a \ref NETLIST from
@@ -134,25 +153,18 @@ public:
 
     using CHANGELIST_ITEM = std::pair<SCH_REFERENCE, std::shared_ptr<PCB_FP_DATA>>;
 
-    BACK_ANNOTATE( SCH_EDIT_FRAME* aFrame, REPORTER& aReporter, bool aRelinkFootprints,
-                   bool aProcessFootprints, bool aProcessValues, bool aProcessReferences,
-                   bool aProcessNetNames, bool aProcessAttributes, bool aProcessOtherFields,
-                   bool aPreferUnitSwaps, bool aPreferPinSwaps, bool aDryRun );
-
     /**
-     * Without an editor frame (headless sessions): the netlist comes from the caller, the
-     * changes are committed through \a aToolMgr. Re-linking footprints is not checked for a fully
-     * annotated schematic and PushNewLinksToPCB() is not available.
+     * @param aFrame is null without an editor frame: the netlist comes from the caller, re-linking
+     *               footprints is not checked for a fully annotated schematic and
+     *               PushNewLinksToPCB() does nothing.
      */
-    BACK_ANNOTATE( SCHEMATIC* aSchematic, TOOL_MANAGER* aToolMgr, REPORTER& aReporter, bool aRelinkFootprints,
-                   bool aProcessFootprints, bool aProcessValues, bool aProcessReferences,
-                   bool aProcessNetNames, bool aProcessAttributes, bool aProcessOtherFields,
-                   bool aPreferUnitSwaps, bool aPreferPinSwaps, bool aDryRun );
+    BACK_ANNOTATE( SCH_CONTEXT* aContext, SCH_EDIT_FRAME* aFrame, REPORTER& aReporter,
+                   bool aRelinkFootprints, bool aProcessFootprints, bool aProcessValues,
+                   bool aProcessReferences, bool aProcessNetNames, bool aProcessAttributes,
+                   bool aProcessOtherFields, bool aPreferUnitSwaps, bool aPreferPinSwaps,
+                   bool aDryRun );
 
     ~BACK_ANNOTATE() = default;
-
-    /// Number of user-level changes of the last BackAnnotateSymbols()
-    int GetChangesCount() const { return m_changesCount; }
 
     /**
      * Get netlist from the Pcbnew.
@@ -171,6 +183,9 @@ public:
      * @return true if back annotation completed success.
      */
     bool BackAnnotateSymbols( const std::string& aNetlist );
+
+    /// Number of user-level changes of the last BackAnnotateSymbols()
+    int GetChangeCount() const { return m_changesCount; }
 
 private:
     /**
@@ -222,9 +237,8 @@ private:
     SCH_REFERENCE_LIST           m_refs;
     SCH_MULTI_UNIT_REFERENCE_MAP m_multiUnitsRefs;
     std::deque<CHANGELIST_ITEM>  m_changelist;
+    SCH_CONTEXT*                 m_context;
     SCH_EDIT_FRAME*              m_frame;
-    SCHEMATIC*                   m_schematic;
-    TOOL_MANAGER*                m_toolMgr;
 
     int                          m_changesCount;    // Number of user-level changes
 };

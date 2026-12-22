@@ -98,24 +98,16 @@ bool DIALOG_MICROVIA_STACK::TransferDataFromWindow()
 
     m_stack->SetStartLayer( startLayer );
     m_stack->SetEndLayer( endLayer );
-    m_stack->SetStyle( staggered ? VIA_STACK_STYLE::STAGGERED : VIA_STACK_STYLE::STACKED );
 
     m_stack->SetUseNetclass( m_useNetclass->GetValue() );
+    m_stack->SetViaSize( m_useNetclass->GetValue() ? 0 : m_viaSize.GetIntValue() );
+    m_stack->SetViaDrill( m_useNetclass->GetValue() ? 0 : m_viaDrill.GetIntValue() );
+
+    m_stack->SetStyle( staggered ? VIA_STACK_STYLE::STAGGERED : VIA_STACK_STYLE::STACKED );
 
     // Stacked stacks land on filled copper, so fill is forced on.
     m_stack->SetFilled( staggered ? m_filled->GetValue() : true );
     m_stack->SetCapped( m_capped->GetValue() );
-
-    if( m_useNetclass->GetValue() )
-    {
-        m_stack->SetViaSize( 0 );
-        m_stack->SetViaDrill( 0 );
-    }
-    else
-    {
-        m_stack->SetViaSize( m_viaSize.GetIntValue() );
-        m_stack->SetViaDrill( m_viaDrill.GetIntValue() );
-    }
 
     m_stack->SetPitch( m_pitch.GetIntValue() );
     return true;
@@ -128,7 +120,7 @@ void DIALOG_MICROVIA_STACK::updateEnableState()
     bool useNetclass = m_useNetclass->GetValue();
 
     // Pitch only applies to staggered stacks.
-    m_pitch.Enable( staggered );
+    m_pitch.Show( staggered );
 
     // Size and drill come from the netclass when requested.
     m_viaSize.Enable( !useNetclass );

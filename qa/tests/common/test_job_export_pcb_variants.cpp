@@ -21,6 +21,9 @@
 #include <jobs/job_export_pcb_3d.h>
 #include <jobs/job_export_pcb_ipc2581.h>
 #include <jobs/job_export_pcb_odb.h>
+#include <jobs/job_export_pcb_pdf.h>
+#include <jobs/job_export_pcb_png.h>
+#include <jobs/job_export_pcb_pos.h>
 #include <jobs/job_export_pcb_plot.h>
 #include <jobs/job_export_sch_netlist.h>
 #include <jobs/job_export_sch_plot.h>
@@ -69,6 +72,31 @@ BOOST_AUTO_TEST_CASE( OdbLegacyVariantKeyStillLoads )
     JOB_EXPORT_PCB_ODB loaded;
     loaded.FromJson( json );
     BOOST_CHECK( loaded.m_variantPackaging == JOB_EXPORT_PCB_ODB::VARIANT_PACKAGING::COMBINED );
+}
+
+
+BOOST_AUTO_TEST_CASE( OutputPathFollowsTheJobVariant )
+{
+    JOB_EXPORT_PCB_PDF plot;
+    plot.FromJson( nlohmann::json{ { "variant", "Variant A" } } );
+    plot.m_variant = wxS( "Variant B" );
+    BOOST_CHECK_EQUAL( plot.ResolveOutputPath( wxS( "out-${VARIANT}.pdf" ), false, nullptr ),
+                       wxString( wxS( "out-Variant B.pdf" ) ) );
+
+    JOB_EXPORT_PCB_POS pos;
+    pos.m_variant = wxS( "Variant A" );
+    BOOST_CHECK_EQUAL( pos.ResolveOutputPath( wxS( "pos-${VARIANT}.pos" ), false, nullptr ),
+                       wxString( wxS( "pos-Variant A.pos" ) ) );
+
+    JOB_EXPORT_PCB_POS legacy;
+    legacy.SetVarOverrides( { { wxS( "VARIANT" ), wxS( "release" ) } } );
+    BOOST_CHECK_EQUAL( legacy.ResolveOutputPath( wxS( "pos-${VARIANT}.pos" ), false, nullptr ),
+                       wxString( wxS( "pos-release.pos" ) ) );
+
+    JOB_EXPORT_PCB_IPC2581 ipc;
+    ipc.m_variantNames = { wxS( "Variant A" ) };
+    BOOST_CHECK_EQUAL( ipc.ResolveOutputPath( wxS( "fab-${VARIANT}.xml" ), false, nullptr ),
+                       wxString( wxS( "fab-Variant A.xml" ) ) );
 }
 
 
@@ -323,6 +351,23 @@ BOOST_AUTO_TEST_CASE( PcbPlotVariantRoundTrip )
     loaded.FromJson( j );
 
     BOOST_CHECK( loaded.m_variant == wxS( "VarPlot" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( PcbPngColorThemeRoundTrip )
+{
+    JOB_EXPORT_PCB_PNG job;
+    job.m_colorTheme = wxS( "_builtin_classic" );
+
+    nlohmann::json j;
+    job.ToJson( j );
+
+    BOOST_CHECK_EQUAL( j.value( "color_theme", "" ), "_builtin_classic" );
+
+    JOB_EXPORT_PCB_PNG loaded;
+    loaded.FromJson( j );
+
+    BOOST_CHECK( loaded.m_colorTheme == wxS( "_builtin_classic" ) );
 }
 
 

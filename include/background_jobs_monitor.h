@@ -23,10 +23,12 @@
 
 #include <kicommon.h>
 #include <widgets/progress_reporter_base.h>
+#include <wx/gdicmn.h>
 #include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <vector>
 
@@ -38,7 +40,6 @@ class BACKGROUND_JOB_REPORTER;
 class BACKGROUND_JOB_LIST;
 class BACKGROUND_JOBS_MONITOR;
 class wxWindow;
-class wxCloseEvent;
 class wxWindowDestroyEvent;
 
 class KICOMMON_API BACKGROUND_JOB_REPORTER : public PROGRESS_REPORTER_BASE
@@ -65,7 +66,9 @@ private:
     bool updateUI() override;
 
     BACKGROUND_JOBS_MONITOR* m_monitor;
-    std::shared_ptr<BACKGROUND_JOB> m_job;
+
+    // The job owns its reporter so a strong reference here would leak both
+    std::weak_ptr<BACKGROUND_JOB> m_job;
     wxString m_title;
     wxString m_report;
 };
@@ -138,12 +141,7 @@ public:
 
 private:
     /**
-     * Handles removing the shown list window from our list of shown windows
-     */
-    void onListWindowClosed( wxCloseEvent& aEvent );
-
-    /**
-     * Handles a list window that its parent destroys without a close event
+     * Handles removing a destroyed list window from our list of shown windows
      */
     void onListWindowDestroyed( wxWindowDestroyEvent& aEvent );
 
@@ -160,6 +158,12 @@ private:
     void jobUpdated( std::shared_ptr<BACKGROUND_JOB> aJob );
 
     /**
+     * Post a refresh of aStatusBar from the front job unless one is already queued.
+     * Call with m_mutex held so the status bar cannot be unregistered and freed meanwhile.
+     */
+    void queueStatusBarUpdate( KISTATUSBAR* aStatusBar );
+
+    /**
      * Holds a reference to all active background jobs
      * Access to this vector should be protected by locks since threads may Create or Remove at will
      * to register their activity
@@ -171,6 +175,10 @@ private:
 
     /// Mutex to protect access to m_jobs, m_shownDialogs and m_statusBars
     mutable std::shared_mutex m_mutex;
+
+    /// Status bars with a refresh queued, so a burst of job updates costs each one a single refresh
+    std::set<KISTATUSBAR*> m_pendingStatusBars;
+    std::mutex             m_pendingMutex;
 };
 
 #endif

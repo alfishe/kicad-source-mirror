@@ -102,8 +102,13 @@ enum ERCE_T
     ERCE_VARIANT_SYMBOL_INVALID,            ///< Variant symbol override LIB_ID cannot be resolved.
     ERCE_VARIANT_SYMBOL_INCOMPATIBLE,       ///< Variant symbol override fails pin compatibility.
     ERCE_WIRED_IMPLICIT_POWER,              ///< Wired hidden power input also joins its global net by name.
+    ERCE_EMPTY_POWER_VALUE,                 ///< Power symbol has no value, so it names no net.
+    ERCE_DUPLICATE_SHEET_SUFFIX,            ///< Two uses of one sheet file share a reference suffix.
+    ERCE_REF_SUFFIX_MISMATCH,               ///< Saved reference lacks the suffix of its reused sheet.
 
-    ERCE_LAST = ERCE_WIRED_IMPLICIT_POWER,
+    ERCE_LIB_PART_NOT_RELEASED,             ///< A team library part is placed unreleased or differs from its release.
+
+    ERCE_LAST = ERCE_LIB_PART_NOT_RELEASED,
 
     ERCE_DUPLICATE_PIN_ERROR,
     ERCE_PIN_TO_PIN_WARNING, // pin connected to an other pin: warning level

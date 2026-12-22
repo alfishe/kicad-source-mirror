@@ -34,6 +34,7 @@
 #include <wx/string.h>
 
 #include <array>
+#include <functional>
 #include <map>
 #include <optional>
 
@@ -97,6 +98,9 @@ struct KICOMMON_API SCENE_SHAPE
     /// and the rendered scene without relying on bbox equality (two distinct
     /// changes can share an enclosing rectangle).
     KIID_PATH changeId;
+
+    /// Every change a net shape merges, changeId first. Empty for a shape of a single change.
+    std::vector<KIID_PATH> mergedChangeIds;
 
     using PolygonList = std::vector<std::vector<std::vector<VECTOR2I>>>;
     PolygonList polygons;
@@ -164,6 +168,9 @@ struct KICOMMON_API DOCUMENT_GEOMETRY
     std::vector<DOCUMENT_SEGMENT> segments;
     std::vector<DOCUMENT_POLYGON> polygons;
     std::vector<DOCUMENT_CIRCLE>  circles;
+
+    /// Board layer names, including user-assigned ones. Empty for documents without a board.
+    std::map<PCB_LAYER_ID, wxString> layerNames;
 
     bool Empty() const { return segments.empty() && polygons.empty() && circles.empty(); }
 };
@@ -269,11 +276,13 @@ inline const EDA_IU_SCALE& IuScaleForDocKind( DOC_KIND aKind )
 
 
 /**
- * Color theme. Defaults are tuned for light backgrounds; the interactive
- * widget overrides per the user's theme.
+ * Diff colors with defaults for light backgrounds. Use ForText for status labels and text diffs.
  */
 struct KICOMMON_API DIFF_COLOR_THEME
 {
+    /// Resolve change colors for UI text. Pass the desktop theme captured on the UI thread.
+    static DIFF_COLOR_THEME ForText( bool aDarkTheme );
+
     KIGFX::COLOR4D added = KIGFX::COLOR4D( 0.20, 0.65, 0.20, 1.0 );      // green
     KIGFX::COLOR4D removed = KIGFX::COLOR4D( 0.80, 0.20, 0.20, 1.0 );    // red
     KIGFX::COLOR4D modified = KIGFX::COLOR4D( 0.85, 0.65, 0.10, 1.0 );   // amber
@@ -286,6 +295,17 @@ struct KICOMMON_API DIFF_COLOR_THEME
     /// added/removed/modified overlays.
     KIGFX::COLOR4D reference = KIGFX::COLOR4D( 0.38, 0.38, 0.38, 0.55 );
     KIGFX::COLOR4D comparison = KIGFX::COLOR4D( 0.38, 0.38, 0.38, 0.55 );
+
+    /// Color of an added, removed or modified element.
+    const KIGFX::COLOR4D& ForKind( KICAD_DIFF::CHANGE_KIND aKind ) const
+    {
+        switch( aKind )
+        {
+        case KICAD_DIFF::CHANGE_KIND::ADDED: return added;
+        case KICAD_DIFF::CHANGE_KIND::REMOVED: return removed;
+        default: return modified;
+        }
+    }
 };
 
 
@@ -317,6 +337,36 @@ KICOMMON_API CATEGORY CategoryFor( CHANGE_KIND aKind );
  * clip the geometry to the change cluster's bbox.
  */
 KICOMMON_API void ExpandBBoxToGeometry( DIFF_SCENE& aScene );
+
+
+/// Gives the bounding box of a change's item in the older version, or std::nullopt where that version has none
+using CHANGE_BOX_LOOKUP = std::function<std::optional<BOX2I>( const KIID_PATH& )>;
+
+
+/**
+ * The two halves of a side by side view. The reference half shows what was there, with the removed and modified
+ * items marked where the older version has them. The comparison half shows what is there now, with every change
+ * marked on it. The documentBBox goes to both, so the halves fit the same area.
+ */
+struct KICOMMON_API SIDE_BY_SIDE_SCENES
+{
+    DIFF_SCENE reference;
+    DIFF_SCENE comparison;
+};
+
+/// @param aOlderBox places the modified marks on the reference half, which leaves out an item it has no box for
+KICOMMON_API SIDE_BY_SIDE_SCENES SplitSceneBySide( const DIFF_SCENE& aScene, const CHANGE_BOX_LOOKUP& aOlderBox );
+
+
+/**
+ * The box both halves of a side by side view open on, so they start at the same place and pan together.
+ *
+ * It frames the first change in both versions, since a moved item sits somewhere else in the older one, and grows
+ * to at least 50 mm square so a small change is readable.
+ *
+ * @return std::nullopt when no change has an extent.
+ */
+KICOMMON_API std::optional<BOX2I> SideBySideFocusBox( const DIFF_SCENE& aScene, const CHANGE_BOX_LOOKUP& aOlderBox );
 
 
 /**
@@ -388,6 +438,29 @@ KICOMMON_API wxString ChangeDisplayLabel( const ITEM_CHANGE& aChange );
  * silently returning grey.
  */
 KICOMMON_API KIGFX::COLOR4D ThemeColorFor( const DIFF_COLOR_THEME& aTheme, CATEGORY aCategory );
+
+
+/**
+ * The colour each changed item draws in, and the category it belongs to.
+ *
+ * A removed item lives only in the older document and an added one only in the newer, so the
+ * two colour maps are not the same. The categories drive the canvas category filters.
+ */
+struct KICOMMON_API CHANGE_COLORS
+{
+    std::map<KIID, KIGFX::COLOR4D> reference;
+    std::map<KIID, KIGFX::COLOR4D> comparison;
+    std::map<KIID, CATEGORY>       categories;
+};
+
+
+/**
+ * Collect the colour of every changed item in aDiff, nested children included.
+ *
+ * A canvas given no colours draws every item in the neutral context grey, leaving only the
+ * overlay boxes to mark a change.
+ */
+KICOMMON_API CHANGE_COLORS BuildChangeColors( const DOCUMENT_DIFF& aDiff, const DIFF_COLOR_THEME& aTheme );
 
 
 /**

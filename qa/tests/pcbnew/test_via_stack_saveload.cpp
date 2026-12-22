@@ -429,6 +429,20 @@ BOOST_AUTO_TEST_CASE( InvalidSpanBuildsNothing )
     BOOST_CHECK( !PCB_VIA_STACK::IsSpanValid( board.get(), UNDEFINED_LAYER, In2_Cu ) );
     BOOST_CHECK( PCB_VIA_STACK::IsSpanValid( board.get(), F_Cu, In2_Cu ) );
     BOOST_CHECK( PCB_VIA_STACK::IsSpanValid( board.get(), F_Cu, B_Cu ) );
+    BOOST_CHECK( !PCB_VIA_STACK::IsSpanValid( nullptr, F_Cu, B_Cu ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( DetachedStackCanBeFlipped )
+{
+    PCB_VIA_STACK stack;
+    stack.SetStartLayer( F_Cu );
+    stack.SetEndLayer( In1_Cu );
+
+    stack.Flip( VECTOR2I( 0, 0 ), FLIP_DIRECTION::LEFT_RIGHT );
+
+    BOOST_CHECK_EQUAL( stack.GetStartLayer(), B_Cu );
+    BOOST_CHECK_EQUAL( stack.GetEndLayer(), In1_Cu );
 }
 
 
@@ -1090,7 +1104,7 @@ BOOST_AUTO_TEST_CASE( PlacedStackCommitState )
         // Parented to the stack and promotable to it, which is how selection works.
         BOOST_CHECK_EQUAL( via->GetParentGroup(), static_cast<EDA_GROUP*>( stack ) );
 
-        EDA_GROUP* top = PCB_GROUP::TopLevelGroup( via, nullptr, false );
+        EDA_GROUP* top = PCB_GROUP::TopLevelGroup( *via, nullptr, false );
         BOOST_CHECK_EQUAL( top, static_cast<EDA_GROUP*>( stack ) );
 
         // No leftover edit flags that would make items invisible to hit testing.
@@ -1400,7 +1414,7 @@ BOOST_AUTO_TEST_CASE( PlacedStackClickCollection )
     {
         if( collector[i]->Type() == PCB_VIA_T )
         {
-            BOOST_CHECK_EQUAL( PCB_GROUP::TopLevelGroup( collector[i], nullptr, false ),
+            BOOST_CHECK_EQUAL( PCB_GROUP::TopLevelGroup( *collector[i], nullptr, false ),
                                static_cast<EDA_GROUP*>( stack ) );
         }
     }
@@ -1901,10 +1915,7 @@ BOOST_AUTO_TEST_CASE( MovingAStackReusesItsMembers )
 // alongside a deliberate file format change.
 BOOST_AUTO_TEST_CASE( GoldenFileStillLoads )
 {
-    std::string path = KI_TEST::GetPcbnewTestDataDir() + "via_stacks.kicad_pcb";
-
-    std::unique_ptr<BOARD> board = ::KI_TEST::ReadBoardFromFileOrStream( path );
-    BOOST_REQUIRE( board );
+    std::unique_ptr<BOARD> board = KI_TEST::RequireBoardFromPcbnewQAData( "via_stacks.kicad_pcb" );
 
     BOOST_REQUIRE_EQUAL( board->Generators().size(), 2u );
 
@@ -2670,9 +2681,7 @@ private:
 // A drag regenerates inside one commit, so members added by an earlier motion event must be freed
 BOOST_AUTO_TEST_CASE( RegenerateFreesMembersAddedEarlierInTheCommit )
 {
-    std::unique_ptr<BOARD> board =
-            ::KI_TEST::ReadBoardFromFileOrStream( KI_TEST::GetPcbnewTestDataDir() + "via_stacks.kicad_pcb" );
-    BOOST_REQUIRE( board );
+    std::unique_ptr<BOARD> board = KI_TEST::RequireBoardFromPcbnewQAData( "via_stacks.kicad_pcb" );
 
     TOOL_MANAGER mgr;
     mgr.SetEnvironment( board.get(), nullptr, nullptr, nullptr, nullptr );

@@ -24,6 +24,7 @@
 #include "pns_item.h"
 #include "pns_line.h"
 #include "pns_router.h"
+#include "pns_utils.h"
 
 #include <geometry/shape_compound.h>
 #include <geometry/shape_poly_set.h>
@@ -212,14 +213,17 @@ bool ITEM::collideSimple( const ITEM* aHead, const NODE* aNode, int aLayer,
     {
         clearance = -1;
     }
-    else if( aCtx && aCtx->options.m_overrideClearance >= 0 )
-    {
-        clearance = aCtx->options.m_overrideClearance;
-    }
     else
     {
-        clearance = aNode->GetClearance( this, aHead, aCtx ? aCtx->options.m_useClearanceEpsilon
-                                                           : false );
+        const COLLISION_SEARCH_OPTIONS defaultOptions;
+        if ( aCtx )
+        {
+            clearance = aNode->GetClearance( this, aHead, aCtx->options.m_useClearanceEpsilon, aCtx->options );
+        }
+        else
+        {
+            clearance = aNode->GetClearance( this, aHead, false, defaultOptions );
+        }
     }
 
     if( clearance >= 0 )
@@ -237,6 +241,15 @@ bool ITEM::collideSimple( const ITEM* aHead, const NODE* aNode, int aLayer,
 
         if( !shapeI || !shapeH )
             return false;
+
+        int collisionClearance = clearance;
+
+        if( aCtx && aCtx->options.m_hullRoundingTolerance > 0 && m_kind == SEGMENT_T
+            && aHead->m_kind == SEGMENT_T && shapeI->Type() == SH_SEGMENT && shapeH->Type() == SH_SEGMENT
+            && SegmentHullUsesNormalBranch( *static_cast<const SHAPE_SEGMENT*>( shapeI ), clearance ) )
+        {
+            collisionClearance = std::max( 0, clearance - aCtx->options.m_hullRoundingTolerance + 1 );
+        }
 
         if( checkCastellation || checkNetTie )
         {
@@ -278,7 +291,7 @@ bool ITEM::collideSimple( const ITEM* aHead, const NODE* aNode, int aLayer,
             // The extra "1" here is to account for the fact that the hulls are built to exactly
             // the clearance distance, so we need to allow for no collision when exactly at the
             // clearance distance.
-            if( shapeH->Collide( shapeI, clearance + lineWidthH + lineWidthI - 1 ) )
+            if( shapeH->Collide( shapeI, collisionClearance + lineWidthH + lineWidthI - 1 ) )
             {
                 if( aCtx )
                 {

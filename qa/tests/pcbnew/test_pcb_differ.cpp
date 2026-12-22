@@ -24,11 +24,13 @@
 #include <qa_utils/wx_utils/unit_test_utils.h>
 #include <pcbnew_utils/board_test_utils.h>
 
+#include <diff_merge/diff_scene.h>
 #include <diff_merge/pcb_differ.h>
 #include <diff_merge/pcb_geometry_extractor.h>
 
 #include <board.h>
 #include <board_item.h>
+#include <eda_units.h>
 #include <pad.h>
 #include <pcb_field.h>
 #include <pcb_track.h>
@@ -159,6 +161,35 @@ BOOST_AUTO_TEST_CASE( WidthChangeProducesPropertyDelta )
 }
 
 
+BOOST_AUTO_TEST_CASE( TitleBlockEditSurfacesAsDocumentChange )
+{
+    // Both sides are set here, so the fixture's own revision cannot hide a missing delta.
+    m_before->GetTitleBlock().SetRevision( wxS( "A" ) );
+    m_after->GetTitleBlock().SetRevision( wxS( "B" ) );
+
+    PCB_DIFFER    differ( m_before.get(), m_after.get() );
+    DOCUMENT_DIFF result = differ.Diff();
+
+    BOOST_REQUIRE_EQUAL( result.changes.size(), 1u );
+    BOOST_CHECK( result.changes[0].id.empty() );
+    BOOST_CHECK( result.changes[0].kind == CHANGE_KIND::MODIFIED );
+
+    bool foundRevisionDelta = false;
+
+    for( const PROPERTY_DELTA& d : result.changes[0].properties )
+    {
+        if( d.name == DOC_PROP_REVISION )
+        {
+            foundRevisionDelta = true;
+            BOOST_CHECK_EQUAL( d.before.AsString().ToStdString(), "A" );
+            BOOST_CHECK_EQUAL( d.after.AsString().ToStdString(), "B" );
+        }
+    }
+
+    BOOST_CHECK_MESSAGE( foundRevisionDelta, "Expected a title block delta after changing the board revision" );
+}
+
+
 BOOST_AUTO_TEST_CASE( RoutingChangesCarryNetNamesForPresentationGrouping )
 {
     BOARD_ITEM_SET                 items = m_after->GetItemSet();
@@ -249,6 +280,50 @@ BOOST_AUTO_TEST_CASE( ChildEditOnFootprintNestsUnderFootprintRecord )
     BOOST_CHECK( result.changes[0].children[0].kind == CHANGE_KIND::MODIFIED );
     BOOST_CHECK_EQUAL( result.changes[0].children[0].id.back().AsString().ToStdString(),
                        pad->m_Uuid.AsString().ToStdString() );
+}
+
+
+BOOST_AUTO_TEST_CASE( FootprintMoveDisplaysInUserUnits )
+{
+    FOOTPRINT* fp = nullptr;
+
+    for( BOARD_ITEM* item : m_after->GetItemSet() )
+    {
+        if( item && item->Type() == PCB_FOOTPRINT_T )
+        {
+            fp = static_cast<FOOTPRINT*>( item );
+            break;
+        }
+    }
+
+    BOOST_REQUIRE( fp );
+
+    const int before = fp->GetX();
+    const int after = before + pcbIUScale.mmToIU( 0.5 );
+    fp->SetX( after );
+
+    PCB_DIFFER    differ( m_before.get(), m_after.get() );
+    DOCUMENT_DIFF result = differ.Diff();
+
+    BOOST_REQUIRE_EQUAL( result.changes.size(), 1u );
+
+    const EDA_IU_SCALE& scale = IuScaleForDocKind( DocKindFromDocType( result.docType ) );
+    bool                found = false;
+
+    for( const PROPERTY_DELTA& d : result.changes[0].properties )
+    {
+        if( d.name != wxS( "Position X" ) )
+            continue;
+
+        const wxString expectedBefore = EDA_UNIT_UTILS::UI::StringFromValue( pcbIUScale, EDA_UNITS::MM, before, true );
+        const wxString expectedAfter = EDA_UNIT_UTILS::UI::StringFromValue( pcbIUScale, EDA_UNITS::MM, after, true );
+
+        found = true;
+        BOOST_CHECK_EQUAL( d.before.ToDisplayString( EDA_UNITS::MM, scale ), expectedBefore );
+        BOOST_CHECK_EQUAL( d.after.ToDisplayString( EDA_UNITS::MM, scale ), expectedAfter );
+    }
+
+    BOOST_CHECK( found );
 }
 
 
@@ -412,6 +487,42 @@ BOOST_AUTO_TEST_CASE( ExtractedGeometryCarriesBoardLayers )
     }
 
     BOOST_CHECK( segmentWithLayer );
+}
+
+
+// A large board spends its diff in the item loops, so a cancel acts only if they report, even within a footprint
+BOOST_AUTO_TEST_CASE( DiffReportsEvery64ItemsAndFootprintParts )
+{
+    BOARD  empty;
+    size_t items = m_after->GetItemSet().size();
+    size_t parts = 0;
+
+    for( const FOOTPRINT* fp : m_after->Footprints() )
+        parts += fp->Pads().size() + fp->GraphicalItems().size() + fp->Zones().size() + fp->GetFields().size();
+
+    auto loopReports = []( const BOARD* aBefore, const BOARD* aAfter )
+    {
+        PCB_DIFFER            differ( aBefore, aAfter );
+        KICAD_DIFFER::OPTIONS options = differ.GetOptions();
+        size_t                reports = 0;
+
+        options.progress = [&reports]( double aFraction )
+        {
+            if( aFraction > 0.15 )
+                reports++;
+        };
+
+        differ.SetOptions( options );
+        differ.Diff();
+
+        return reports;
+    };
+
+    // Each part ticks once as it is described and again as it is compared, plus the diff's final report
+    const size_t expected = items / 64 + 2 * parts / 64 + 1;
+
+    BOOST_CHECK_GE( loopReports( m_before.get(), m_after.get() ), expected );
+    BOOST_CHECK_GE( loopReports( &empty, m_after.get() ), expected );
 }
 
 

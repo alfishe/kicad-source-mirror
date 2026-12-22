@@ -82,6 +82,16 @@ public:
     {
     }
 
+    /**
+     * Append a child in constant time.
+     *
+     * wxXmlNode::AddChild() walks the child list to find its end, so filling a node with n
+     * children costs O(n^2).  The end of the list is cached instead.
+     */
+    void AddChild( wxXmlNode* aChild ) override;
+
+    bool RemoveChild( wxXmlNode* aChild ) override;
+
     void AddAttribute( const wxString& aName, const wxString& aValue ) override;
 
     void AddAttribute( const wxString& aName, int aValue );
@@ -90,7 +100,7 @@ public:
 
     void AddAttribute( wxXmlAttribute* aAttr ) override
     {
-        wxASSERT_MSG( dynamic_cast<XATTR*>( aAttr ), "use XATTR instead of wxXmlAttribute!" );
+        wxCHECK_RET( dynamic_cast<XATTR*>( aAttr ), "use XATTR instead of wxXmlAttribute!" );
         return wxXmlNode::AddAttribute( aAttr );
     }
 
@@ -135,6 +145,9 @@ public:
      */
     wxString Format() const;
 
+private:
+    /// Cached end of the child list
+    wxXmlNode* m_lastChild = nullptr;
 };
 
 #endif  // XNODE_H_

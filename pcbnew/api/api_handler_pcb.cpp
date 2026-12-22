@@ -27,10 +27,12 @@
 #include <common.h>
 #include <fmt.h>
 #include <api/api_handler_pcb.h>
+#include <api/api_pcb_annotation.h>
 #include <api/api_pcb_utils.h>
 #include <api/api_enums.h>
 #include <api/api_server.h>
 #include <api/api_utils.h>
+#include <api/internal/annotation.pb.h>
 #include <api/common/commands/library_commands.pb.h>
 #include <api/cross_probe_client.h>
 #include <wx/log.h>
@@ -52,15 +54,19 @@
 #include <pcb_text.h>
 #include <pcb_textbox.h>
 #include <pcb_track.h>
+#include <generators/pcb_via_stack.h>
 #include <pcbnew_id.h>
 #include <pcb_marker.h>
+#include <pcb_3d_body.h>
 #include <pcb_point.h>
 #include <kiway.h>
+#include <drc/drc_engine.h>
 #include <drc/drc_item.h>
 #include <jobs/job_export_pcb_3d.h>
 #include <jobs/job_export_pcb_dxf.h>
 #include <jobs/job_export_pcb_drill.h>
 #include <jobs/job_export_pcb_gencad.h>
+#include <jobs/job_export_pcb_specctra_dsn.h>
 #include <jobs/job_export_pcb_gerber.h>
 #include <jobs/job_export_pcb_gerbers.h>
 #include <jobs/job_export_pcb_idf.h>
@@ -82,6 +88,7 @@
 #include <netlist_reader/board_netlist_updater.h>
 #include <netlist_reader/pcb_netlist.h>
 #include <project.h>
+#include <project/project_file.h>
 #include <tool/actions.h>
 #include <string_utils.h>
 #include <tool/tool_manager.h>
@@ -93,6 +100,9 @@
 #include <zone_filler.h>
 
 #include <api/common/types/base_types.pb.h>
+
+#include <specctra_import_export/specctra.h>
+#include <reporter.h>
 #include <api/board/board_rules.pb.h>
 #include <connectivity/connectivity_data.h>
 #include <google/protobuf/util/json_util.h>
@@ -105,6 +115,7 @@
 #include <wx/ffile.h>
 
 using namespace kiapi::common::commands;
+using namespace kiapi::internal;
 using namespace kiapi::board::commands;
 using types::CommandStatus;
 using types::DocumentType;
@@ -150,6 +161,18 @@ API_HANDLER_PCB::API_HANDLER_PCB( std::shared_ptr<PCB_CONTEXT> aContext, PCB_EDI
             &API_HANDLER_PCB::handleGetNetClassForNets );
     registerHandler<RefillZones, Empty>( &API_HANDLER_PCB::handleRefillZones );
     registerHandler<ImportNetlist, ImportNetlistResponse>( &API_HANDLER_PCB::handleImportNetlist );
+    registerHandler<kiapi::common::commands::UpdateBoardFromSchematic,
+                    kiapi::common::commands::ForwardAnnotationResponse>(
+            &API_HANDLER_PCB::handleUpdateBoardFromSchematic );
+    registerHandler<ImportSpecctraSession, ImportSpecctraSessionResponse>(
+            &API_HANDLER_PCB::handleImportSpecctraSession );
+    registerHandler<kiapi::board::tasks::StartRefillZonesTask, kiapi::common::tasks::StartTaskResponse>(
+            &API_HANDLER_PCB::handleStartRefillZonesTask );
+    registerHandler<kiapi::board::tasks::StartDrcTask,
+                    kiapi::common::tasks::StartTaskResponse>(
+            &API_HANDLER_PCB::handleStartDrcTask );
+    registerHandler<kiapi::board::tasks::GetDrcTaskResult, kiapi::board::tasks::DrcTaskResult>(
+            &API_HANDLER_PCB::handleGetDrcTaskResult, true );
 
     registerHandler<GetBoardEditorAppearanceSettings, BoardEditorAppearanceSettings>(
             &API_HANDLER_PCB::handleGetBoardEditorAppearanceSettings );
@@ -190,6 +213,8 @@ API_HANDLER_PCB::API_HANDLER_PCB( std::shared_ptr<PCB_CONTEXT> aContext, PCB_EDI
             &API_HANDLER_PCB::handleRunBoardJobExportDrill );
     registerHandler<RunBoardJobExportPosition, types::RunJobResponse>(
             &API_HANDLER_PCB::handleRunBoardJobExportPosition );
+    registerHandler<RunBoardJobExportSpecctraDsn, types::RunJobResponse>(
+            &API_HANDLER_PCB::handleRunBoardJobExportSpecctraDsn );
     registerHandler<RunBoardJobExportGencad, types::RunJobResponse>(
             &API_HANDLER_PCB::handleRunBoardJobExportGencad );
     registerHandler<RunBoardJobExportIpc2581, types::RunJobResponse>(
@@ -212,6 +237,119 @@ API_HANDLER_PCB::API_HANDLER_PCB( std::shared_ptr<PCB_CONTEXT> aContext, PCB_EDI
 
     registerHandler<PlaceFootprintFromLibrary, PlaceFromLibraryResponse>(
             &API_HANDLER_PCB::handlePlaceFootprintFromLibrary );
+}
+
+
+bool API_HANDLER_PCB::processApiRequest( KIWAY::FACE_T aFace, const std::string& aRequest,
+                                         std::string& aResponse )
+{
+    KIWAY* kiway = pcbContext()->GetKiway();
+
+    return kiway && kiway->ProcessApiRequest( aFace, aRequest, aResponse );
+}
+
+
+bool API_HANDLER_PCB::HandleInternalApiRequest( const std::string& aRequest, std::string& aResponse )
+{
+    ApiRequest envelope;
+
+    if( !envelope.ParseFromString( aRequest ) )
+        return false;
+
+    ApiResponse response;
+    WX_STRING_REPORTER reporter;
+
+    auto finish =
+            [&]( const google::protobuf::Message& aMessage, bool aSuccess )
+            {
+                response.mutable_message()->PackFrom( aMessage );
+
+                if( aSuccess )
+                {
+                    response.mutable_status()->set_status( kiapi::common::AS_OK );
+                }
+                else
+                {
+                    response.mutable_status()->set_status( kiapi::common::AS_BAD_REQUEST );
+                    response.mutable_status()->set_error_message( reporter.GetMessages().ToUTF8() );
+                }
+
+                aResponse = response.SerializeAsString();
+                return true;
+            };
+
+    auto reject =
+            [&]( const ApiResponseStatus& aStatus )
+            {
+                *response.mutable_status() = aStatus;
+                aResponse = response.SerializeAsString();
+                return true;
+            };
+
+    // TODO(JE) for now we only have two requests so this is inline.  Factor out later if needed.
+
+    GenerateNetlistRequest netlistRequest;
+
+    if( envelope.message().UnpackTo( &netlistRequest ) )
+    {
+        if( HANDLER_RESULT<bool> validation = validateDocument( netlistRequest.document() ); !validation )
+        {
+            return reject( validation.error() );
+        }
+
+        if( !m_commits.empty() )
+        {
+            ApiResponseStatus e;
+            e.set_status( ApiStatusCode::AS_BUSY );
+            e.set_error_message( "annotation cannot run while a commit is open" );
+            return reject( e );
+        }
+
+        if( std::optional<ApiResponseStatus> busy = checkForBusy() )
+            return reject( *busy );
+
+        GenerateNetlistResponse result;
+        std::string                              netlist;
+
+        result.set_success( GenerateBoardNetlist( *board(), netlist ) );
+        result.set_netlist( netlist );
+
+        return finish( result, result.success() );
+    }
+
+    RelinkFootprintsRequest relinkRequest;
+
+    if( envelope.message().UnpackTo( &relinkRequest ) )
+    {
+        if( HANDLER_RESULT<bool> validation = validateDocument( relinkRequest.board() ); !validation )
+        {
+            return reject( validation.error() );
+        }
+
+        if( !m_commits.empty() )
+        {
+            ApiResponseStatus e;
+            e.set_status( ApiStatusCode::AS_BUSY );
+            e.set_error_message( "annotation cannot run while a commit is open" );
+            return reject( e );
+        }
+
+        if( std::optional<ApiResponseStatus> busy = checkForBusy() )
+            return reject( *busy );
+
+        ANNOTATION_RESULT updateResult;
+
+        RelinkFootprintsResponse result;
+        result.set_success(
+                RelinkFootprints( *pcbContext(), relinkRequest.schematic_netlist(), updateResult, reporter ) );
+        result.set_error_count( updateResult.errorCount );
+        result.set_warning_count( updateResult.warningCount );
+        result.set_report( reporter.GetMessages().ToUTF8() );
+
+        return finish( result, result.success() );
+    }
+
+    return false;
 }
 
 
@@ -462,6 +600,9 @@ static const std::vector<KICAD_T> s_allowedBoardTypes = {
     PCB_TEXT_T,
     PCB_TEXTBOX_T,
     PCB_TABLE_T,
+    PCB_DRILL_CHART_T,
+    PCB_STACKUP_TABLE_T,
+    PCB_DRILL_MAP_T,
     PCB_TRACE_T,
     PCB_ARC_T,
     PCB_VIA_T,
@@ -472,7 +613,8 @@ static const std::vector<KICAD_T> s_allowedBoardTypes = {
     PCB_BARCODE_T,
     PCB_CONSTRAINT_T,
     PCB_GRID_ITEM_T,
-    PCB_POINT_T
+    PCB_POINT_T,
+    PCB_3D_BODY_T
 };
 
 
@@ -493,8 +635,7 @@ HANDLER_RESULT<GetItemsResponse> API_HANDLER_PCB::handleGetItems( const HANDLER_
 
     BOARD* board = this->board();
     std::vector<BOARD_ITEM*> items;
-    std::set<KICAD_T> typesRequested, typesInserted;
-    bool handledAnything = false;
+    std::set<KICAD_T> typesRequested, typesHandled;
 
     std::vector<KICAD_T> requestedTypes = parseRequestedItemTypes( aCtx.Request.types() );
 
@@ -505,7 +646,7 @@ HANDLER_RESULT<GetItemsResponse> API_HANDLER_PCB::handleGetItems( const HANDLER_
     {
         typesRequested.emplace( type );
 
-        if( typesInserted.count( type ) )
+        if( typesHandled.count( type ) )
             continue;
 
         switch( type )
@@ -513,147 +654,77 @@ HANDLER_RESULT<GetItemsResponse> API_HANDLER_PCB::handleGetItems( const HANDLER_
         case PCB_TRACE_T:
         case PCB_ARC_T:
         case PCB_VIA_T:
-            handledAnything = true;
-            std::copy( board->Tracks().begin(), board->Tracks().end(),
-                       std::back_inserter( items ) );
-            typesInserted.insert( { PCB_TRACE_T, PCB_ARC_T, PCB_VIA_T } );
+            std::ranges::copy( board->Tracks(), std::back_inserter( items ) );
+            typesHandled.insert( { PCB_TRACE_T, PCB_ARC_T, PCB_VIA_T } );
             break;
 
         case PCB_PAD_T:
-        {
-            handledAnything = true;
-
             for( FOOTPRINT* fp : board->Footprints() )
-            {
-                std::copy( fp->Pads().begin(), fp->Pads().end(),
-                           std::back_inserter( items ) );
-            }
+                std::ranges::copy( fp->Pads(), std::back_inserter( items ) );
 
-            typesInserted.insert( PCB_PAD_T );
+            typesHandled.insert( PCB_PAD_T );
             break;
-        }
 
         case PCB_FOOTPRINT_T:
-        {
-            handledAnything = true;
-
-            std::copy( board->Footprints().begin(), board->Footprints().end(),
-                       std::back_inserter( items ) );
-
-            typesInserted.insert( PCB_FOOTPRINT_T );
+            std::ranges::copy( board->Footprints(), std::back_inserter( items ) );
+            typesHandled.insert( PCB_FOOTPRINT_T );
             break;
-        }
 
         case PCB_SHAPE_T:
         case PCB_TABLE_T:
+        case PCB_DRILL_CHART_T:
+        case PCB_STACKUP_TABLE_T:
+        case PCB_DRILL_MAP_T:
         case PCB_TEXT_T:
         case PCB_TEXTBOX_T:
         case PCB_BARCODE_T:
         case PCB_REFERENCE_IMAGE_T:
         case PCB_GRID_ITEM_T:
-        {
-            handledAnything = true;
-            bool inserted = false;
-
-            for( BOARD_ITEM* item : board->Drawings() )
-            {
-                if( item->Type() == type )
-                {
-                    items.emplace_back( item );
-                    inserted = true;
-                }
-            }
-
-            if( inserted )
-                typesInserted.insert( type );
-
-            break;
-        }
-
         case PCB_DIMENSION_T:
-        {
-            handledAnything = true;
-            bool inserted = false;
-
             for( BOARD_ITEM* item : board->Drawings() )
             {
-                switch (item->Type()) {
-                    case PCB_DIM_ALIGNED_T:
-                    case PCB_DIM_CENTER_T:
-                    case PCB_DIM_RADIAL_T:
-                    case PCB_DIM_ORTHOGONAL_T:
-                    case PCB_DIM_LEADER_T:
-                        items.emplace_back( item );
-                        inserted = true;
-                        break;
-                    default:
-                        break;
-                }
+                if( item->Type() == type || BaseType( item->Type() ) == type )
+                    items.emplace_back( item );
             }
-            // we have to add the dimension subtypes to the requested to get them out
-            typesRequested.insert( {PCB_DIM_ALIGNED_T, PCB_DIM_CENTER_T, PCB_DIM_RADIAL_T, PCB_DIM_ORTHOGONAL_T, PCB_DIM_LEADER_T } );
 
-            if( inserted )
-                typesInserted.insert( {PCB_DIM_ALIGNED_T, PCB_DIM_CENTER_T, PCB_DIM_RADIAL_T, PCB_DIM_ORTHOGONAL_T, PCB_DIM_LEADER_T } );
-
+            typesHandled.insert( type );
             break;
-        }
 
         case PCB_ZONE_T:
-        {
-            handledAnything = true;
-
-            std::copy( board->Zones().begin(), board->Zones().end(),
-                       std::back_inserter( items ) );
-
-            typesInserted.insert( PCB_ZONE_T );
+            std::ranges::copy( board->Zones(), std::back_inserter( items ) );
+            typesHandled.insert( PCB_ZONE_T );
             break;
-        }
 
         case PCB_GROUP_T:
-        {
-            handledAnything = true;
-
-            std::copy( board->Groups().begin(), board->Groups().end(),
-                       std::back_inserter( items ) );
-
-            typesInserted.insert( PCB_GROUP_T );
+            std::ranges::copy( board->Groups(), std::back_inserter( items ) );
+            typesHandled.insert( PCB_GROUP_T );
             break;
-        }
 
         case PCB_POINT_T:
-        {
-            handledAnything = true;
-            std::copy( board->Points().begin(), board->Points().end(), std::back_inserter( items ) );
-            typesInserted.insert( PCB_POINT_T );
+            std::ranges::copy( board->Points(), std::back_inserter( items ) );
+            typesHandled.insert( PCB_POINT_T );
             break;
-        }
+
+        case PCB_3D_BODY_T:
+            // Not supported on a board context yet
+            break;
 
         case PCB_GENERATOR_T:
-        {
-            handledAnything = true;
             std::ranges::copy( board->Generators(), std::back_inserter( items ) );
-            typesInserted.insert( PCB_GENERATOR_T );
+            typesHandled.insert( PCB_GENERATOR_T );
             break;
-        }
 
         case PCB_CONSTRAINT_T:
-        {
-            handledAnything = true;
-
-            std::copy( board->Constraints().begin(), board->Constraints().end(),
-                       std::back_inserter( items ) );
-
-            typesInserted.insert( PCB_CONSTRAINT_T );
+            std::ranges::copy( board->Constraints(), std::back_inserter( items ) );
+            typesHandled.insert( PCB_CONSTRAINT_T );
             break;
-        }
 
         default:
             break;
         }
     }
 
-    if( !handledAnything )
+    if( typesHandled.empty() )
     {
         ApiResponseStatus e;
         e.set_status( ApiStatusCode::AS_BAD_REQUEST );
@@ -663,7 +734,7 @@ HANDLER_RESULT<GetItemsResponse> API_HANDLER_PCB::handleGetItems( const HANDLER_
 
     for( const BOARD_ITEM* item : items )
     {
-        if( !typesRequested.count( item->Type() ) )
+        if( !typesRequested.count( item->Type() ) && !typesRequested.count( BaseType( item->Type() ) ) )
             continue;
 
         google::protobuf::Any itemBuf;
@@ -845,7 +916,7 @@ HANDLER_RESULT<BoardDesignRulesResponse> API_HANDLER_PCB::handleGetBoardDesignRu
     constraints->mutable_silk_clearance()->set_value_nm( bds.m_SilkClearance );
     constraints->set_min_resolved_spokes( bds.m_MinResolvedSpokes );
     constraints->mutable_min_silk_text_height()->set_value_nm( bds.m_MinSilkTextHeight );
-    constraints->mutable_min_silk_text_thickness()->set_value_nm( bds.m_MinSilkTextThickness );
+    constraints->mutable_min_silk_text_thickness()->set_value_nm( bds.m_MinSilkLineWidth );
 
     kiapi::board::PredefinedSizes* sizes = rules->mutable_predefined_sizes();
 
@@ -865,6 +936,25 @@ HANDLER_RESULT<BoardDesignRulesResponse> API_HANDLER_PCB::handleGetBoardDesignRu
         pair->mutable_width()->set_value_nm( bds.m_DiffPairDimensionsList[ii].m_Width );
         pair->mutable_gap()->set_value_nm( bds.m_DiffPairDimensionsList[ii].m_Gap );
         pair->mutable_via_gap()->set_value_nm( bds.m_DiffPairDimensionsList[ii].m_ViaGap );
+    }
+
+    for( const VIA_STACK_PRESET& preset : bds.m_ViaStackPresets )
+    {
+        kiapi::board::PresetViaStack* stack = sizes->add_via_stacks();
+
+        stack->set_name( preset.m_Name.ToUTF8() );
+        stack->set_start_layer( ToProtoEnum<PCB_LAYER_ID, kiapi::board::types::BoardLayer>(
+                preset.m_StartLayer ) );
+        stack->set_end_layer( ToProtoEnum<PCB_LAYER_ID, kiapi::board::types::BoardLayer>(
+                preset.m_EndLayer ) );
+        stack->set_style( ToProtoEnum<VIA_STACK_STYLE, kiapi::board::types::ViaStackStyle>(
+                preset.m_Staggered ? VIA_STACK_STYLE::STAGGERED : VIA_STACK_STYLE::STACKED ) );
+        stack->mutable_via_size()->set_value_nm( preset.m_ViaSize );
+        stack->mutable_via_drill()->set_value_nm( preset.m_ViaDrill );
+        stack->set_use_netclass( preset.m_UseNetclass );
+        stack->set_filled( preset.m_Filled );
+        stack->set_capped( preset.m_Capped );
+        stack->mutable_pitch()->set_value_nm( preset.m_Pitch );
     }
 
     kiapi::board::SolderMaskPasteDefaults* maskPaste = rules->mutable_solder_mask_paste();
@@ -991,7 +1081,7 @@ HANDLER_RESULT<BoardDesignRulesResponse> API_HANDLER_PCB::handleSetBoardDesignRu
         newSettings.m_SilkClearance = constraints.silk_clearance().value_nm();
         newSettings.m_MinResolvedSpokes = constraints.min_resolved_spokes();
         newSettings.m_MinSilkTextHeight = constraints.min_silk_text_height().value_nm();
-        newSettings.m_MinSilkTextThickness = constraints.min_silk_text_thickness().value_nm();
+        newSettings.m_MinSilkLineWidth = constraints.min_silk_text_thickness().value_nm();
     }
 
     if( rules.has_predefined_sizes() )
@@ -1020,6 +1110,30 @@ HANDLER_RESULT<BoardDesignRulesResponse> API_HANDLER_PCB::handleSetBoardDesignRu
                     static_cast<int>( pair.width().value_nm() ),
                     static_cast<int>( pair.gap().value_nm() ),
                     static_cast<int>( pair.via_gap().value_nm() ) );
+        }
+
+        newSettings.m_ViaStackPresets.clear();
+
+        for( const kiapi::board::PresetViaStack& stack : rules.predefined_sizes().via_stacks() )
+        {
+            VIA_STACK_PRESET preset;
+
+            preset.m_Name = wxString::FromUTF8( stack.name() );
+            preset.m_StartLayer = FromProtoEnum<PCB_LAYER_ID, kiapi::board::types::BoardLayer>(
+                    stack.start_layer() );
+            preset.m_EndLayer = FromProtoEnum<PCB_LAYER_ID, kiapi::board::types::BoardLayer>(
+                    stack.end_layer() );
+            preset.m_Staggered =
+                    FromProtoEnum<VIA_STACK_STYLE, kiapi::board::types::ViaStackStyle>(
+                            stack.style() ) == VIA_STACK_STYLE::STAGGERED;
+            preset.m_ViaSize = static_cast<int>( stack.via_size().value_nm() );
+            preset.m_ViaDrill = static_cast<int>( stack.via_drill().value_nm() );
+            preset.m_UseNetclass = stack.use_netclass();
+            preset.m_Filled = stack.has_filled() ? stack.filled() : true;
+            preset.m_Capped = stack.capped();
+            preset.m_Pitch = static_cast<int>( stack.pitch().value_nm() );
+
+            newSettings.m_ViaStackPresets.push_back( preset );
         }
     }
 
@@ -1090,37 +1204,31 @@ HANDLER_RESULT<BoardDesignRulesResponse> API_HANDLER_PCB::handleSetBoardDesignRu
         newSettings.m_FillVias = viaProtection.fill();
     }
 
-    if( rules.severities_size() > 0 )
-    {
-        newSettings.m_DRCSeverities.clear();
+    newSettings.m_DRCSeverities.clear();
 
-        for( const kiapi::board::DrcSeveritySetting& severitySetting : rules.severities() )
+    for( const kiapi::board::DrcSeveritySetting& severitySetting : rules.severities() )
+    {
+        PCB_DRC_CODE ruleType =
+                FromProtoEnum<PCB_DRC_CODE, kiapi::board::DrcErrorType>( severitySetting.rule_type() );
+
+        const std::unordered_set<SEVERITY> permitted( { RPT_SEVERITY_ERROR, RPT_SEVERITY_WARNING, RPT_SEVERITY_IGNORE } );
+        SEVERITY setting = FromProtoEnum<SEVERITY, kiapi::common::types::RuleSeverity>( severitySetting.severity() );
+
+        if( !permitted.contains( setting ) )
         {
-            PCB_DRC_CODE ruleType =
-                    FromProtoEnum<PCB_DRC_CODE, kiapi::board::DrcErrorType>( severitySetting.rule_type() );
-
-            const std::unordered_set<SEVERITY> permitted( { RPT_SEVERITY_ERROR, RPT_SEVERITY_WARNING, RPT_SEVERITY_IGNORE } );
-            SEVERITY setting = FromProtoEnum<SEVERITY, kiapi::common::types::RuleSeverity>( severitySetting.severity() );
-
-            if( !permitted.contains( setting ) )
-            {
-                ApiResponseStatus e;
-                e.set_status( ApiStatusCode::AS_BAD_REQUEST );
-                e.set_error_message( fmt::format( "DRC severity must be error, warning, or ignore" ) );
-                return tl::unexpected( e );
-            }
-
-            newSettings.m_DRCSeverities[ruleType] = setting;
+            ApiResponseStatus e;
+            e.set_status( ApiStatusCode::AS_BAD_REQUEST );
+            e.set_error_message( fmt::format( "DRC severity must be error, warning, or ignore" ) );
+            return tl::unexpected( e );
         }
+
+        newSettings.m_DRCSeverities[ruleType] = setting;
     }
 
-    if( rules.exclusions_size() > 0 )
-    {
-        newSettings.m_DrcExclusions.clear();
+    newSettings.m_DrcExclusions.clear();
 
-        for( const kiapi::board::DrcExclusion& exclusion : rules.exclusions() )
-            newSettings.m_DrcExclusions.insert( DRC_EXCLUSION::FromProto( exclusion ) );
-    }
+    for( const kiapi::board::DrcExclusion& exclusion : rules.exclusions() )
+        newSettings.m_DrcExclusions.insert( DRC_EXCLUSION::FromProto( exclusion ) );
 
     std::vector<BOARD_DESIGN_SETTINGS::VALIDATION_ERROR> errors = newSettings.ValidateDesignRules();
 
@@ -1513,7 +1621,10 @@ void API_HANDLER_PCB::setDrawingSheetFileName( const wxString& aFileName )
     BASE_SCREEN::m_DrawingSheetFileName = aFileName;
 
     if( frame() )
+    {
+        frame()->Prj().GetProjectFile().m_BoardDrawingSheetFile = aFileName;
         frame()->LoadDrawingSheet();
+    }
 }
 
 
@@ -1843,6 +1954,44 @@ HANDLER_RESULT<NetClassForNetsResponse> API_HANDLER_PCB::handleGetNetClassForNet
 }
 
 
+HANDLER_RESULT<std::vector<ZONE*>> API_HANDLER_PCB::resolveZonesToFill(
+        const google::protobuf::RepeatedPtrField<kiapi::common::types::KIID>& aZoneIds ) const
+{
+    std::vector<ZONE*> toFill;
+
+    for( const types::KIID& id : aZoneIds )
+    {
+        std::optional<BOARD_ITEM*> item = getItemById( KIID( id.value() ) );
+
+        if( !item || ( *item )->Type() != PCB_ZONE_T )
+        {
+            ApiResponseStatus e;
+            e.set_status( ApiStatusCode::AS_BAD_REQUEST );
+            e.set_error_message( fmt::format( "zone with ID {} not found on the board", id.value() ) );
+            return tl::unexpected( e );
+        }
+
+        ZONE* zone = static_cast<ZONE*>( *item );
+
+        // The filler silently skips rule areas, which would turn this into a false success
+        if( zone->GetIsRuleArea() )
+        {
+            ApiResponseStatus e;
+            e.set_status( ApiStatusCode::AS_BAD_REQUEST );
+            e.set_error_message( fmt::format( "zone with ID {} is a rule area and cannot be filled",
+                                              id.value() ) );
+            return tl::unexpected( e );
+        }
+
+        // A repeated id would enqueue concurrent fill tasks for the same zone
+        if( !alg::contains( toFill, zone ) )
+            toFill.push_back( zone );
+    }
+
+    return toFill;
+}
+
+
 HANDLER_RESULT<Empty> API_HANDLER_PCB::handleRefillZones( const HANDLER_CONTEXT<RefillZones>& aCtx )
 {
     if( HANDLER_RESULT<bool> documentValidation = validateDocument( aCtx.Request.board() ); !documentValidation )
@@ -1871,46 +2020,26 @@ HANDLER_RESULT<Empty> API_HANDLER_PCB::handleRefillZones( const HANDLER_CONTEXT<
         {
             // Headless sessions have no event loop to defer to; fill synchronously through the
             // same tool the CLI jobs use.
-            mgr->GetTool<ZONE_FILLER_TOOL>()->FillAllZones( nullptr, nullptr, true );
+            if( !mgr->GetTool<ZONE_FILLER_TOOL>()->FillAllZones( nullptr, nullptr, true ) )
+            {
+                ApiResponseStatus e;
+                e.set_status( ApiStatusCode::AS_UNKNOWN );
+                e.set_error_message( "zone fill failed" );
+                return tl::unexpected( e );
+            }
         }
     }
     else
     {
-        std::vector<ZONE*> toFill;
+        HANDLER_RESULT<std::vector<ZONE*>> toFill = resolveZonesToFill( aCtx.Request.zones() );
 
-        for( const types::KIID& id : aCtx.Request.zones() )
-        {
-            std::optional<BOARD_ITEM*> item = getItemById( KIID( id.value() ) );
-
-            if( !item || ( *item )->Type() != PCB_ZONE_T )
-            {
-                ApiResponseStatus e;
-                e.set_status( ApiStatusCode::AS_BAD_REQUEST );
-                e.set_error_message( fmt::format( "zone with ID {} not found on the board", id.value() ) );
-                return tl::unexpected( e );
-            }
-
-            ZONE* zone = static_cast<ZONE*>( *item );
-
-            // The filler silently skips rule areas, which would turn this into a false success
-            if( zone->GetIsRuleArea() )
-            {
-                ApiResponseStatus e;
-                e.set_status( ApiStatusCode::AS_BAD_REQUEST );
-                e.set_error_message( fmt::format( "zone with ID {} is a rule area and cannot be filled",
-                                                  id.value() ) );
-                return tl::unexpected( e );
-            }
-
-            // A repeated id would enqueue concurrent fill tasks for the same zone
-            if( !alg::contains( toFill, zone ) )
-                toFill.push_back( zone );
-        }
+        if( !toFill )
+            return tl::unexpected( toFill.error() );
 
         std::unique_ptr<COMMIT> commit = createCommit();
         ZONE_FILLER             filler( board(), commit.get() );
 
-        if( !filler.Fill( toFill ) )
+        if( !filler.Fill( *toFill ) )
         {
             commit->Revert();
 
@@ -1926,7 +2055,96 @@ HANDLER_RESULT<Empty> API_HANDLER_PCB::handleRefillZones( const HANDLER_CONTEXT<
         mgr->GetTool<ZONE_FILLER_TOOL>()->PostFillRefresh( frame() == nullptr );
     }
 
+    onModified();
     return Empty();
+}
+
+
+HANDLER_RESULT<ForwardAnnotationResponse> API_HANDLER_PCB::handleUpdateBoardFromSchematic(
+        const HANDLER_CONTEXT<UpdateBoardFromSchematic>& aCtx )
+{
+    if( HANDLER_RESULT<bool> documentValidation = validateDocument( aCtx.Request.board() ); !documentValidation )
+        return tl::unexpected( documentValidation.error() );
+
+    if( std::optional<ApiResponseStatus> busy = checkForBusy() )
+        return tl::unexpected( *busy );
+
+    if( !m_commits.empty() )
+    {
+        ApiResponseStatus e;
+        e.set_status( ApiStatusCode::AS_BUSY );
+        e.set_error_message( "annotation cannot run while a commit is open" );
+        return tl::unexpected( e );
+    }
+
+    GenerateNetlistRequest netlistRequest;
+    *netlistRequest.mutable_document() = aCtx.Request.schematic();
+
+    // TODO(JE) factor this out if we need more commands in the future
+
+    ApiRequest envelope;
+    envelope.mutable_message()->PackFrom( netlistRequest );
+
+    std::string reply;
+
+    if( !processApiRequest( KIWAY::FACE_SCH, envelope.SerializeAsString(), reply ) )
+    {
+        ApiResponseStatus e;
+        e.set_status( ApiStatusCode::AS_NOT_READY );
+        e.set_error_message( "the schematic is not open" );
+        return tl::unexpected( e );
+    }
+
+    ApiResponse remoteResponse;
+
+    if( !remoteResponse.ParseFromString( reply ) )
+    {
+        ApiResponseStatus e;
+        e.set_status( ApiStatusCode::AS_INTERNAL_ERROR );
+        e.set_error_message( "the schematic netlist reply could not be read" );
+        return tl::unexpected( e );
+    }
+
+    if( remoteResponse.status().status() != kiapi::common::AS_OK )
+    {
+        ApiResponseStatus e;
+        e.set_status( remoteResponse.status().status() == kiapi::common::AS_UNHANDLED
+                              ? kiapi::common::AS_BAD_REQUEST
+                              : remoteResponse.status().status() );
+        e.set_error_message( remoteResponse.status().error_message() );
+        return tl::unexpected( e );
+    }
+
+    GenerateNetlistResponse netlistResult;
+
+    if( !remoteResponse.message().UnpackTo( &netlistResult ) )
+    {
+        ApiResponseStatus e;
+        e.set_status( ApiStatusCode::AS_INTERNAL_ERROR );
+        e.set_error_message( "the schematic netlist reply has an unexpected type" );
+        return tl::unexpected( e );
+    }
+
+    if( !netlistResult.success() )
+    {
+        ApiResponseStatus e;
+        e.set_status( ApiStatusCode::AS_BAD_REQUEST );
+        e.set_error_message( netlistResult.report() );
+        return tl::unexpected( e );
+    }
+
+    WX_STRING_REPORTER reporter;
+    ANNOTATION_RESULT  result;
+
+    ApplySchematicNetlist( *pcbContext(), netlistResult.netlist(), aCtx.Request.settings(), result, reporter );
+
+    ForwardAnnotationResponse response;
+    response.set_error_count( result.errorCount );
+    response.set_warning_count( result.warningCount );
+    response.set_new_footprint_count( result.newFootprintCount );
+    response.set_report( reporter.GetMessages().ToUTF8() );
+
+    return response;
 }
 
 
@@ -1954,11 +2172,18 @@ HANDLER_RESULT<ImportNetlistResponse> API_HANDLER_PCB::handleImportNetlist( cons
     PCB_CONTEXT*       ctx = pcbContext();
     WX_STRING_REPORTER reporter;
 
-    const bool lookupByTimestamp = aCtx.Request.match_mode() != NetlistMatchMode::NMM_REFERENCE;
+    ForwardAnnotationSettings settings;
+    settings.set_match_mode( aCtx.Request.match_mode() == NetlistMatchMode::NMM_REFERENCE
+                                     ? AnnotationMatchMode::AMM_REFERENCE
+                                     : AnnotationMatchMode::AMM_UUID );
+    settings.set_dry_run( aCtx.Request.dry_run() );
+    settings.set_delete_extra_footprints( aCtx.Request.delete_extra_footprints() );
+    settings.set_update_footprints( aCtx.Request.update_footprints() );
+    settings.set_transfer_groups( aCtx.Request.transfer_groups() );
+    settings.set_override_locks( aCtx.Request.override_locks() );
+    settings.set_update_fields( true );
 
     NETLIST netlist;
-    netlist.SetFindByTimeStamp( lookupByTimestamp );
-    netlist.SetReplaceFootprints( aCtx.Request.update_footprints() );
 
     if( !ctx->ReadNetlistFromFile( netlistPath.GetFullPath(), netlist, reporter ) )
     {
@@ -1970,27 +2195,63 @@ HANDLER_RESULT<ImportNetlistResponse> API_HANDLER_PCB::handleImportNetlist( cons
         return tl::unexpected( e );
     }
 
-    std::unique_ptr<BOARD_NETLIST_UPDATER> updater = ctx->MakeNetlistUpdater();
-
-    updater->SetReporter( &reporter );
-    updater->SetIsDryRun( aCtx.Request.dry_run() );
-    updater->SetLookupByTimestamp( lookupByTimestamp );
-    updater->SetDeleteUnusedFootprints( aCtx.Request.delete_extra_footprints() );
-    updater->SetReplaceFootprints( aCtx.Request.update_footprints() );
-    updater->SetTransferGroups( aCtx.Request.transfer_groups() );
-    updater->SetOverrideLocks( aCtx.Request.override_locks() );
-    updater->SetUpdateFields( true );
-
-    const bool success = updater->UpdateNetlist( netlist );
-
-    if( !aCtx.Request.dry_run() && success )
-        ctx->OnNetlistChanged( *updater );
+    ANNOTATION_RESULT result;
+    ApplyNetlist( *ctx, netlist, settings, result, reporter );
 
     ImportNetlistResponse response;
     response.set_report( reporter.GetMessages().ToUTF8() );
-    response.set_error_count( updater->GetErrorCount() );
-    response.set_warning_count( updater->GetWarningCount() );
-    response.set_new_footprint_count( updater->GetNewFootprintCount() );
+    response.set_error_count( result.errorCount );
+    response.set_warning_count( result.warningCount );
+    response.set_new_footprint_count( result.newFootprintCount );
+    return response;
+}
+
+
+HANDLER_RESULT<ImportSpecctraSessionResponse>
+API_HANDLER_PCB::handleImportSpecctraSession( const HANDLER_CONTEXT<ImportSpecctraSession>& aCtx )
+{
+    if( HANDLER_RESULT<bool> documentValidation = validateDocument( aCtx.Request.board() ); !documentValidation )
+        return tl::unexpected( documentValidation.error() );
+
+    if( std::optional<ApiResponseStatus> busy = checkForBusy() )
+        return tl::unexpected( *busy );
+
+    wxFileName sesPath( project().AbsolutePath( wxString::FromUTF8( aCtx.Request.session_path() ) ) );
+
+    if( !sesPath.IsOk() || !sesPath.FileExists() )
+    {
+        ApiResponseStatus e;
+        e.set_status( ApiStatusCode::AS_BAD_REQUEST );
+        e.set_error_message(
+                fmt::format( "session file '{}' could not be opened", sesPath.GetFullPath().ToStdString() ) );
+        return tl::unexpected( e );
+    }
+
+    int                skippedCount = 0;
+    BOARD_COMMIT*      commit = static_cast<BOARD_COMMIT*>( getCurrentCommit( aCtx.ClientName ) );
+    WX_STRING_REPORTER reporter;
+
+    try
+    {
+        DSN::ImportSpecctraSession( board(), sesPath.GetFullPath(), *commit, &reporter, &skippedCount );
+    }
+    catch( const IO_ERROR& ioe )
+    {
+        commit->Revert();
+
+        ApiResponseStatus e;
+        e.set_status( ApiStatusCode::AS_BAD_REQUEST );
+        e.set_error_message( fmt::format( "failed to import session '{}': {}", sesPath.GetFullPath().ToStdString(),
+                                          ioe.What().ToStdString() ) );
+        return tl::unexpected( e );
+    }
+
+    if( !m_activeClients.count( aCtx.ClientName ) )
+        pushCurrentCommit( aCtx.ClientName, _( "Imported Specctra session via API" ) );
+
+    ImportSpecctraSessionResponse response;
+    response.set_report( reporter.GetMessages().ToUTF8() );
+    response.set_skipped_count( skippedCount );
     return response;
 }
 
@@ -2132,6 +2393,7 @@ HANDLER_RESULT<Empty> API_HANDLER_PCB::handleSetBoardPlotSettings( const HANDLER
     plotOpts.SetBlackAndWhite( settings.black_and_white() );
     plotOpts.SetNegative( settings.negative() );
     plotOpts.SetScale( settings.scale() );
+    plotOpts.SetAutoScale( !settings.scale() );
 
     plotOpts.SetSketchPadsOnFabLayers( settings.sketch_pads_on_fab_layers() );
     plotOpts.SetHideDNPFPsOnFabLayers( settings.hide_dnp_footprints_on_fab_layers() );
@@ -2149,8 +2411,7 @@ HANDLER_RESULT<Empty> API_HANDLER_PCB::handleSetBoardPlotSettings( const HANDLER
 
     board()->SetPlotOptions( plotOpts );
 
-    if( frame() )
-        frame()->OnModify();
+    onModified();
 
     return Empty();
 }
@@ -2173,7 +2434,7 @@ HANDLER_RESULT<InjectDrcErrorResponse> API_HANDLER_PCB::handleInjectDrcError(
 
     drcItem->SetErrorMessage( wxString::FromUTF8( aCtx.Request.message() ) );
 
-    RC_ITEM::KIIDS ids;
+    std::vector<KIID> ids;
 
     for( const auto& id : aCtx.Request.items() )
         ids.emplace_back( KIID( id.value() ) );
@@ -2784,6 +3045,23 @@ HANDLER_RESULT<types::RunJobResponse> API_HANDLER_PCB::handleRunBoardJobExportGe
 }
 
 
+HANDLER_RESULT<types::RunJobResponse> API_HANDLER_PCB::handleRunBoardJobExportSpecctraDsn(
+        const HANDLER_CONTEXT<RunBoardJobExportSpecctraDsn>& aCtx )
+{
+    if( HANDLER_RESULT<bool> validation = validateDocument( aCtx.Request.job_settings().document() ); !validation )
+        return tl::unexpected( validation.error() );
+
+    if( std::optional<ApiResponseStatus> busy = checkForBusy() )
+        return tl::unexpected( *busy );
+
+    JOB_EXPORT_PCB_SPECCTRA_DSN job;
+    job.m_filename = pcbContext()->GetCurrentFileName();
+    job.SetConfiguredOutputPath( wxString::FromUTF8( aCtx.Request.job_settings().output_path() ) );
+
+    return ExecuteBoardJob( pcbContext(), job );
+}
+
+
 HANDLER_RESULT<types::RunJobResponse> API_HANDLER_PCB::handleRunBoardJobExportIpc2581(
         const HANDLER_CONTEXT<RunBoardJobExportIpc2581>& aCtx )
 {
@@ -3368,9 +3646,29 @@ HANDLER_RESULT<Empty> API_HANDLER_PCB::handleSetCurrentVariant( const HANDLER_CO
     wxString varName = aCtx.Request.has_name() ? wxString::FromUTF8( aCtx.Request.name() ) : wxString();
 
     if( frame() )
+    {
         frame()->SetCurrentVariant( varName );
+    }
     else
+    {
+        const wxString              previousVariant = board->GetCurrentVariant();
+        std::shared_ptr<DRC_ENGINE> drcEngine = board->GetDesignSettings().m_DRCEngine;
+
         board->SetCurrentVariant( varName );
+
+        // Rules expand ${VARIANT} and ${VARIANT_DESC} at compile time
+        if( drcEngine && board->GetCurrentVariant() != previousVariant )
+        {
+            try
+            {
+                drcEngine->InitEngine( board->GetDesignRulesPath() );
+            }
+            catch( const PARSE_ERROR& )
+            {
+                // Reported when DRC runs, as for a board loaded with broken rules
+            }
+        }
+    }
 
     return Empty();
 }
@@ -3415,6 +3713,9 @@ API_HANDLER_PCB::handlePlaceFootprintFromLibrary( const HANDLER_CONTEXT<PlaceFoo
     }
 
     PCB_LAYER_ID layer = FromProtoEnum<PCB_LAYER_ID, board::types::BoardLayer>( aCtx.Request.layer() );
+
+    if( layer == UNDEFINED_LAYER )
+        layer = F_Cu;
 
     // TODO update if we support inner layer footprints in the future
     if( !IsExternalCopperLayer( layer ) )

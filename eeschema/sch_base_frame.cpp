@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <advanced_config.h>
 #include <base_units.h>
+#include <name_validation.h>
 #include <kiplatform/environment.h>
 #include <kiplatform/io.h>
 #include <wildcards_and_files_ext.h>
@@ -242,7 +243,7 @@ const TITLE_BLOCK& SCH_BASE_FRAME::GetTitleBlock() const
 
 void SCH_BASE_FRAME::SetTitleBlock( const TITLE_BLOCK& aTitleBlock )
 {
-    wxASSERT( GetScreen() );
+    wxCHECK2( GetScreen(), return );
     GetScreen()->SetTitleBlock( aTitleBlock );
 }
 
@@ -441,8 +442,11 @@ void SCH_BASE_FRAME::RefreshZoomDependentItems()
 
         for( EDA_ITEM* item : selection )
         {
-            if( item->RenderAsBitmap( view->GetGAL()->GetWorldScale() ) != item->IsShownAsBitmap()
-                    || item->IsType( KIGFX::SCH_PAINTER::g_ScaledSelectionTypes ) )
+            // A canvas that pads shadow strokes itself only needs updating when bitmap text toggles
+            const bool scaled = !view->GetGAL()->SupportsStrokePixelPad()
+                                && item->IsType( KIGFX::SCH_PAINTER::g_ScaledSelectionTypes );
+
+            if( item->RenderAsBitmap( view->GetGAL()->GetWorldScale() ) != item->IsShownAsBitmap() || scaled )
             {
                 view->Update( item, KIGFX::REPAINT );
 
@@ -504,6 +508,7 @@ void SCH_BASE_FRAME::SyncView()
     if( m_toolManager )
         m_toolManager->ResetTools( TOOL_BASE::MODEL_RELOAD );
 
+    // Callers change text such as references without updating the items, so every cache is stale
     GetCanvas()->GetView()->UpdateAllItems( KIGFX::ALL );
 }
 
@@ -695,13 +700,13 @@ void SCH_BASE_FRAME::GetLibraryItemsForListDialog( wxArrayString& aHeaders,
     std::sort( aItemsToDisplay.begin(), aItemsToDisplay.end(),
                []( const wxArrayString& a, const wxArrayString& b )
                {
-                   return StrNumCmp( a[0], b[0], true ) < 0;
+                   return StrNumCmp( a[0], b[0], CMP_T::IGNORE_CASE ) < 0;
                } );
 
     std::sort( unpinned.begin(), unpinned.end(),
                []( const wxArrayString& a, const wxArrayString& b )
                {
-                   return StrNumCmp( a[0], b[0], true ) < 0;
+                   return StrNumCmp( a[0], b[0], CMP_T::IGNORE_CASE ) < 0;
                } );
 
     std::ranges::copy( unpinned, std::back_inserter( aItemsToDisplay ) );
@@ -751,6 +756,20 @@ wxString SCH_BASE_FRAME::SelectLibrary( const wxString& aDialogTitle, const wxSt
 
         case wxID_OK:
             libraryName = dlg.GetTextSelection();
+
+            if( libraryName.IsEmpty() )
+            {
+                ShowInfoBarError( _( "A library must be specified." ), true );
+                break;
+            }
+            else if( LIB_ID::FixIllegalLibNicknameChars( libraryName ) != UTF8( libraryName ) )
+            {
+                ShowInfoBarError( wxString::Format( _( "Library name may not contain '%s'." ),
+                                                    GetLibNicknameForbiddenCharsForDisplay() ),
+                                  true );
+                break;
+            }
+
             Prj().SetRString( PROJECT::SCH_LIB_SELECT, libraryName );
             dlg.GetExtraCheckboxValues();
             return libraryName;
@@ -769,6 +788,20 @@ wxString SCH_BASE_FRAME::SelectLibrary( const wxString& aDialogTitle, const wxSt
             }
 
             libraryName = fn.GetName();
+
+            if( fn.GetFullPath().IsEmpty() )
+            {
+                // An error message here would just be nagging....
+                break;
+            }
+            else if( LIB_ID::FixIllegalLibNicknameChars( libraryName ) != UTF8( libraryName ) )
+            {
+                ShowInfoBarError( wxString::Format( _( "Library name may not contain '%s'." ),
+                                                    GetLibNicknameForbiddenCharsForDisplay() ),
+                                  true );
+                break;
+            }
+
             Prj().SetRString( PROJECT::SCH_LIB_PATH, fn.GetPath() );
 
             LIBRARY_TABLE_SCOPE scope = tableChooser.GetUseGlobalTable() ? LIBRARY_TABLE_SCOPE::GLOBAL
@@ -802,6 +835,27 @@ const TOOL_ACTION* SCH_BASE_FRAME::drawArcAction( ARC_DRAW_MODE aMode ) const
 
 void SCH_BASE_FRAME::setSymWatcher( const LIB_ID* aID )
 {
+    std::optional<wxString> uri;
+
+    if( aID )
+        uri = Pgm().GetLibraryManager().GetFullURI( LIBRARY_TABLE_TYPE::SYMBOL, aID->GetLibNickname() );
+
+    wxString tmp = uri ? ExpandEnvVarSubstitutions( *uri, &Prj() ) : wxString();
+
+    // Re-arming the same library would take a change still in the debounce as the new baseline
+    if( m_watcher && uri )
+    {
+        wxFileName target;
+
+        if( wxFileName::DirExists( tmp ) )
+            target.AssignDir( tmp );
+        else
+            target.Assign( tmp );
+
+        if( target == m_watcherFileName )
+            return;
+    }
+
     Unbind( wxEVT_FSWATCHER, &SCH_BASE_FRAME::OnSymChange, this );
 
     if( m_watcher )
@@ -815,16 +869,11 @@ void SCH_BASE_FRAME::setSymWatcher( const LIB_ID* aID )
     if( !aID )
         return;
 
-    LIBRARY_MANAGER& manager = Pgm().GetLibraryManager();
-    std::optional<wxString> uri = manager.GetFullURI( LIBRARY_TABLE_TYPE::SYMBOL, aID->GetLibNickname() );
-
     if( !uri )
     {
         wxLogTrace( traceLibWatch, "Could not get URI for library %s", wxString( aID->GetLibNickname().c_str() ) );
         return;
     }
-
-    wxString tmp = ExpandEnvVarSubstitutions( *uri, &Prj() );
 
     wxLogTrace( traceLibWatch, "Setting up watcher for %s", tmp );
 
@@ -969,20 +1018,16 @@ void SCH_BASE_FRAME::OnSymChangeDebounceTimer( wxTimerEvent& aEvent )
 
     m_inSymChangeTimerEvent = true;
 
-    if( !GetScreen()->IsContentModified()
-          || IsOK( this, _( "The library containing the current symbol has changed.\n"
-                            "Do you want to reload the library?" ) ) )
-    {
-        wxLogTrace( traceLibWatch, "Sending refresh symbol mail" );
+    // The editor refreshes only what holds no unsaved edits, and a save over the change asks first
+    wxLogTrace( traceLibWatch, "Sending refresh symbol mail" );
 
-        // For directory libraries, GetFullPath() appends a trailing separator which
-        // won't match the library table URI. Use GetPath() for directories instead.
-        std::string libName = m_watcherIsDir ? m_watcherFileName.GetPath().ToStdString()
-                                             : m_watcherFileName.GetFullPath().ToStdString();
+    // For directory libraries, GetFullPath() appends a trailing separator which
+    // won't match the library table URI. Use GetPath() for directories instead.
+    std::string libName = m_watcherIsDir ? m_watcherFileName.GetPath().ToStdString()
+                                         : m_watcherFileName.GetFullPath().ToStdString();
 
-        Kiway().ExpressMail( FRAME_SCH_VIEWER, MAIL_REFRESH_SYMBOL, libName );
-        Kiway().ExpressMail( FRAME_SCH_SYMBOL_EDITOR, MAIL_REFRESH_SYMBOL, libName );
-    }
+    Kiway().ExpressMail( FRAME_SCH_VIEWER, MAIL_REFRESH_SYMBOL, libName );
+    Kiway().ExpressMail( FRAME_SCH_SYMBOL_EDITOR, MAIL_REFRESH_SYMBOL, libName );
 
     m_inSymChangeTimerEvent = false;
 }

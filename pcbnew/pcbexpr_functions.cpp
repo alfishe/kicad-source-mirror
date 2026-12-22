@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 
 #include <wx/log.h>
@@ -403,8 +404,10 @@ static void intersectsCourtyardFunc( LIBEVAL::CONTEXT* aCtx, void* self )
                 bool res = searchFootprintsNearItem( board, selector, context, item,
                         [&]( FOOTPRINT* fp )
                         {
-                            PTR_PTR_CACHE_KEY key = { fp, item };
-                            bool              cached = false;
+                            // The item's shape depends on the layer, so a layer-less key keeps whichever
+                            // layer a worker thread evaluated first
+                            PTR_PTR_LAYER_CACHE_KEY key = { fp, item, context->GetLayer() };
+                            bool                    cached = false;
 
                             bool keyed = !transient && ruleCacheable( fp );
 
@@ -478,8 +481,8 @@ static void intersectsFrontCourtyardFunc( LIBEVAL::CONTEXT* aCtx, void* self )
                 bool res = searchFootprintsNearItem( board, selector, context, item,
                         [&]( FOOTPRINT* fp )
                         {
-                            PTR_PTR_CACHE_KEY key = { fp, item };
-                            bool              cached = false;
+                            PTR_PTR_LAYER_CACHE_KEY key = { fp, item, context->GetLayer() };
+                            bool                    cached = false;
 
                             bool keyed = !transient && ruleCacheable( fp );
 
@@ -549,8 +552,8 @@ static void intersectsBackCourtyardFunc( LIBEVAL::CONTEXT* aCtx, void* self )
                 bool res = searchFootprintsNearItem( board, selector, context, item,
                         [&]( FOOTPRINT* fp )
                         {
-                            PTR_PTR_CACHE_KEY key = { fp, item };
-                            bool              cached = false;
+                            PTR_PTR_LAYER_CACHE_KEY key = { fp, item, context->GetLayer() };
+                            bool                    cached = false;
 
                             bool keyed = !transient && ruleCacheable( fp );
 
@@ -740,23 +743,20 @@ bool searchAreas( BOARD* aBoard, const wxString& aArg, PCBEXPR_CONTEXT* aCtx,
     {
         return aFunc( dynamic_cast<ZONE*>( aCtx->GetItem( 1 ) ) );
     }
-    else if( KIID::SniffTest( aArg ) )
+    else  // Match on zone UUID or name
     {
-        KIID target( aArg );
+        // The board's item index has no lock and a lookup there can change it, so rule threads
+        // find a UUID through the cache below as well.
+        const std::optional<KIID> target = KIID::SniffTest( aArg ) ? std::make_optional<KIID>( aArg )
+                                                                   : std::nullopt;
 
-        // Use the board's item-by-ID cache for O(1) lookup instead of O(n) iteration.
-        // The cache includes both board zones and zones inside footprints.
-        const auto& cache = aBoard->GetItemByIdCache();
-        auto        it = cache.find( target );
+        auto matches =
+                [&]( const ZONE* aZone )
+                {
+                    return target ? aZone->m_Uuid == *target : aZone->GetZoneName().Matches( aArg );
+                };
 
-        if( it != cache.end() && it->second->Type() == PCB_ZONE_T )
-            return aFunc( static_cast<ZONE*>( it->second ) );
-
-        return false;
-    }
-    else  // Match on zone name
-    {
-        // Use cached zone name lookup to avoid O(n) iteration through all zones for each call.
+        // Use cached zone lookup to avoid O(n) iteration through all zones for each call.
         // This is a significant performance improvement for boards with many area-based DRC rules.
         std::vector<ZONE*> matchingZones;
         bool               cacheHit = false;
@@ -772,11 +772,18 @@ bool searchAreas( BOARD* aBoard, const wxString& aArg, PCBEXPR_CONTEXT* aCtx,
             }
         }
 
+        // A UUID can be rewritten without a board change
+        if( cacheHit && target && !std::ranges::all_of( matchingZones, matches ) )
+        {
+            matchingZones.clear();
+            cacheHit = false;
+        }
+
         if( !cacheHit )
         {
             for( ZONE* area : aBoard->Zones() )
             {
-                if( area->GetZoneName().Matches( aArg ) )
+                if( matches( area ) )
                     matchingZones.push_back( area );
             }
 
@@ -784,12 +791,13 @@ bool searchAreas( BOARD* aBoard, const wxString& aArg, PCBEXPR_CONTEXT* aCtx,
             {
                 for( ZONE* area : footprint->Zones() )
                 {
-                    if( area->GetZoneName().Matches( aArg ) )
+                    if( matches( area ) )
                         matchingZones.push_back( area );
                 }
             }
 
             // Store in cache for future lookups
+            if( !target || !matchingZones.empty() )
             {
                 std::unique_lock<std::shared_mutex> writeLock( aBoard->m_CachesMutex );
                 aBoard->m_ZonesByNameCache[aArg] = matchingZones;
@@ -820,6 +828,10 @@ public:
     {
         m_item->SetLayerSet( m_layers );
     }
+
+    // No copying or it can lead to double-restoring of the layer set.
+    SCOPED_LAYERSET( const SCOPED_LAYERSET& ) = delete;
+    SCOPED_LAYERSET& operator=( const SCOPED_LAYERSET& ) = delete;
 
     void Add( PCB_LAYER_ID aLayer )
     {
@@ -1033,6 +1045,11 @@ static void enclosedByAreaFunc( LIBEVAL::CONTEXT* aCtx, void* self )
                             if( item->Type() != PCB_FOOTPRINT_T )
                             {
                                 if( !( aArea->GetLayerSet() & item->GetLayerSet() ).any() )
+                                    return false;
+
+                                // Require the area on the evaluated layer when the item is on it; silk clearance
+                                // evaluates on the paired layer and keeps the shared-layer test
+                                if( IsPcbLayer( layer ) && item->IsOnLayer( layer ) && !aArea->IsOnLayer( layer ) )
                                     return false;
                             }
 

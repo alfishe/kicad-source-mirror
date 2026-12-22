@@ -242,6 +242,11 @@ protected:
         }
     }
 
+    std::vector<SCH_PIN*> drawnPins() const
+    {
+        return m_symbol->GetGraphicalPins( m_symbol->GetUnit(), m_symbol->GetBodyStyle() );
+    }
+
     /**
      * Count the number of pins on a side of the symbol.
      */
@@ -249,7 +254,7 @@ protected:
     {
         unsigned pin_count = 0;
 
-        for( SCH_PIN* each_pin : m_symbol->GetGraphicalPins( ALL_UNITS, ALL_BODY_STYLES ) )
+        for( SCH_PIN* each_pin : drawnPins() )
         {
             if( !each_pin->IsVisible() && !m_is_power_symbol )
                 continue;
@@ -585,7 +590,7 @@ protected:
                 {
                     BOX2I pinsBox;
 
-                    for( SCH_PIN* each_pin : m_symbol->GetGraphicalPins( ALL_UNITS, ALL_BODY_STYLES ) )
+                    for( SCH_PIN* each_pin : drawnPins() )
                     {
                         if( !each_pin->IsVisible() && !m_is_power_symbol )
                             continue;
@@ -763,7 +768,9 @@ const AUTOPLACER::SIDE AUTOPLACER::SIDE_RIGHT( 1, 0 );
 void SCH_SYMBOL::AutoplaceFields( SCH_SCREEN* aScreen, AUTOPLACE_ALGO aAlgo )
 {
     if( aAlgo == AUTOPLACE_MANUAL )
-        wxASSERT_MSG( aScreen, wxS( "A SCH_SCREEN ptr must be given for manual autoplacement" ) );
+    {
+        wxCHECK_RET( aScreen, wxS( "A SCH_SCREEN ptr must be given for manual autoplacement" ) );
+    }
 
     AUTOPLACER autoplacer( this, aScreen );
     autoplacer.DoAutoplace( aAlgo );

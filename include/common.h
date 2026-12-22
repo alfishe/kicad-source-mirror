@@ -69,6 +69,17 @@ KICOMMON_API bool EnsureFileDirectoryExists( wxFileName* aTargetFullFileName, co
 KICOMMON_API wxString EnsureFileExtension( const wxString& aFilename, const wxString& aExtension );
 
 /**
+ * Check whether saving to \a aSavePath replaces a file the save dialog never asked about.
+ *
+ * GTK confirms an overwrite for the name as typed, before the caller adds the extension.
+ *
+ * @param aDialogPath is the path returned by the save dialog.
+ * @param aSavePath is the path that will actually be written.
+ * @return true if the paths differ and \a aSavePath already exists.
+ */
+KICOMMON_API bool AddedExtensionOverwritesFile( const wxString& aDialogPath, const wxString& aSavePath );
+
+/**
  * Join a list of file extensions for use in a file dialog.
  * @param aExts
  * @return
@@ -80,10 +91,12 @@ KICOMMON_API wxString JoinExtensions( const std::vector<std::string>& aExts );
  *
  * @param aString a string containing (perhaps) references to env var.
  * @param aProject the project to get variable substitutions from.
+ * @param aAllowEscapes false in a URI, where a backslash can only be a separator.
  *
  * @return the expanded environment variable.
  */
-KICOMMON_API const wxString ExpandEnvVarSubstitutions( const wxString& aString, const PROJECT* aProject );
+KICOMMON_API const wxString ExpandEnvVarSubstitutions( const wxString& aString, const PROJECT* aProject,
+                                                       bool aAllowEscapes = true );
 
 enum RESOLUTION_CONTEXT
 {
@@ -93,7 +106,8 @@ enum RESOLUTION_CONTEXT
     FOR_ERC_DRC,
     INTERNAL,       // Importantly, keeps the escape on literal variable references (such as "\${foo}")
     RESOLVED,
-    RAW_VALUE
+    RAW_VALUE,
+    FOR_URI // A backslash is a path separator here, so no escapes are recognized
 };
 
 KICOMMON_API void FinalizeTextVarExpansion( wxString& aText, RESOLUTION_CONTEXT aContext );
@@ -128,19 +142,19 @@ KICOMMON_API std::vector<TEXT_VAR_REF_KEY> ExtractTextVarReferences( const wxStr
 /**
  * Multi-pass text variable expansion and math expression evaluation.
  *
- * Performs recursive resolution of both ${...} variable references and \@{...} math expressions,
- * then cleans up escape sequences (\${...} and \@{...}) to display literals.
+ * Performs recursive resolution of both ${...} variable references and \@{...} math expressions.
  *
  * This helper encapsulates the common pattern used across schematic text components:
  * - While text contains ${...} or \@{...} and depth < max:
  *   - Expand variables via ExpandTextVars()
  *   - Evaluate math expressions via EXPRESSION_EVALUATOR
- * - Convert escape markers back to literals
+ *
+ * Escaped references are left as markers.
  *
  * @param aSource The source text containing variables and/or expressions
  * @param aResolver Function to resolve variable references
  * @param aDepth Current recursion depth (passed by reference, will be incremented)
- * @return Fully expanded and evaluated text with escape sequences cleaned up
+ * @return Expanded and evaluated text, escaped references still as markers
  */
 KICOMMON_API wxString ResolveTextVars( const wxString& aSource, const std::function<bool( wxString* )>* aResolver,
                                        int& aDepth );
@@ -170,11 +184,23 @@ KICOMMON_API wxString DescribeRef( const wxString& aRef );
  */
 KICOMMON_API const wxString ResolveUriByEnvVars( const wxString& aUri, const PROJECT* aProject );
 
+/**
+ * Expand text variables, environment variables and a leading '~' in a user-entered file path.
+ *
+ * The result may still be relative. Only "~" and "~/" are recognized, "~user" is left alone.
+ *
+ * @param aPath is the path as typed by the user or stored in a settings file.
+ * @param aProject is used to resolve project variables, may be null.
+ * @param aTextResolver resolves text variables in place of the project, may be null.
+ */
+KICOMMON_API wxString ExpandPathVariables( const wxString& aPath, const PROJECT* aProject,
+                                           const std::function<bool( wxString* )>* aTextResolver = nullptr );
 
 /**
- * Checks if the operating system is explicitly unsupported and displays a disclaimer message box
+ * Expand a user-entered file path as ExpandPathVariables() does, then anchor a relative result at
+ * the project directory so it does not depend on the working directory.
  *
- * @return true if the operating system is unsupported
+ * A path that still begins with an unresolved variable is returned as is.
  */
-KICOMMON_API bool WarnUserIfOperatingSystemUnsupported();
-
+KICOMMON_API wxString ResolveProjectPath( const wxString& aPath, const PROJECT* aProject,
+                                          const std::function<bool( wxString* )>* aTextResolver = nullptr );

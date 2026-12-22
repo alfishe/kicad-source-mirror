@@ -19,6 +19,9 @@
  */
 
 #include "import_proj.h"
+
+#include <list>
+
 #include <import_proj_properties.h>
 #include <confirm.h>
 #include <kidialog.h>
@@ -87,11 +90,23 @@ void IMPORT_PROJ_HELPER::FindEmptyTargetDir()
 
 class SCOPED_FILE_REMOVER
 {
-    wxString m_file;
-
 public:
-    SCOPED_FILE_REMOVER( const wxString& aFile ) : m_file( aFile ) {}
-    ~SCOPED_FILE_REMOVER() { wxRemoveFile( m_file ); }
+    SCOPED_FILE_REMOVER( const wxString& aFile ) :
+            m_file( aFile )
+    {
+    }
+
+    ~SCOPED_FILE_REMOVER()
+    {
+        wxRemoveFile( m_file );
+    }
+
+    // No copy operations allowed or the destructor might remove files multiple times.
+    SCOPED_FILE_REMOVER( SCOPED_FILE_REMOVER const& ) = delete;
+    SCOPED_FILE_REMOVER& operator=( SCOPED_FILE_REMOVER const& ) = delete;
+
+private:
+    wxString m_file;
 };
 
 
@@ -116,7 +131,7 @@ void IMPORT_PROJ_HELPER::ImportIndividualFile( KICAD_T aFT, int aImportedFileTyp
     default: return;
     }
 
-    std::vector<SCOPED_FILE_REMOVER> copiedFiles;
+    std::list<SCOPED_FILE_REMOVER> copiedFiles;
 
     for( wxString ext : neededExts )
     {
@@ -172,6 +187,10 @@ void IMPORT_PROJ_HELPER::doImport( const wxString& aFile, FRAME_T aFrameType, in
         std::string packet = ss.str();
         frame->Kiway().ExpressMail( aFrameType, MAIL_IMPORT_FILE, packet, m_frame );
 
+        // Editors reply with an empty packet when the import fails
+        if( !packet.empty() )
+            m_importedFrames.insert( aFrameType );
+
         if( aFrameType == FRAME_SCH && aImportedFileType == SCH_IO_MGR::SCH_ORCAD
             && IMPORT_PROJ_PROPS::SplitNetNameMap( From_UTF8( packet ) ) )
             m_properties[IMPORT_PROJ_PROPS::NET_NAME_MAP] = packet;
@@ -184,6 +203,18 @@ void IMPORT_PROJ_HELPER::doImport( const wxString& aFile, FRAME_T aFrameType, in
             frame->Iconize( false );
 
         frame->Raise();
+    }
+}
+
+
+void IMPORT_PROJ_HELPER::SaveImportedFiles()
+{
+    for( FRAME_T frameType : m_importedFrames )
+    {
+        std::string payload;
+        MAIL_T      mail = frameType == FRAME_SCH ? MAIL_SCH_SAVE : MAIL_PCB_SAVE;
+
+        m_frame->Kiway().ExpressMail( frameType, mail, payload, m_frame );
     }
 }
 
@@ -260,6 +291,7 @@ void IMPORT_PROJ_HELPER::setImportCacheNickname()
         stem = m_InputFile.GetName();
 
     m_properties[IMPORT_PROJ_PROPS::FP_CACHE_NICKNAME] = IMPORT_PROJ_PROPS::MakeCacheNickname( stem );
+    m_properties[IMPORT_PROJ_PROPS::SYM_CACHE_NICKNAME] = IMPORT_PROJ_PROPS::MakeSymbolCacheNickname( stem );
 }
 
 
@@ -282,6 +314,9 @@ wxString IMPORT_PROJ_HELPER::joinSourceLibNicknames( const std::set<wxString>& a
 void IMPORT_PROJ_HELPER::addLocalLibraries( const std::set<wxString>& aNames, FRAME_T aFrameType )
 {
     KIWAY_PLAYER* frame = m_frame->Kiway().Player( aFrameType, true );
+
+    if( !frame )
+        return;
 
     std::stringstream ss;
 
@@ -406,7 +441,7 @@ void IMPORT_PROJ_HELPER::ImportPadsFiles()
     if( !related.HasPcb() && !related.HasSchematic() )
         return;
 
-    std::vector<SCOPED_FILE_REMOVER> copiedFiles;
+    std::list<SCOPED_FILE_REMOVER> copiedFiles;
 
     auto copyAndImport = [&]( const wxString& sourceFile, FRAME_T frameType, int fileType )
     {

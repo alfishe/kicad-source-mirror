@@ -29,7 +29,9 @@
 #include <sch_field.h>
 #include <sch_pin.h>
 #include <sch_screen.h>
+#include <sch_sheet_path.h>
 #include <sch_symbol.h>
+#include <schematic.h>
 #include <string_utils.h>
 #include <wx/intl.h>
 
@@ -82,6 +84,23 @@ std::vector<SYMBOL_CHANGE_RESULT> SYMBOL_CHANGER::Apply( SCH_COMMIT* aCommit,
         ++it;
     }
 
+    // Snapshot before symbols leave their screens so a prefix change cannot reuse a taken ref
+    std::set<wxString>           usedRefs;
+    std::map<wxString, wxString> renamedRefs;
+
+    if( SCHEMATIC* schematic = symbols.empty() ? nullptr : symbols.begin()->first->Schematic() )
+    {
+        for( const SCH_SHEET_PATH& path : schematic->Hierarchy() )
+        {
+            SCH_SCREEN* screen = path.LastScreen();
+
+            wxCHECK2( screen, continue );
+
+            for( SCH_ITEM* item : screen->Items().OfType( SCH_SYMBOL_T ) )
+                usedRefs.insert( static_cast<SCH_SYMBOL*>( item )->GetBaseRef( &path ) );
+        }
+    }
+
     // Removing the symbol needs to be done before the LIB_SYMBOL is changed to prevent stale
     // library symbols in the schematic file.
     for( const auto& [symbol, info] : symbols )
@@ -122,6 +141,7 @@ std::vector<SYMBOL_CHANGE_RESULT> SYMBOL_CHANGER::Apply( SCH_COMMIT* aCommit,
         }
 
         symbol->SetLibSymbol( flattenedSymbol.release() );
+        screen->IncludeVariantSymbols( *symbol, true );
 
         if( keepPinMaps && symbol->GetLibSymbolRef() )
         {
@@ -144,6 +164,8 @@ std::vector<SYMBOL_CHANGE_RESULT> SYMBOL_CHANGER::Apply( SCH_COMMIT* aCommit,
             symbol->SetShowPinNames( symbol->GetLibSymbolRef()->GetShowPinNames() );
             symbol->SetShowPinNumbers( symbol->GetLibSymbolRef()->GetShowPinNumbers() );
         }
+
+        bool positionsReset = false;
 
         for( int ii = (int) symbol->GetFields().size() - 1; ii >= 0; ii-- )
         {
@@ -177,13 +199,34 @@ std::vector<SYMBOL_CHANGE_RESULT> SYMBOL_CHANGER::Apply( SCH_COMMIT* aCommit,
 
                         for( const SCH_SHEET_PATH& instance : info.m_Instances )
                         {
-                            wxString ref = symbol->GetRef( &instance );
-                            int      number = UTIL::GetRefDesNumber( ref );
+                            wxString oldRef = symbol->GetBaseRef( &instance );
+                            int      number = UTIL::GetRefDesNumber( oldRef );
+                            wxString ref;
+                            auto     renamed = renamedRefs.find( oldRef );
 
-                            if( number >= 0 )
-                                ref.Printf( wxS( "%s%d" ), prefix, number );
-                            else
+                            if( number < 0 )
+                            {
                                 ref = UTIL::GetRefDesUnannotated( prefix );
+                            }
+                            else if( renamed != renamedRefs.end()
+                                     && UTIL::GetRefDesPrefix( renamed->second ) == prefix )
+                            {
+                                // Keep the units of a multi-unit symbol together
+                                ref = renamed->second;
+                            }
+                            else
+                            {
+                                ref.Printf( wxS( "%s%d" ), prefix, number );
+
+                                if( ref != oldRef )
+                                {
+                                    while( usedRefs.count( ref ) )
+                                        ref.Printf( wxS( "%s%d" ), prefix, ++number );
+
+                                    usedRefs.insert( ref );
+                                    renamedRefs[oldRef] = ref;
+                                }
+                            }
 
                             symbol->SetRef( &instance, ref );
                         }
@@ -217,7 +260,10 @@ std::vector<SYMBOL_CHANGE_RESULT> SYMBOL_CHANGER::Apply( SCH_COMMIT* aCommit,
                 }
 
                 if( o.m_ResetFieldPositions )
+                {
                     field.SetTextPos( symbol->GetPosition() + libField->GetTextPos() );
+                    positionsReset = true;
+                }
             }
             else if( !field.IsMandatory() && o.m_RemoveExtraFields )
             {
@@ -247,20 +293,17 @@ std::vector<SYMBOL_CHANGE_RESULT> SYMBOL_CHANGER::Apply( SCH_COMMIT* aCommit,
                 schField->SetTextPos( symbol->GetPosition() + libField->GetTextPos() );
                 schField->SetPrivate( libField->IsPrivate() );
             }
-
-            if( o.m_ResetFieldPositions && o.m_AutoplaceNewFields )
-            {
-                AUTOPLACE_ALGO fieldsAutoplaced = symbol->GetFieldsAutoplaced();
-
-                if( fieldsAutoplaced == AUTOPLACE_AUTO || fieldsAutoplaced == AUTOPLACE_MANUAL )
-                    symbol->AutoplaceFields( screen, fieldsAutoplaced );
-            }
         }
 
         symbol->SetSchSymbolLibraryName( wxEmptyString );
         screen->Append( symbol );
 
-        if( o.m_ResetFieldPositions )
+        // Field positions are no longer governed by autoplace
+        if( positionsReset )
+        {
+            symbol->SetFieldsAutoplaced( AUTOPLACE_NONE );
+        }
+        else if( o.m_AutoplaceFields )
         {
             AUTOPLACE_ALGO fieldsAutoplaced = symbol->GetFieldsAutoplaced();
 

@@ -122,7 +122,7 @@ double PCB_REFERENCE_IMAGE::ViewGetLOD( int aLayer, const KIGFX::VIEW* aView ) c
 
     // All bitmaps are drawn on LAYER_DRAW_BITMAPS, but their
     // associated board layer controls their visibility.
-    if( !GetBoard()->IsLayerVisible( m_layer ) )
+    if( GetBoard() && !GetBoard()->IsLayerVisible( m_layer ) )
         return LOD_HIDE;
 
     if( renderSettings->GetHighContrast()
@@ -195,7 +195,12 @@ void PCB_REFERENCE_IMAGE::Serialize( google::protobuf::Any& aContainer ) const
     m_referenceImage.PackToBytes( *refImage.mutable_image_data() );
 
     kiapi::common::PackCustomProperties( refImage.mutable_custom_properties(), *this );
-    aContainer.PackFrom( refImage );
+
+    refImage.mutable_orientation()->set_value_degrees( m_referenceImage.GetOrientation().AsDegrees() );
+    refImage.set_opacity( m_referenceImage.GetOpacity() );
+
+    if( !aContainer.PackFrom( refImage ) )
+        wxFAIL_MSG( wxT( "Failed to pack PCB_REFERENCE_IMAGE" ) );
 }
 
 
@@ -224,6 +229,10 @@ bool PCB_REFERENCE_IMAGE::Deserialize( const google::protobuf::Any& aContainer )
 
     SetLocked( refImage.locked() == kiapi::common::types::LockedState::LS_LOCKED );
     kiapi::common::UnpackCustomProperties( refImage.custom_properties(), *this );
+
+    m_referenceImage.SetOrientation( EDA_ANGLE( refImage.orientation().value_degrees(), DEGREES_T ) );
+    m_referenceImage.SetOpacity( refImage.has_opacity() ? refImage.opacity() : 1.0 );
+
     return true;
 }
 
@@ -231,12 +240,7 @@ bool PCB_REFERENCE_IMAGE::Deserialize( const google::protobuf::Any& aContainer )
 void PCB_REFERENCE_IMAGE::Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
 {
     if( m_referenceImage.Flip( aCentre, aFlipDirection ) )
-    {
-        if( GetBoard() )
-            SetLayer( GetBoard()->FlipLayer( GetLayer() ) );
-        else
-            SetLayer( FlipLayer( GetLayer() ) );
-    }
+        SetLayer( GetFlippedLayer( GetLayer() ) );
 }
 
 
@@ -250,6 +254,13 @@ void PCB_REFERENCE_IMAGE::Mirror( const VECTOR2I& aMirrorRef, FLIP_DIRECTION aFl
 {
     // Mirror the content about the axis through aMirrorRef without changing layers.
     m_referenceImage.Flip( aMirrorRef, aFlipDirection );
+}
+
+
+void PCB_REFERENCE_IMAGE::Mirror( const SEG& aAxis )
+{
+    // Mirror the content about aAxis without changing layers.
+    m_referenceImage.Mirror( aAxis );
 }
 
 
@@ -418,6 +429,30 @@ void PCB_REFERENCE_IMAGE::SetHeight( int aHeight )
 }
 
 
+EDA_ANGLE PCB_REFERENCE_IMAGE::GetOrientation() const
+{
+    return m_referenceImage.GetOrientation();
+}
+
+
+void PCB_REFERENCE_IMAGE::SetOrientation( const EDA_ANGLE& aAngle )
+{
+    m_referenceImage.SetOrientation( aAngle );
+}
+
+
+double PCB_REFERENCE_IMAGE::GetOpacity() const
+{
+    return m_referenceImage.GetOpacity();
+}
+
+
+void PCB_REFERENCE_IMAGE::SetOpacity( double aOpacity )
+{
+    m_referenceImage.SetOpacity( aOpacity );
+}
+
+
 static struct PCB_REFERENCE_IMAGE_DESC
 {
     PCB_REFERENCE_IMAGE_DESC()
@@ -428,10 +463,12 @@ static struct PCB_REFERENCE_IMAGE_DESC
 
         propMgr.ReplaceProperty( TYPE_HASH( BOARD_ITEM ), _HKI( "Layer" ),
                     new PROPERTY_ENUM<PCB_REFERENCE_IMAGE, PCB_LAYER_ID, BOARD_ITEM>( _HKI( "Associated Layer" ),
-                                &PCB_REFERENCE_IMAGE::SetLayer, &PCB_REFERENCE_IMAGE::GetLayer ) ).SetIsCopyable();
+                                &PCB_REFERENCE_IMAGE::SetLayer, &PCB_REFERENCE_IMAGE::GetLayer ) )
+                .SetIsCopyable();
 
         const wxString groupImage = _HKI( "Image Properties" );
 
+        // clang-format off
         propMgr.AddProperty( new PROPERTY<PCB_REFERENCE_IMAGE, double>( _HKI( "Scale" ),
                     &PCB_REFERENCE_IMAGE::SetImageScale, &PCB_REFERENCE_IMAGE::GetImageScale ),
                     groupImage );
@@ -446,6 +483,15 @@ static struct PCB_REFERENCE_IMAGE_DESC
                     PROPERTY_DISPLAY::PT_COORD, ORIGIN_TRANSFORMS::ABS_Y_COORD ),
                     groupImage );
 
+        propMgr.AddProperty( new PROPERTY<PCB_REFERENCE_IMAGE, EDA_ANGLE>( _HKI( "Orientation" ),
+                    &PCB_REFERENCE_IMAGE::SetOrientation, &PCB_REFERENCE_IMAGE::GetOrientation,
+                    PROPERTY_DISPLAY::PT_DECIDEGREE ),
+                    groupImage );
+
+        propMgr.AddProperty( new PROPERTY<PCB_REFERENCE_IMAGE, double>( _HKI( "Opacity" ),
+                    &PCB_REFERENCE_IMAGE::SetOpacity, &PCB_REFERENCE_IMAGE::GetOpacity ),
+                    groupImage );
+
         propMgr.AddProperty( new PROPERTY<PCB_REFERENCE_IMAGE, int>( _HKI( "Width" ),
                     &PCB_REFERENCE_IMAGE::SetWidth, &PCB_REFERENCE_IMAGE::GetWidth, PROPERTY_DISPLAY::PT_COORD ),
                     groupImage );
@@ -453,8 +499,9 @@ static struct PCB_REFERENCE_IMAGE_DESC
         propMgr.AddProperty( new PROPERTY<PCB_REFERENCE_IMAGE, int>( _HKI( "Height" ),
                     &PCB_REFERENCE_IMAGE::SetHeight, &PCB_REFERENCE_IMAGE::GetHeight, PROPERTY_DISPLAY::PT_COORD ),
                     groupImage );
+        // clang-format on
 
         // For future use
-        const wxString greyscale = _HKI( "Greyscale" );
+        [[maybe_unused]] const wxString greyscale = _HKI( "Greyscale" );
     }
 } _PCB_REFERENCE_IMAGE_DESC;

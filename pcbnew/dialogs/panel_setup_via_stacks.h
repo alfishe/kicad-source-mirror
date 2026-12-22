@@ -33,6 +33,7 @@ class PANEL_SETUP_VIA_STACKS : public PANEL_SETUP_VIA_STACKS_BASE
 {
 public:
     PANEL_SETUP_VIA_STACKS( wxWindow* aParentWindow, PCB_EDIT_FRAME* aFrame );
+    ~PANEL_SETUP_VIA_STACKS() override;
 
     bool TransferDataToWindow() override;
     bool TransferDataFromWindow() override;
@@ -51,6 +52,8 @@ private:
 
     void rebuildGrid();
     bool editPreset( VIA_STACK_PRESET& aPreset );
+
+    void sizeColumns();
 
     PCB_EDIT_FRAME*               m_frame;
     std::vector<VIA_STACK_PRESET> m_presets;

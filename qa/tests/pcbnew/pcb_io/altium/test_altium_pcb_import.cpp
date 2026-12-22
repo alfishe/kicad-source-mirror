@@ -36,7 +36,9 @@
 #include <compoundfilereader.h>
 
 #include <board.h>
+#include <convert_shape_list_to_polygon.h>
 #include <board_design_settings.h>
+#include <board_design_settings_defaults.h>
 #include <footprint.h>
 #include <board_stackup_manager/board_stackup.h>
 #include <common.h>
@@ -49,11 +51,14 @@
 #include <pad.h>
 #include <pcb_track.h>
 #include <pcb_shape.h>
+#include <pcb_3d_body.h>
+#include <3d_rendering/3d_placeholder_utils.h>
 #include <pcb_generator.h>
 #include <generators/pcb_tuning_pattern.h>
 #include <geometry/shape_line_chain.h>
 #include <project.h>
 #include <pcb_text.h>
+#include <pcb_textbox.h>
 #include <project/net_settings.h>
 #include <settings/settings_manager.h>
 #include <zone.h>
@@ -65,6 +70,62 @@
 #include <set>
 #include <string>
 #include <vector>
+
+
+/**
+ * Build a ComponentBodies6 record carrying @p aProperties, for the body kinds no test file
+ * holds.
+ *
+ * @param aWithOutlineBlock appends the trailing point count, which a record may also do without.
+ * @param aTotalSize receives the buffer size, which runs past the record the way a stream of
+ *                   several records does.
+ */
+static std::unique_ptr<char[]> makeComponentBodyRecord( const std::string& aProperties, bool aWithOutlineBlock,
+                                                        size_t&                                       aTotalSize,
+                                                        const std::vector<std::pair<double, double>>& aOutline = {} )
+{
+    const uint32_t propertiesSize = static_cast<uint32_t>( aProperties.size() + 1 );
+    const uint32_t outlineSize =
+            aWithOutlineBlock ? static_cast<uint32_t>( sizeof( uint32_t ) + aOutline.size() * 2 * sizeof( double ) )
+                              : 0;
+    const uint32_t subrecordSize = 7 + 2 + 9 + sizeof( propertiesSize ) + propertiesSize + outlineSize;
+    const size_t   recordSize = 1 + sizeof( subrecordSize ) + subrecordSize;
+
+    aTotalSize = recordSize + sizeof( uint64_t );
+
+    std::unique_ptr<char[]> content = std::make_unique<char[]>( aTotalSize );
+    size_t                  offset = 0;
+
+    auto append = [&]( auto aValue )
+    {
+        std::memcpy( content.get() + offset, &aValue, sizeof( aValue ) );
+        offset += sizeof( aValue );
+    };
+
+    append( static_cast<uint8_t>( ALTIUM_RECORD::MODEL ) );
+    append( subrecordSize );
+    offset += 7;
+    append( uint16_t{ 0 } ); // component
+    offset += 9;
+    append( propertiesSize );
+    std::memcpy( content.get() + offset, aProperties.c_str(), propertiesSize );
+    offset += propertiesSize;
+
+    if( aWithOutlineBlock )
+    {
+        append( static_cast<uint32_t>( aOutline.size() ) );
+
+        for( const auto& [x, y] : aOutline )
+        {
+            append( x );
+            append( y );
+        }
+    }
+
+    BOOST_REQUIRE_EQUAL( offset, recordSize );
+
+    return content;
+}
 
 
 struct ALTIUM_PCB_IMPORT_FIXTURE
@@ -116,6 +177,41 @@ struct ALTIUM_PCB_IMPORT_FIXTURE
         aImporter.m_altiumToKicadNetcodes = aNetcodes;
         return aImporter.GetNetCode( aId );
     }
+
+    static bool convertBodyToExtrusion( ALTIUM_PCB& aImporter, FOOTPRINT* aFootprint, const ACOMPONENTBODY6& aElem )
+    {
+        return aImporter.HelperConvertBody6ToExtrusion( aFootprint, aElem );
+    }
+
+    static void convertShapedBodies( ALTIUM_PCB& aImporter, FOOTPRINT* aFootprint,
+                                     const std::vector<ACOMPONENTBODY6>& aBodies )
+    {
+        std::shared_ptr<EMBEDDED_FILES::EMBEDDED_FILE> file;
+
+        aImporter.HelperConvertShapedBodies( aFootprint, aBodies, VECTOR2I( 0, 0 ), DEFAULT_BOARD_THICKNESS_MM, file );
+    }
+
+    /// Return the contents of the model a conversion generated, which is not compressed yet.
+    static std::vector<char> generatedModelData( FOOTPRINT& aFootprint )
+    {
+        for( const auto& [name, file] : aFootprint.GetEmbeddedFiles()->EmbeddedFileMap() )
+        {
+            if( name.StartsWith( wxT( "altium_body_" ) ) )
+            {
+                const auto data = file->Data();
+                return data ? *data : std::vector<char>();
+            }
+        }
+
+        return {};
+    }
+
+    static void fillMechanicalLayers( ALTIUM_PCB& aImporter, const std::vector<ABOARD6_LAYER_STACKUP>& aStackup )
+    {
+        aImporter.HelperFillMechanicalLayerAssignments( aStackup );
+    }
+
+    static PCB_LAYER_ID bodyOutlineLayer( ALTIUM_PCB& aImporter ) { return aImporter.HelperGetBodyOutlineLayer(); }
 
     PCB_IO_ALTIUM_DESIGNER m_altiumPlugin;
 };
@@ -199,6 +295,408 @@ BOOST_AUTO_TEST_CASE( FootprintMountingStyleDerivedFromPads )
     // Guard against the loop above passing because nothing was classified at all
     BOOST_CHECK_GT( smd, 0 );
     BOOST_CHECK_GT( throughHole, 0 );
+}
+
+
+/**
+ * An Altium component body that is a plain extrusion or an upright cylinder carries its own
+ * outline, which KiCad can extrude. Before this, every one of them was dropped: the body is
+ * not an embedded model, so the import had nothing to attach to the footprint.
+ *
+ * HiFive1.B01.PcbDoc holds 112 extruded bodies, one per component.
+ */
+BOOST_AUTO_TEST_CASE( ExtrudedComponentBodiesBecomeExtrudedBodies )
+{
+    std::string dataPath = KI_TEST::GetPcbnewTestDataDir() + "plugins/altium/HiFive/HiFive1.B01.PcbDoc";
+
+    WX_STRING_REPORTER reporter;
+
+    m_altiumPlugin.SetReporter( &reporter );
+
+    std::unique_ptr<BOARD> board = m_altiumPlugin.LoadBoard( dataPath, nullptr );
+    BOOST_REQUIRE( board );
+
+    int          bodies = 0;
+    PCB_LAYER_ID outlineLayer = UNDEFINED_LAYER;
+
+    for( FOOTPRINT* footprint : board->Footprints() )
+    {
+        if( !footprint->HasBody() )
+            continue;
+
+        bodies++;
+
+        const EXTRUDED_3D_BODY* body = footprint->GetBody()->GetExtruded();
+
+        // The outlines are drawn on a layer of the import's own choosing, and every body uses
+        // the same one
+        BOOST_REQUIRE( IsUserDefinedLayer( body->m_layer ) );
+
+        if( outlineLayer == UNDEFINED_LAYER )
+            outlineLayer = body->m_layer;
+
+        BOOST_CHECK_EQUAL( body->m_layer, outlineLayer );
+        BOOST_CHECK_GT( body->m_height, body->m_standoff );
+
+        // A body naming a layer that holds no outline falls back to the placeholder, so the
+        // import has to put the shape where the body says it is
+        SHAPE_POLY_SET outline;
+        BOOST_CHECK_MESSAGE(
+                GetExtrusionOutline( footprint, outline ) && outline.OutlineCount() > 0,
+                wxString::Format( wxT( "Footprint %s has a body with no outline" ), footprint->GetReference() ) );
+    }
+
+    BOOST_CHECK_EQUAL( bodies, 112 );
+    BOOST_REQUIRE( outlineLayer != UNDEFINED_LAYER );
+
+    // Items on a disabled layer are invisible and the layer cannot be renamed
+    BOOST_CHECK( board->IsLayerEnabled( outlineLayer ) );
+    BOOST_CHECK_EQUAL( board->GetLayerName( outlineLayer ), wxT( "3D Body Outlines" ) );
+
+    // The outlines are drawing that was not in the Altium file, so the import says where it put
+    // them
+    BOOST_CHECK( reporter.GetMessages().Contains( board->GetLayerName( outlineLayer ) ) );
+
+    // U3 is an LQFP-64 sitting on the board, 13.45 mm across and 1.6 mm tall
+    FOOTPRINT* u3 = board->FindFootprintByReference( wxT( "U3" ) );
+
+    BOOST_REQUIRE( u3 );
+    BOOST_REQUIRE( u3->HasBody() );
+    BOOST_CHECK_EQUAL( u3->GetBody()->GetExtruded()->m_height, pcbIUScale.mmToIU( 1.6 ) );
+    BOOST_CHECK_EQUAL( u3->GetBody()->GetExtruded()->m_standoff, 0 );
+
+    SHAPE_POLY_SET u3Outline;
+
+    BOOST_REQUIRE( GetExtrusionOutline( u3, u3Outline ) );
+    BOOST_CHECK_EQUAL( u3Outline.OutlineCount(), 1 );
+    BOOST_CHECK_CLOSE( pcbIUScale.IUTomm( u3Outline.BBox().GetWidth() ), 13.45, 1.0 );
+    BOOST_CHECK_CLOSE( pcbIUScale.IUTomm( u3Outline.BBox().GetHeight() ), 13.45, 1.0 );
+}
+
+
+/**
+ * The outlines of extruded bodies are drawn on a user layer the import keeps for them, so it
+ * has to pick one the file is not using. Loading a single footprint from a library has no
+ * board to ask, and a mechanical layer whose kind the stackup does not name reaches its user
+ * layer through GetKicadLayer() alone, with nothing in the layer map to show for it.
+ */
+BOOST_AUTO_TEST_CASE( BodyOutlineLayerAvoidsTheMechanicalLayers )
+{
+    // Mechanical 1 maps to User.1, and this stackup gives it no kind, which is what keeps it
+    // out of the layer map
+    const std::map<wxString, wxString> noProperties;
+    std::vector<ABOARD6_LAYER_STACKUP> stackup;
+
+    stackup.emplace_back( noProperties, wxT( "LAYER1" ), static_cast<uint32_t>( ALTIUM_LAYER::MECHANICAL_1 ) );
+
+    BOOST_REQUIRE( stackup.front().mechenabled );
+    BOOST_REQUIRE( stackup.front().mechkind == ALTIUM_MECHKIND::UNKNOWN );
+
+    LAYER_MAPPING_HANDLER layerMappingHandler;
+    ALTIUM_PCB            importer( nullptr, nullptr, layerMappingHandler, nullptr, wxT( "lib" ), wxT( "fp" ) );
+
+    fillMechanicalLayers( importer, stackup );
+
+    const PCB_LAYER_ID outlineLayer = bodyOutlineLayer( importer );
+
+    BOOST_CHECK( IsUserDefinedLayer( outlineLayer ) );
+    BOOST_CHECK( outlineLayer != User_1 );
+}
+
+
+BOOST_AUTO_TEST_CASE( GeneratedBodyModelSitsOnItsStandoff )
+{
+    BOARD                 board;
+    LAYER_MAPPING_HANDLER layerMappingHandler;
+    ALTIUM_PCB            importer( &board, nullptr, layerMappingHandler );
+
+    auto sphereAt = [&]( const std::string& aStandoff )
+    {
+        size_t                  totalSize = 0;
+        std::unique_ptr<char[]> content = makeComponentBodyRecord(
+                "|MODEL.MODELTYPE=3|MODEL.SPHERE.RADIUS=19.685mil|STANDOFFHEIGHT=" + aStandoff, true, totalSize );
+
+        ALTIUM_BINARY_PARSER reader( content, totalSize );
+        ACOMPONENTBODY6      sphere( reader );
+
+        BOOST_REQUIRE( !reader.HasParsingError() );
+
+        FOOTPRINT footprint( &board );
+
+        convertShapedBodies( importer, &footprint, { sphere } );
+
+        std::vector<char> stepData = generatedModelData( footprint );
+
+        BOOST_REQUIRE( !stepData.empty() );
+
+        return stepData;
+    };
+
+    BOOST_CHECK( sphereAt( "0mil" ) != sphereAt( "39.37mil" ) );
+}
+
+
+/**
+ * A body turned out of the board plane cannot become an extruded body, which stands upright, so it
+ * is built as a model. The turn has to reach the geometry, because the placement of a generated
+ * model carries no rotation of its own.
+ */
+BOOST_AUTO_TEST_CASE( TiltedBodyIsTurnedInTheGeneratedModel )
+{
+    BOARD                 board;
+    LAYER_MAPPING_HANDLER layerMappingHandler;
+    ALTIUM_PCB            importer( &board, nullptr, layerMappingHandler );
+
+    size_t                  totalSize = 0;
+    std::unique_ptr<char[]> content = makeComponentBodyRecord( "|MODEL.MODELTYPE=2|MODEL.CYLINDER.RADIUS=19.685mil"
+                                                               "|MODEL.CYLINDER.HEIGHT=39.37mil|STANDOFFHEIGHT=0mil"
+                                                               "|MODEL.3D.ROTX=30.000",
+                                                               true, totalSize );
+
+    ALTIUM_BINARY_PARSER reader( content, totalSize );
+    ACOMPONENTBODY6      cylinder( reader );
+
+    BOOST_REQUIRE( !reader.HasParsingError() );
+
+    FOOTPRINT footprint( &board );
+
+    convertShapedBodies( importer, &footprint, { cylinder } );
+
+    const std::vector<char> stepData = generatedModelData( footprint );
+
+    BOOST_REQUIRE( !stepData.empty() );
+
+    // A cylinder's axis is the direction the model is built along, so the turn can be read off it.
+    // The y axis points the other way in a model than it does on the board.
+    const VECTOR3D    expected( 0.0, -std::sin( DEG2RAD( 30.0 ) ), std::cos( DEG2RAD( 30.0 ) ) );
+    const std::string step( stepData.begin(), stepData.end() );
+
+    bool turned = false;
+
+    for( size_t at = step.find( "DIRECTION" ); at != std::string::npos; at = step.find( "DIRECTION", at + 1 ) )
+    {
+        VECTOR3D axis;
+
+        if( std::sscanf( step.c_str() + at, "DIRECTION('',(%lf,%lf,%lf))", &axis.x, &axis.y, &axis.z ) != 3 )
+            continue;
+
+        if( std::abs( axis.x - expected.x ) < 1e-6 && std::abs( axis.y - expected.y ) < 1e-6
+            && std::abs( axis.z - expected.z ) < 1e-6 )
+        {
+            turned = true;
+            break;
+        }
+    }
+
+    BOOST_CHECK( turned );
+
+    // The geometry carries the turn, so the placement must not turn the model a second time
+    BOOST_REQUIRE_EQUAL( footprint.Models().size(), 1 );
+    BOOST_CHECK_EQUAL( footprint.Models().front().m_Rotation.x, 0.0 );
+    BOOST_CHECK_EQUAL( footprint.Models().front().m_Rotation.y, 0.0 );
+}
+
+
+/**
+ * A ComponentBodies6 record that ends at its properties, with no outline block behind them.
+ * Reading the point count regardless walks past the end of the subrecord, which the parser
+ * reports as a broken stream, and the whole board fails to load.
+ */
+BOOST_AUTO_TEST_CASE( BodyRecordWithoutOutlineBlockStillLoads )
+{
+    size_t                  totalSize = 0;
+    std::unique_ptr<char[]> content =
+            makeComponentBodyRecord( "|MODEL.MODELTYPE=2|MODEL.CYLINDER.RADIUS=19.685mil", false, totalSize );
+
+    ALTIUM_BINARY_PARSER             reader( content, totalSize );
+    std::unique_ptr<ACOMPONENTBODY6> body;
+
+    BOOST_CHECK_NO_THROW( body = std::make_unique<ACOMPONENTBODY6>( reader ) );
+    BOOST_REQUIRE( body );
+    BOOST_CHECK( !reader.HasParsingError() );
+    BOOST_CHECK( body->modelOutline.empty() );
+
+    // The record parsed as a whole, not just as far as the missing block
+    BOOST_CHECK( body->modelType == ALTIUM_MODEL_TYPE::CYLINDER );
+    BOOST_CHECK_EQUAL( body->modelCylinderRadius, pcbIUScale.mmToIU( 0.5 ) );
+}
+
+
+/**
+ * Two lengths that each fit a coordinate can still overflow one when added, and the import adds
+ * a standoff to a height. A record carrying such a pair keeps no dimensions at all.
+ */
+BOOST_AUTO_TEST_CASE( BodyHeightsThatOverflowTogetherAreDropped )
+{
+    // 59055 mil is 1.5 m, which fits a coordinate on its own and not twice over
+    size_t                  totalSize = 0;
+    std::unique_ptr<char[]> content = makeComponentBodyRecord( "|MODEL.MODELTYPE=2|MODEL.CYLINDER.RADIUS=19.685mil"
+                                                               "|MODEL.CYLINDER.HEIGHT=59055mil"
+                                                               "|STANDOFFHEIGHT=59055mil",
+                                                               true, totalSize );
+
+    ALTIUM_BINARY_PARSER reader( content, totalSize );
+    ACOMPONENTBODY6      body( reader );
+
+    BOOST_REQUIRE( !reader.HasParsingError() );
+    BOOST_CHECK_EQUAL( body.standoff_height, 0 );
+    BOOST_CHECK_EQUAL( body.modelCylinderHeight, 0 );
+    BOOST_CHECK_EQUAL( body.modelCylinderRadius, 0 );
+}
+
+
+/**
+ * A footprint keeps an extruded body by its overall height and drops it on save when that is
+ * not above the board, so a body sitting entirely below the board cannot be kept as one: it
+ * would show in the 3D viewer and in both exporters and then be gone on reload.
+ */
+BOOST_AUTO_TEST_CASE( BodyBelowTheBoardBecomesAModel )
+{
+    // A square, half a millimetre under the board and a quarter of one thick
+    const std::vector<std::pair<double, double>> outline = {
+        { 0.0, 0.0 }, { 393700.0, 0.0 }, { 393700.0, 393700.0 }, { 0.0, 393700.0 }
+    };
+
+    size_t                  totalSize = 0;
+    std::unique_ptr<char[]> content = makeComponentBodyRecord( "|MODEL.MODELTYPE=0|MODEL.EXTRUDED.MINZ=-19.685mil"
+                                                               "|MODEL.EXTRUDED.MAXZ=-9.8425mil|BODYCOLOR3D=8421504",
+                                                               true, totalSize, outline );
+
+    ALTIUM_BINARY_PARSER reader( content, totalSize );
+    ACOMPONENTBODY6      body( reader );
+
+    BOOST_REQUIRE( !reader.HasParsingError() );
+    BOOST_REQUIRE_EQUAL( body.modelOutline.size(), 4 );
+    BOOST_REQUIRE_LT( body.modelExtrudedMaxZ, 0 );
+    BOOST_REQUIRE_GT( body.modelExtrudedMaxZ, body.modelExtrudedMinZ );
+
+    BOARD                 board;
+    LAYER_MAPPING_HANDLER layerMappingHandler;
+    ALTIUM_PCB            importer( &board, nullptr, layerMappingHandler );
+    FOOTPRINT             footprint( &board );
+
+    BOOST_CHECK( !convertBodyToExtrusion( importer, &footprint, body ) );
+    BOOST_CHECK( !footprint.HasBody() );
+
+    // It is not dropped either: the shape still reaches a model
+    convertShapedBodies( importer, &footprint, { body } );
+
+    BOOST_CHECK( !generatedModelData( footprint ).empty() );
+}
+
+
+/**
+ * KiCad has no body shape that can hold a sphere, so a spherical body becomes a model of its
+ * own and is embedded in the footprint. None of our test boards holds one, so the record is
+ * built here.
+ */
+BOOST_AUTO_TEST_CASE( SphereBodyBecomesAnEmbeddedModel )
+{
+    size_t                  totalSize = 0;
+    std::unique_ptr<char[]> content = makeComponentBodyRecord( "|MODEL.MODELTYPE=3|MODEL.SPHERE.RADIUS=19.685mil"
+                                                               "|STANDOFFHEIGHT=0mil|OVERALLHEIGHT=39.37mil"
+                                                               "|BODYCOLOR3D=255|BODYOPACITY3D=1.000",
+                                                               true, totalSize );
+
+    ALTIUM_BINARY_PARSER reader( content, totalSize );
+    ACOMPONENTBODY6      sphere( reader );
+
+    BOOST_REQUIRE( !reader.HasParsingError() );
+    BOOST_CHECK( sphere.modelType == ALTIUM_MODEL_TYPE::SPHERE );
+    BOOST_CHECK_EQUAL( sphere.modelSphereRadius, pcbIUScale.mmToIU( 0.5 ) );
+
+    BOARD                 board;
+    LAYER_MAPPING_HANDLER layerMappingHandler;
+    ALTIUM_PCB            importer( &board, nullptr, layerMappingHandler );
+    FOOTPRINT             footprint( &board );
+
+    // Extruding a sphere would make it a cylinder, so the import must not try
+    BOOST_CHECK( !convertBodyToExtrusion( importer, &footprint, sphere ) );
+    BOOST_CHECK( !footprint.HasBody() );
+
+    convertShapedBodies( importer, &footprint, { sphere } );
+
+    std::vector<char> stepData = generatedModelData( footprint );
+
+    BOOST_REQUIRE_GT( stepData.size(), 13 );
+    BOOST_CHECK_EQUAL( std::string( stepData.begin(), stepData.begin() + 13 ), "ISO-10303-21;" );
+}
+
+
+BOOST_AUTO_TEST_CASE( CylinderBodyExtrudesAndSeveralBodiesBecomeOneModel )
+{
+    std::string dataPath = KI_TEST::GetPcbnewTestDataDir() + "plugins/altium/issue24456/Fastino_Ground_Isolator.PcbDoc";
+
+    std::unique_ptr<BOARD> board = m_altiumPlugin.LoadBoard( dataPath, nullptr );
+    BOOST_REQUIRE( board );
+
+    // TP200 is a 1 mm test point pad, imported from a cylinder of that diameter
+    FOOTPRINT* tp200 = board->FindFootprintByReference( wxT( "TP200" ) );
+
+    BOOST_REQUIRE( tp200 );
+    BOOST_REQUIRE( tp200->HasBody() );
+
+    SHAPE_POLY_SET tp200Outline;
+
+    BOOST_REQUIRE( GetExtrusionOutline( tp200, tp200Outline ) );
+    BOOST_REQUIRE_EQUAL( tp200Outline.OutlineCount(), 1 );
+
+    // The circle is approximated from the inside, so it comes out a little under 1 mm
+    BOOST_CHECK_CLOSE( pcbIUScale.IUTomm( tp200Outline.BBox().GetWidth() ), 1.0, 2.0 );
+    BOOST_CHECK_GT( tp200Outline.COutline( 0 ).PointCount(), 8 );
+
+    // Altium packs a colour with red in the low byte. TP200 is 0x0099FF, which is orange that
+    // way round and a blue nobody chose the other way.
+    BOOST_CHECK_CLOSE( tp200->GetBody()->GetExtruded()->m_color.r, 1.0, 1.0 );
+    BOOST_CHECK_SMALL( tp200->GetBody()->GetExtruded()->m_color.b, 0.01 );
+
+    // Fid200 carries two bodies, a cylinder inside an extruded outline. A component of several
+    // bodies arrives as one model, so it gets no extruded body and no outline of its own.
+    FOOTPRINT* fid200 = board->FindFootprintByReference( wxT( "Fid200" ) );
+
+    BOOST_REQUIRE( fid200 );
+    BOOST_CHECK( !fid200->HasBody() );
+
+    int generatedModels = 0;
+
+    for( const FP_3DMODEL& model : fid200->Models() )
+    {
+        if( model.m_Filename.Contains( wxT( "altium_body_" ) ) )
+            generatedModels++;
+    }
+
+    BOOST_CHECK_EQUAL( generatedModels, 1 );
+}
+
+
+/**
+ * A component often carries a marker standing on its package: a cathode band, a pin-1 dot. Such
+ * a body adds nothing to the extrusion of the one below it, so the component is still extruded.
+ */
+BOOST_AUTO_TEST_CASE( MarkerBodiesDoNotCostAComponentItsExtrusion )
+{
+    std::string dataPath = KI_TEST::GetPcbnewTestDataDir() + "plugins/altium/issue24456/Fastino_Ground_Isolator.PcbDoc";
+
+    std::unique_ptr<BOARD> board = m_altiumPlugin.LoadBoard( dataPath, nullptr );
+    BOOST_REQUIRE( board );
+
+    // D100 is a diode 0.45 mm tall with a 1 um cathode band on top of it
+    FOOTPRINT* d100 = board->FindFootprintByReference( wxT( "D100" ) );
+
+    BOOST_REQUIRE( d100 );
+    BOOST_REQUIRE( d100->HasBody() );
+    BOOST_CHECK_EQUAL( d100->GetBody()->GetExtruded()->m_height, pcbIUScale.mmToIU( 0.45 ) );
+    BOOST_CHECK_EQUAL( d100->GetBody()->GetExtruded()->m_standoff, 0 );
+
+    // The package is what is extruded, not the band, and the band costs nothing
+    SHAPE_POLY_SET outline;
+
+    BOOST_REQUIRE( GetExtrusionOutline( d100, outline ) );
+    BOOST_REQUIRE_EQUAL( outline.OutlineCount(), 1 );
+    BOOST_CHECK_CLOSE( pcbIUScale.IUTomm( outline.BBox().GetWidth() ), 1.1, 2.0 );
+
+    for( const FP_3DMODEL& model : d100->Models() )
+        BOOST_CHECK( !model.m_Filename.Contains( wxT( "altium_body_" ) ) );
 }
 
 
@@ -318,6 +816,77 @@ BOOST_AUTO_TEST_CASE( BoardLoadNoAssertions )
     // Basic sanity checks
     BOOST_CHECK( board->GetNetCount() > 0 );
     BOOST_CHECK( board->Footprints().size() > 0 );
+}
+
+
+// A courtyard must be one closed outline, so stray open pieces cannot stay on the courtyard layer
+BOOST_AUTO_TEST_CASE( CourtyardsAreClosed )
+{
+    int closed = 0;
+
+    for( const char* name : { "HiFive/HiFive1.B01.PcbDoc", "eDP_adapter_dvt1_source/eDP_adapter_dvt1.PcbDoc",
+                              "issue24456/Fastino_Ground_Isolator.PcbDoc", "issue25362/OpenRex_V1I1_PCB_reduced.PcbDoc" } )
+    {
+        std::unique_ptr<BOARD> board = m_altiumPlugin.LoadBoard( KI_TEST::GetPcbnewTestDataDir() + "plugins/altium/" + name,
+                                                                  nullptr );
+
+        BOOST_REQUIRE( board );
+
+        int open = 0;
+
+        for( FOOTPRINT* footprint : board->Footprints() )
+        {
+            OUTLINE_ERROR_HANDLER onError = [&]( const wxString&, BOARD_ITEM*, BOARD_ITEM*, const VECTOR2I& )
+            {
+                open++;
+            };
+
+            footprint->BuildCourtyardCaches( &onError );
+
+            closed += footprint->GetCourtyard( F_CrtYd ).OutlineCount();
+            closed += footprint->GetCourtyard( B_CrtYd ).OutlineCount();
+        }
+
+        BOOST_TEST_CONTEXT( name ) { BOOST_CHECK_EQUAL( open, 0 ); }
+    }
+
+    // An outline moved off the layer would also report no error, so closed outlines must remain
+    BOOST_CHECK_GT( closed, 0 );
+}
+
+
+// A board outline with jogs from rounding in the file must still build into one closed shape
+BOOST_AUTO_TEST_CASE( OutlineBuilds )
+{
+    for( const char* name : { "HiFive/HiFive1.B01.PcbDoc", "eDP_adapter_dvt1_source/eDP_adapter_dvt1.PcbDoc",
+                              "issue13750/altium2kicad_region_soldermask_expansion.PcbDoc",
+                              "issue24456/Fastino_Ground_Isolator.PcbDoc", "issue24654/PCB1.PcbDoc",
+                              "issue24847/PCB1.PcbDoc", "issue25362/OpenRex_V1I1_PCB_reduced.PcbDoc" } )
+    {
+        std::unique_ptr<BOARD> board = m_altiumPlugin.LoadBoard( KI_TEST::GetPcbnewTestDataDir() + "plugins/altium/" + name,
+                                                                  nullptr );
+
+        BOOST_REQUIRE( board );
+
+        int            errors = 0;
+        SHAPE_POLY_SET outline;
+
+        OUTLINE_ERROR_HANDLER onError = [&]( const wxString&, BOARD_ITEM*, BOARD_ITEM*, const VECTOR2I& )
+        {
+            errors++;
+        };
+
+        // An inferred outline would hide an import that lost the edge shapes
+        const bool built = BuildBoardPolygonOutlines( board.get(), outline, pcbIUScale.mmToIU( 0.05 ),
+                                                      board->GetOutlinesChainingEpsilon(), false, &onError );
+
+        BOOST_TEST_CONTEXT( name )
+        {
+            BOOST_CHECK( built );
+            BOOST_CHECK_GT( outline.OutlineCount(), 0 );
+            BOOST_CHECK_EQUAL( errors, 0 );
+        }
+    }
 }
 
 
@@ -1064,6 +1633,39 @@ BOOST_AUTO_TEST_CASE( ProjectParametersPreserveExisting )
 
 
 /**
+ * Regression test for https://gitlab.com/kicad/code/kicad/-/issues/25058
+ *
+ * Altium can only invert (knock out) TrueType strings, so the parser discards the inverted flag on
+ * every other font type.  That guard was reversed, and so threw the flag away for exactly the
+ * TrueType strings it exists to keep.  The HiFive board carries three inverted "GND" TrueType
+ * strings on the top overlay.
+ */
+BOOST_AUTO_TEST_CASE( InvertedTrueTypeTextImportsAsKnockout )
+{
+    std::string dataPath = KI_TEST::GetPcbnewTestDataDir() + "plugins/altium/HiFive/HiFive1.B01.PcbDoc";
+
+    std::unique_ptr<BOARD> board = m_altiumPlugin.LoadBoard( dataPath, nullptr );
+    BOOST_REQUIRE( board );
+
+    std::vector<PCB_TEXT*> knockouts;
+
+    for( FOOTPRINT* footprint : board->Footprints() )
+    {
+        for( BOARD_ITEM* item : footprint->GraphicalItems() )
+        {
+            if( item->Type() == PCB_TEXT_T && item->IsKnockout() )
+                knockouts.push_back( static_cast<PCB_TEXT*>( item ) );
+        }
+    }
+
+    BOOST_REQUIRE_EQUAL( knockouts.size(), 3 );
+
+    for( PCB_TEXT* text : knockouts )
+        BOOST_CHECK_EQUAL( text->GetText(), wxString( wxT( "GND" ) ) );
+}
+
+
+/**
  * Regression test for https://gitlab.com/kicad/code/kicad/-/issues/24504
  *
  * The Fastino board places several labels as a coincident pair of free strings, one on a copper
@@ -1422,7 +2024,8 @@ BOOST_AUTO_TEST_CASE( ComponentCopperRegionNets )
         {
             PCB_LAYER_ID copperLayer = pad->IsOnLayer( F_Cu ) ? F_Cu : B_Cu;
 
-            if( pad->GetShape( copperLayer ) != PAD_SHAPE::CUSTOM || !pad->GetNumber().IsEmpty() )
+            // Region pads sit on a 1 IU anchor, and one that touches its pad takes that number
+            if( pad->GetShape( copperLayer ) != PAD_SHAPE::CUSTOM || pad->GetSize( copperLayer ).x > 1 )
                 continue;
 
             regionCount++;
@@ -1437,6 +2040,35 @@ BOOST_AUTO_TEST_CASE( ComponentCopperRegionNets )
 
     BOOST_REQUIRE_GT( regionCount, 0 );
     BOOST_CHECK_GT( connectedCount, 0 );
+}
+
+
+// Netted component copper must join the pad it touches, or it is left behind when the part moves
+BOOST_AUTO_TEST_CASE( ComponentCopperJoinsItsPad )
+{
+    std::string dataPath =
+            KI_TEST::GetPcbnewTestDataDir() + "plugins/altium/issue24456/Fastino_Ground_Isolator.PcbDoc";
+
+    std::unique_ptr<BOARD> board = m_altiumPlugin.LoadBoard( dataPath, nullptr );
+
+    int joined = 0;
+
+    for( FOOTPRINT* footprint : board->Footprints() )
+    {
+        for( PAD* pad : footprint->Pads() )
+        {
+            PCB_LAYER_ID copperLayer = pad->IsOnLayer( F_Cu ) ? F_Cu : B_Cu;
+
+            if( pad->GetShape( copperLayer ) == PAD_SHAPE::CUSTOM && pad->GetSize( copperLayer ).x <= 1
+                && pad->GetNetCode() > 0 && !pad->GetNumber().IsEmpty() )
+            {
+                joined++;
+            }
+        }
+    }
+
+    BOOST_TEST_MESSAGE( "joined " << joined );
+    BOOST_CHECK_GT( joined, 0 );
 }
 
 
@@ -1583,6 +2215,33 @@ BOOST_AUTO_TEST_CASE( SharedComponentBodyModelEmbeddedOnce )
 }
 
 
+// https://gitlab.com/kicad/code/kicad/-/issues/25993
+// Frame of a footprint rotated 180 degrees swung 23 mm away from its anchor
+BOOST_AUTO_TEST_CASE( FramedDesignatorStaysBesideRotatedFootprint )
+{
+    std::string dataPath = KI_TEST::GetPcbnewTestDataDir() + "plugins/altium/issue25993/400151_reduced.PcbDoc";
+
+    std::unique_ptr<BOARD> board = m_altiumPlugin.LoadBoard( dataPath, nullptr );
+
+    BOOST_REQUIRE_EQUAL( board->Footprints().size(), 1 );
+
+    FOOTPRINT*   footprint = board->Footprints().front();
+    PCB_TEXTBOX* frame = nullptr;
+
+    for( BOARD_ITEM* item : footprint->GraphicalItems() )
+    {
+        if( item->Type() == PCB_TEXTBOX_T )
+            frame = static_cast<PCB_TEXTBOX*>( item );
+    }
+
+    BOOST_REQUIRE( frame );
+    BOOST_REQUIRE( frame->GetDrawRotation().IsZero() );
+
+    // Unrotated text starts at the frame's left edge, anchored at the footprint X
+    BOOST_CHECK_SMALL( frame->GetBoundingBox().GetLeft() - footprint->GetPosition().x, pcbIUScale.mmToIU( 1.0 ) );
+}
+
+
 // The MID6 copper polygon of TI's TIDA-00204_revE3_PCB.PcbDoc, whose third vertex reads
 // -111339.9634mil.  That is 2.8 m, past the int range, so it used to clamp to INT_MIN + 8 and
 // stretch the zone across the whole coordinate space
@@ -1660,6 +2319,29 @@ BOOST_AUTO_TEST_CASE( NetNamesTakeSchematicCase )
 
     BOOST_CHECK( standaloneBoard->FindNet( wxT( "ALL_LOW_LETTER" ) ) );
     BOOST_CHECK( !standaloneBoard->FindNet( wxT( "all_low_letter" ) ) );
+}
+
+
+// C75 on top and C46 on the bottom both carry a STEP body at MODEL.2D.ROTATION 90 on a footprint
+// turned 90 degrees. The top model used to land turned 180 degrees from the footprint
+BOOST_AUTO_TEST_CASE( BodyTwoDRotationFollowsBoardSide )
+{
+    std::string dataPath = KI_TEST::GetPcbnewTestDataDir() + "plugins/altium/wrs_low_jitter/mini_backplane.PcbDoc";
+
+    std::unique_ptr<BOARD> board = m_altiumPlugin.LoadBoard( dataPath, nullptr );
+    BOOST_REQUIRE( board );
+
+    for( const wxString& ref : { wxString( wxS( "C75" ) ), wxString( wxS( "C46" ) ) } )
+    {
+        BOOST_TEST_CONTEXT( ref )
+        {
+            FOOTPRINT* footprint = board->FindFootprintByReference( ref );
+
+            BOOST_REQUIRE( footprint );
+            BOOST_REQUIRE_EQUAL( footprint->Models().size(), 1 );
+            BOOST_CHECK_SMALL( footprint->Models().front().m_Rotation.z, 1e-9 );
+        }
+    }
 }
 
 

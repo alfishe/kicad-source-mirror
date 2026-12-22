@@ -494,7 +494,6 @@ SCH_SELECTION_TOOL::SCH_SELECTION_TOOL() :
         m_unit( 0 ),
         m_bodyStyle( 0 ),
         m_enteredGroup( nullptr ),
-        m_selectionMode( SELECTION_MODE::INSIDE_RECTANGLE ),
         m_previous_first_cell( nullptr )
 {
     m_filter.SetDefaults();
@@ -584,6 +583,7 @@ bool SCH_SELECTION_TOOL::Init()
     auto linesSelection =        SCH_CONDITIONS::MoreThan( 0 ) && SCH_CONDITIONS::OnlyTypes( lineTypes );
     auto wireOrBusSelection =    SCH_CONDITIONS::Count( 1 )    && SCH_CONDITIONS::OnlyTypes( connectedLineTypes );
     auto connectedSelection =    SCH_CONDITIONS::MoreThan( 0 ) && SCH_CONDITIONS::OnlyTypes( connectedTypes );
+    auto multipleNetsSelection = SCH_CONDITIONS::MoreThan( 1 ) && SCH_CONDITIONS::OnlyTypes( connectedTypes );
     auto expandableSelection =
                                  SCH_CONDITIONS::MoreThan( 0 ) && SCH_CONDITIONS::HasTypes( expandConnectionGraphTypes );
     auto sheetSelection =        SCH_CONDITIONS::Count( 1 )    && SCH_CONDITIONS::OnlyTypes( sheetTypes );
@@ -691,15 +691,25 @@ bool SCH_SELECTION_TOOL::Init()
                 return aSel.GetSize() >= 1 && aSel.OnlyContains( { SCH_SYMBOL_T } );
             };
 
+    SELECTION_CONDITION imageSelection = []( const SELECTION& aSel )
+    {
+        return aSel.GetSize() == 1 && aSel.OnlyContains( { SCH_BITMAP_T } );
+    };
+
     std::shared_ptr<NET_CHAIN_MENU> netChainMenu = std::make_shared<NET_CHAIN_MENU>();
     netChainMenu->SetTool( this );
     m_menu->RegisterSubMenu( netChainMenu );
+
+    SELECTION_CONDITION netSelection = connectedSelection && schEditCondition && SCH_CONDITIONS::Idle;
+    SELECTION_CONDITION netChainSelection =
+            ( pinSelection || wireOrBusInSignal || symbolSelection ) && schEditCondition && SCH_CONDITIONS::Idle;
 
     // clang-format off
     menu.AddItem( ACTIONS::groupEnter,                  groupEnterCondition, 1 );
     menu.AddItem( ACTIONS::groupLeave,                  inGroupCondition,    1 );
     menu.AddItem( SCH_ACTIONS::placeLinkedDesignBlock,  groupEnterCondition, 1 );
     menu.AddItem( SCH_ACTIONS::saveToLinkedDesignBlock, groupEnterCondition, 1 );
+    menu.AddItem( SCH_ACTIONS::convertImageToOutlines,  imageSelection,      1 );
     menu.AddItem( SCH_ACTIONS::clearHighlight,          haveHighlight && SCH_CONDITIONS::Idle, 1 );
     menu.AddSeparator(                                  haveHighlight && SCH_CONDITIONS::Idle, 1 );
 
@@ -733,14 +743,15 @@ bool SCH_SELECTION_TOOL::Init()
     menu.AddItem( SCH_ACTIONS::swapPinLabels,           multiplePinsSelection && schEditCondition && SCH_CONDITIONS::Idle, 250 );
     menu.AddItem( SCH_ACTIONS::swapUnitLabels,          multipleUnitsSelection && schEditCondition && SCH_CONDITIONS::Idle, 250 );
     menu.AddItem( SCH_ACTIONS::swapPins,                multiplePinsSelection && schEditCondition && SCH_CONDITIONS::Idle && allowPinSwaps, 250 );
-    menu.AddItem( SCH_ACTIONS::assignNetclass,          connectedSelection && SCH_CONDITIONS::Idle, 250 );
-    menu.AddItem( SCH_ACTIONS::findNetInInspector,      connectedSelection && SCH_CONDITIONS::Idle, 250 );
+    menu.AddItem( SCH_ACTIONS::assignNetclass,          netSelection, 250 );
+    menu.AddItem( SCH_ACTIONS::createBusAlias,          multipleNetsSelection && SCH_CONDITIONS::Idle, 250 );
+    menu.AddItem( SCH_ACTIONS::findNetInInspector,      netSelection, 250 );
     menu.AddItem( SCH_ACTIONS::editPageNumber,          schEditSheetPageNumberCondition, 250 );
 
     menu.AddSeparator( 400 );
     menu.AddItem( SCH_ACTIONS::symbolProperties,        haveSymbol && SCH_CONDITIONS::Empty, 400 );
     menu.AddItem( SCH_ACTIONS::pinTable,                haveSymbol && SCH_CONDITIONS::Empty, 400 );
-    menu.AddMenu( netChainMenu.get(),                   ( pinSelection || wireOrBusInSignal || symbolSelection ) && SCH_CONDITIONS::Idle, 400 );
+    menu.AddMenu( netChainMenu.get(),                   netChainSelection, 400 );
 
     menu.AddSeparator( 1000 );
     m_frame->AddStandardSubMenus( *m_menu.get() );
@@ -766,6 +777,9 @@ void SCH_SELECTION_TOOL::Reset( RESET_REASON aReason )
         // Remove pointers to the selected items from containers without changing their
         // properties (as they are already deleted while a new sheet is loaded)
         m_selection.Clear();
+
+        if( m_grid )
+            m_grid->FullReset();
     }
 
     if( aReason == RESET_REASON::SHUTDOWN )
@@ -803,7 +817,11 @@ int SCH_SELECTION_TOOL::Main( const TOOL_EVENT& aEvent )
     m_frame->GetCanvas()->SetCurrentCursor( KICURSOR::ARROW );
 
     KIID lastRolloverItemId = niluuid;
-    EE_GRID_HELPER grid( m_toolMgr );
+
+    if( !m_grid )
+        m_grid = std::make_unique<EE_GRID_HELPER>( m_toolMgr );
+
+    EE_GRID_HELPER& grid = *m_grid;
 
     auto pinOrientation =
             []( EDA_ITEM* aItem )
@@ -1484,7 +1502,6 @@ int SCH_SELECTION_TOOL::Main( const TOOL_EVENT& aEvent )
         {
             // Passing reactivation would nest another selection loop and retain its view items.
             evt->SetPassEvent( false );
-            m_frame->GetCanvas()->SetCurrentCursor( KICURSOR::ARROW );
         }
         else if( evt->Action() == TA_UNDO_REDO_PRE )
         {
@@ -1581,6 +1598,11 @@ int SCH_SELECTION_TOOL::Main( const TOOL_EVENT& aEvent )
             )
             {
                 m_nonModifiedCursor = KICURSOR::MOVING;
+            }
+            else if( m_selectionMode == SELECTION_MODE::INSIDE_LASSO
+                     || m_selectionMode == SELECTION_MODE::TOUCHING_LASSO )
+            {
+                m_nonModifiedCursor = KICURSOR::SELECT_LASSO;
             }
             else
             {
@@ -1681,6 +1703,10 @@ OPT_TOOL_EVENT SCH_SELECTION_TOOL::autostartEvent( TOOL_EVENT* aEvent, EE_GRID_H
         {
             SCH_LINE* line = static_cast<SCH_LINE*>( aItem );
 
+            // Snapping alone sends every click on a one-grid line to an end
+            if( ( aEvent->Position() - pos ).EuclideanNorm() > line->GetLength() / 4 )
+                return OPT_TOOL_EVENT();
+
             if( line->IsBus() )
                 newEvt = SCH_ACTIONS::drawBus.MakeEvent();
             else if( line->IsGraphicLine() )
@@ -1743,7 +1769,7 @@ int SCH_SELECTION_TOOL::disambiguateCursor( const TOOL_EVENT& aEvent )
 
 void SCH_SELECTION_TOOL::OnIdle( wxIdleEvent& aEvent )
 {
-    if( m_frame->ToolStackIsEmpty() && !m_multiple )
+    if( m_frame->IsActive() && m_frame->IsEnabled() && m_frame->ToolStackIsEmpty() && !m_inSelectMultiple )
     {
         wxMouseState keyboardState = KIPLATFORM::UI::GetMouseState();
 
@@ -2037,7 +2063,7 @@ bool SCH_SELECTION_TOOL::SelectPoint( const VECTOR2I& aWhere, const std::vector<
 int SCH_SELECTION_TOOL::SelectAll( const TOOL_EVENT& aEvent )
 {
     SCH_COLLECTOR collection;
-    m_multiple = true;          // Multiple selection mode is active
+    m_inSelectMultiple = true;          // Multiple selection mode is active
     KIGFX::VIEW* view = getView();
 
     std::vector<EDA_ITEM*> sheetPins;
@@ -2086,7 +2112,7 @@ int SCH_SELECTION_TOOL::SelectAll( const TOOL_EVENT& aEvent )
         }
     }
 
-    m_multiple = false;
+    m_inSelectMultiple = false;
 
     m_toolMgr->ProcessEvent( EVENTS::SelectedEvent );
     m_frame->GetCanvas()->ForceRefresh();
@@ -2095,7 +2121,7 @@ int SCH_SELECTION_TOOL::SelectAll( const TOOL_EVENT& aEvent )
 
 int SCH_SELECTION_TOOL::UnselectAll( const TOOL_EVENT& aEvent )
 {
-    m_multiple = true;          // Multiple selection mode is active
+    m_inSelectMultiple = true;          // Multiple selection mode is active
     KIGFX::VIEW* view = getView();
 
     // hold all visible items
@@ -2127,7 +2153,7 @@ int SCH_SELECTION_TOOL::UnselectAll( const TOOL_EVENT& aEvent )
         }
     }
 
-    m_multiple = false;
+    m_inSelectMultiple = false;
 
     m_toolMgr->ProcessEvent( EVENTS::UnselectedEvent );
     m_frame->GetCanvas()->ForceRefresh();
@@ -2613,6 +2639,7 @@ void SCH_SELECTION_TOOL::updateReferencePoint()
 int SCH_SELECTION_TOOL::SetSelectPoly( const TOOL_EVENT& aEvent )
 {
     m_selectionMode = SELECTION_MODE::INSIDE_LASSO;
+    m_nonModifiedCursor = KICURSOR::SELECT_LASSO;
     m_frame->GetCanvas()->SetCurrentCursor( KICURSOR::SELECT_LASSO );
     m_toolMgr->PostAction( ACTIONS::selectionTool );
     return 0;
@@ -2622,6 +2649,7 @@ int SCH_SELECTION_TOOL::SetSelectPoly( const TOOL_EVENT& aEvent )
 int SCH_SELECTION_TOOL::SetSelectRect( const TOOL_EVENT& aEvent )
 {
     m_selectionMode = SELECTION_MODE::INSIDE_RECTANGLE;
+    m_nonModifiedCursor = KICURSOR::ARROW;
     m_frame->GetCanvas()->SetCurrentCursor( KICURSOR::ARROW );
     m_toolMgr->PostAction( ACTIONS::selectionTool );
     return 0;
@@ -2649,7 +2677,7 @@ bool SCH_SELECTION_TOOL::selectMultiple()
         return false;
 
     bool cancelled = false;     // Was the tool canceled while it was running?
-    m_multiple = true;          // Multiple selection mode is active
+    m_inSelectMultiple = true;          // Multiple selection mode is active
     KIGFX::VIEW* view = getView();
 
     KIGFX::PREVIEW::SELECTION_AREA area;
@@ -2710,7 +2738,7 @@ bool SCH_SELECTION_TOOL::selectMultiple()
 
     // Stop drawing the selection box
     view->Remove( &area );
-    m_multiple = false;         // Multiple selection mode is inactive
+    m_inSelectMultiple = false;         // Multiple selection mode is inactive
 
     if( !cancelled )
         m_selection.ClearReferencePoint();
@@ -2722,7 +2750,7 @@ bool SCH_SELECTION_TOOL::selectMultiple()
 bool SCH_SELECTION_TOOL::selectLasso()
 {
     bool cancelled = false;
-    m_multiple = true;
+    m_inSelectMultiple = true;
     KIGFX::PREVIEW::SELECTION_AREA area;
     getView()->Add( &area );
     getView()->SetVisible( &area, true );
@@ -2810,7 +2838,7 @@ bool SCH_SELECTION_TOOL::selectLasso()
     getViewControls()->SetAutoPan( false );
     getView()->SetVisible( &area, false );
     getView()->Remove( &area );
-    m_multiple = false;
+    m_inSelectMultiple = false;
 
     if( !cancelled )
         m_selection.ClearReferencePoint();
@@ -3044,8 +3072,8 @@ void SCH_SELECTION_TOOL::SelectMultiple( KIGFX::PREVIEW::SELECTION_AREA& aArea, 
             item->SetFlags( SHOW_ELEC_TYPE );
 
         // If the pin lives inside a group that is already being selected, don't also select the pin.
-        if( EDA_GROUP* group = SCH_GROUP::TopLevelGroup( static_cast<SCH_ITEM*>( item ), m_enteredGroup,
-                                                         m_isSymbolEditor ) )
+        if( EDA_GROUP* group =
+                    SCH_GROUP::TopLevelGroup( *static_cast<SCH_ITEM*>( item ), m_enteredGroup, m_isSymbolEditor ) )
         {
             if( collector.HasItem( group->AsEdaItem() ) )
             {
@@ -3114,7 +3142,7 @@ void SCH_SELECTION_TOOL::FilterCollectorForHierarchy( SCH_COLLECTOR& aCollector,
             start = sym;
 
         // If a group is entered, disallow selections of objects outside the group.
-        if( m_enteredGroup && !SCH_GROUP::WithinScope( item, m_enteredGroup, m_isSymbolEditor ) )
+        if( m_enteredGroup && !SCH_GROUP::WithinScope( *item, m_enteredGroup, m_isSymbolEditor ) )
         {
             aCollector.Remove( item );
             continue;
@@ -3122,8 +3150,8 @@ void SCH_SELECTION_TOOL::FilterCollectorForHierarchy( SCH_COLLECTOR& aCollector,
 
         // If any element is a member of a group, replace those elements with the top containing
         // group.
-        if( EDA_GROUP* top = promoteToGroups ? SCH_GROUP::TopLevelGroup( start, m_enteredGroup, m_isSymbolEditor )
-                                             : nullptr )
+        if( EDA_GROUP* top =
+                    promoteToGroups ? SCH_GROUP::TopLevelGroup( *start, m_enteredGroup, m_isSymbolEditor ) : nullptr )
         {
             if( top->AsEdaItem() != item )
             {
@@ -3243,7 +3271,7 @@ void SCH_SELECTION_TOOL::SelectCellsBetween( const VECTOR2D& start, const VECTOR
 bool SCH_SELECTION_TOOL::selectTableCells( SCH_TABLE* aTable )
 {
     bool cancelled = false;
-    m_multiple = true;
+    m_inSelectMultiple = true;
 
     InitializeSelectionState( aTable );
 
@@ -3296,7 +3324,7 @@ bool SCH_SELECTION_TOOL::selectTableCells( SCH_TABLE* aTable )
 
     getViewControls()->SetAutoPan( false );
 
-    m_multiple = false;
+    m_inSelectMultiple = false;
 
     if( !cancelled )
         m_selection.ClearReferencePoint();
@@ -4175,6 +4203,9 @@ bool SCH_SELECTION_TOOL::Selectable( const EDA_ITEM* aItem, const VECTOR2I* aPos
 
 void SCH_SELECTION_TOOL::ClearSelection( bool aQuietMode )
 {
+    // A missed hover pick leaves the flag set on an empty selection
+    m_selection.SetIsHover( false );
+
     if( m_selection.Empty() )
         return;
 
@@ -4183,7 +4214,6 @@ void SCH_SELECTION_TOOL::ClearSelection( bool aQuietMode )
 
     getView()->Update( &m_selection );
 
-    m_selection.SetIsHover( false );
     m_selection.ClearReferencePoint();
 
     // Inform other potentially interested tools
@@ -4197,7 +4227,7 @@ void SCH_SELECTION_TOOL::select( EDA_ITEM* aItem )
     // Don't group when we select new items, the schematic editor selects all new items for moving.
     // The PCB editor doesn't need this logic because it doesn't select new items for moving.
     if( m_enteredGroup && !aItem->IsNew()
-        && !SCH_GROUP::WithinScope( static_cast<SCH_ITEM*>( aItem ), m_enteredGroup, m_isSymbolEditor ) )
+        && !SCH_GROUP::WithinScope( *static_cast<SCH_ITEM*>( aItem ), m_enteredGroup, m_isSymbolEditor ) )
     {
         ExitGroup();
     }

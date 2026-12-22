@@ -25,6 +25,8 @@
 #include <io/idf/idf_common.h>
 #include <io/idf/idf_helpers.h>
 
+#include "string_utils.h"
+
 using namespace std;
 using namespace IDF3;
 
@@ -65,8 +67,7 @@ bool IDF3::FetchIDFLine( std::istream& aModel, std::string& aLine, bool& isComme
 }
 
 
-bool IDF3::GetIDFString( const std::string& aLine, std::string& aIDFString, bool& hasQuotes,
-                         int& aIndex )
+bool IDF3::GetIDFString( const std::string& aLine, std::string& aIDFString, bool& hasQuotes, int& aIndex )
 {
     // 1. drop all leading spaces
     // 2. if the first character is '"', read until the next '"',
@@ -115,7 +116,7 @@ bool IDF3::GetIDFString( const std::string& aLine, std::string& aIDFString, bool
 
     }
 
-    aIDFString = ostr.str();
+    aIDFString = hasQuotes ? UnescapeString( ostr.str(), CTX_QUOTED_STR ).utf8_string() : ostr.str();
     aIndex = idx;
 
     return true;

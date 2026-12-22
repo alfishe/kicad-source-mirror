@@ -24,7 +24,10 @@
 #include "job.h"
 #include "job_import_utils.h"
 #include <io/common/plugin_common_choose_project.h>
+#include <core/utf8.h>
 #include <map>
+#include <string>
+#include <vector>
 
 /**
  * Job to import a non-KiCad schematic file to KiCad format.
@@ -53,7 +56,8 @@ public:
         DIPTRACE,
         PCAD,
         ORCAD,
-        EASYPC
+        EASYPC,
+        TARGET3001
     };
 
     wxString             m_inputFile;
@@ -65,6 +69,13 @@ public:
     /// Answers an importer's "choose project" question (several schematics in one file); unset:
     /// the importer's own choice
     CHOOSE_PROJECT_HANDLER m_chooseProject;
+
+    /// Importer and library coordination properties, as IMPORT_PROJ_HELPER hands them to the editor.
+    std::map<std::string, UTF8> m_properties;
+
+    /// Directory of the source project and the symbol libraries it names, registered before the import.
+    wxString              m_sourceProjectDir;
+    std::vector<wxString> m_localLibraries;
 };
 
 #endif

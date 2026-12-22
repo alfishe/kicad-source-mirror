@@ -70,7 +70,9 @@ DIALOG_DRILL_GROUPS::DIALOG_DRILL_GROUPS( PCB_EDIT_FRAME* aFrame ) :
         m_frame( aFrame ),
         m_loading( false ),
         m_detailRow( -1 ),
-        m_reloadPending( false )
+        m_reloadPending( false ),
+        m_tolPlus( aFrame, nullptr, m_tolPlusCtrl, m_tolUnits ),
+        m_tolMinus( aFrame, nullptr, m_tolMinusCtrl, nullptr )
 {
     m_groupGrid->SetColLabelValue( COL_SYMBOL, _( "Symbol" ) );
     m_groupGrid->SetColLabelValue( COL_SIZE, _( "Size" ) );
@@ -83,6 +85,9 @@ DIALOG_DRILL_GROUPS::DIALOG_DRILL_GROUPS( PCB_EDIT_FRAME* aFrame ) :
     m_groupGrid->EnableEditing( false );
 
     m_groupGrid->Bind( wxEVT_GRID_SELECT_CELL, &DIALOG_DRILL_GROUPS::onGridSelect, this );
+
+    for( wxTextCtrl* ctrl : { m_tolPlusCtrl, m_tolMinusCtrl } )
+        ctrl->Bind( wxEVT_KILL_FOCUS, &DIALOG_DRILL_GROUPS::onToleranceEdited, this );
 
     // Modeless, so closing has to actually destroy. The default would only hide and the
     // owner's weak reference would keep pointing at a live but invisible dialog
@@ -129,6 +134,10 @@ void DIALOG_DRILL_GROUPS::Reload()
 {
     // Whatever is in the detail pane belongs to the row we are about to discard
     commitDetail( m_detailRow );
+
+    // A key, not a row, since the rebuilt list can reorder and several rows can share a symbol
+    const bool        hadSelection = m_detailRow >= 0 && m_detailRow < static_cast<int>( m_groups.size() );
+    const std::string selectedKey = hadSelection ? m_groups[m_detailRow].m_Key : std::string();
 
     BOARD*                      board = m_frame->GetBoard();
     const DRILL_SYMBOL_PROFILE& profile = board->GetDesignSettings().GetDrillSymbolProfile();
@@ -193,7 +202,14 @@ void DIALOG_DRILL_GROUPS::Reload()
 
     m_groupGrid->AutoSizeColumns();
 
-    showDetail( m_groups.empty() ? -1 : 0 );
+    const auto selected = std::ranges::find( m_groups, selectedKey, &DRILL_CHART_GROUP::m_Key );
+
+    if( m_groups.empty() )
+        showDetail( -1 );
+    else if( selected == m_groups.end() )
+        showDetail( 0 );
+    else
+        showDetail( static_cast<int>( selected - m_groups.begin() ) );
 }
 
 
@@ -220,6 +236,27 @@ void DIALOG_DRILL_GROUPS::showDetail( int aRow )
     m_descriptionCtrl->Enable( valid );
     m_flashButton->Enable( valid );
 
+    const bool tolerable = valid && toleranceEditable( m_groups[aRow] );
+
+    m_tolPlusCtrl->Enable( tolerable );
+    m_tolMinusCtrl->Enable( tolerable );
+
+    m_tolPlus.SetValue( wxEmptyString );
+    m_tolMinus.SetValue( wxEmptyString );
+
+    if( tolerable )
+    {
+        const DRILL_CHART_GROUP&    group = m_groups[aRow];
+        const DRILL_SYMBOL_PROFILE& profile = m_frame->GetBoard()->GetDesignSettings().GetDrillSymbolProfile();
+
+        if( const std::optional<DRILL_TOLERANCE> stated =
+                    profile.GetToleranceOverride( group.m_NotPlated, group.m_Diameter ) )
+        {
+            m_tolPlus.SetValue( stated->m_Plus );
+            m_tolMinus.SetValue( stated->m_Minus );
+        }
+    }
+
     if( valid )
     {
         const DRILL_CHART_GROUP& group = m_groups[aRow];
@@ -245,13 +282,24 @@ void DIALOG_DRILL_GROUPS::commitDetail( int aRow )
     if( m_loading || aRow < 0 || aRow >= static_cast<int>( m_groups.size() ) )
         return;
 
-    const DRILL_CHART_GROUP* group = &m_groups[aRow];
+    DRILL_CHART_GROUP* group = &m_groups[aRow];
 
     DRILL_SYMBOL_ASSIGNMENT assignment;
     assignment.m_MarkMode = static_cast<DRILL_MARK_MODE>( m_markCtrl->GetSelection() );
     assignment.m_ShapeIndex = m_shapeCtrl->GetValue();
     assignment.m_Letter = m_letterCtrl->GetValue();
     assignment.m_Description = m_descriptionCtrl->GetValue();
+
+    // A resolved symbol has no stored assignment, so writing it back unedited would add one
+    const DRILL_SYMBOL_ASSIGNMENT& shown = group->m_Symbol;
+
+    if( assignment.m_MarkMode == shown.m_MarkMode && assignment.m_ShapeIndex == shown.m_ShapeIndex
+        && assignment.m_Letter == shown.m_Letter && assignment.m_Description == shown.m_Description )
+    {
+        return;
+    }
+
+    group->m_Symbol = assignment;
 
     BOARD* board = m_frame->GetBoard();
 
@@ -272,6 +320,42 @@ void DIALOG_DRILL_GROUPS::commitDetail( int aRow )
 
     // The profile lives in board design settings, which KiCad does not put on the undo
     // stack, so the least this can do is mark the board dirty
+    m_frame->OnModify();
+    m_frame->RefreshDrillSymbols( KIGFX::REPAINT );
+}
+
+
+bool DIALOG_DRILL_GROUPS::toleranceEditable( const DRILL_CHART_GROUP& aGroup ) const
+{
+    const DRILL_SYMBOL_PROFILE& profile = m_frame->GetBoard()->GetDesignSettings().GetDrillSymbolProfile();
+
+    return aGroup.m_Kind == DRILL_OP_KIND::PRIMARY_DRILL && profile.IsGroupedBy( DRILL_GROUP_KEY::SIZE_GRP )
+           && profile.IsGroupedBy( DRILL_GROUP_KEY::PLATING );
+}
+
+
+void DIALOG_DRILL_GROUPS::onToleranceEdited( wxFocusEvent& aEvent )
+{
+    aEvent.Skip();
+
+    // Committed on leaving the field, since the board change reloads this pane and would reset the caret
+    if( m_loading || m_detailRow < 0 || !toleranceEditable( m_groups[m_detailRow] ) )
+        return;
+
+    const DRILL_CHART_GROUP& group = m_groups[m_detailRow];
+
+    BOARD*                board = m_frame->GetBoard();
+    DRILL_SYMBOL_PROFILE& profile = board->GetDesignSettings().GetDrillSymbolProfile();
+
+    const std::optional<DRILL_TOLERANCE> entered =
+            DRILL_TOLERANCE::FromEntry( m_tolPlus.GetIntValue(), m_tolMinus.GetIntValue() );
+
+    if( entered == profile.GetToleranceOverride( group.m_NotPlated, group.m_Diameter ) )
+        return;
+
+    profile.SetToleranceOverride( group.m_NotPlated, group.m_Diameter, entered );
+    board->BumpDrillModelGeneration();
+
     m_frame->OnModify();
     m_frame->RefreshDrillSymbols( KIGFX::REPAINT );
 }

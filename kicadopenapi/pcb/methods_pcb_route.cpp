@@ -2397,7 +2397,7 @@ static void resolveRouteWidths( KOPENAPI_PNS_IFACE& aIface, BOARD* aBoard, const
     const int                   netCode = aReq.from->GetNetCode();
     const int                   boardMin = aBoard->GetDesignSettings().m_TrackMinWidth;
 
-    if( !drc || ( !drc->HasGeometryDependentRules() && aReq.neckWidth <= 0 ) )
+    if( !drc || ( !drc->HasGeometryDependentRules( TRACK_WIDTH_CONSTRAINT ) && aReq.neckWidth <= 0 ) )
         return;
 
     std::vector<PCB_TRACK*> mine;
@@ -2494,7 +2494,7 @@ static void resolveRouteWidths( KOPENAPI_PNS_IFACE& aIface, BOARD* aBoard, const
         {
             for( int o = 0; o < c.OutlineCount(); ++o )
             {
-                SHAPE_LINE_CHAIN::INTERSECTIONS hits;
+                std::vector<SHAPE_LINE_CHAIN::INTERSECTION> hits;
                 c.COutline( o ).Intersect( whole, hits );
 
                 for( const SHAPE_LINE_CHAIN::INTERSECTION& hit : hits )
@@ -2953,6 +2953,7 @@ bool routeOneImpl( PCB_CONTEXT& aContext, const ROUTE_REQUEST& aReq, nlohmann::j
         router = std::make_unique<PNS::ROUTER>();
         router->SetInterface( iface.get() );
         router->LoadSettings( &settings );
+        router->SetWholeClusters( true );
 
         if( profile.traceAttempt > 0 && profile.attempts + 1 >= profile.traceAttempt && profile.attempts + 1 <= profile.traceLast
             && !profile.tracedAttempt )
@@ -3048,8 +3049,7 @@ bool routeOneImpl( PCB_CONTEXT& aContext, const ROUTE_REQUEST& aReq, nlohmann::j
 
         start = aReq.fromPos.value_or( aReq.from->GetPosition() );
         PNS::SIZES_SETTINGS sizes( router->Sizes() );
-        iface->SetStartLayerFromPCBNew( aReq.layer );
-        iface->ImportSizes( sizes, startItem, nullptr, start );
+        iface->ImportSizes( sizes, startItem, iface->GetPNSLayerFromBoardLayer( aReq.layer ), nullptr, start );
         sizes.AddLayerPair( iface->GetPNSLayerFromBoardLayer( F_Cu ), iface->GetPNSLayerFromBoardLayer( B_Cu ) );
 
         if( aReq.viaDiameter > 0 )
@@ -3326,7 +3326,7 @@ bool routeOneImpl( PCB_CONTEXT& aContext, const ROUTE_REQUEST& aReq, nlohmann::j
                 }
             }
 
-            if( empty >= STUCK_STEPS )
+            if( empty >= STUCK_STEPS && !stopped )
             {
                 router->StopRouting();
                 iface->Staged().Revert();
@@ -14593,6 +14593,9 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             bool           pairOk = false;
             const size_t   pairFrom = added.size();
 
+            if( firstBudgetS > 0 )
+                setDeadline( firstBudgetS );
+
             other.from = dynamic_cast<PAD*>( board->ResolveItem( other.fromId, true ) );
             other.to = dynamic_cast<BOARD_CONNECTED_ITEM*>( board->ResolveItem( other.toId, true ) );
 
@@ -16280,7 +16283,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     {
                         for( int o = 0; o < zone.OutlineCount(); ++o )
                         {
-                            SHAPE_LINE_CHAIN::INTERSECTIONS hits;
+                            std::vector<SHAPE_LINE_CHAIN::INTERSECTION> hits;
                             zone.COutline( o ).Intersect( whole, hits );
 
                             for( const SHAPE_LINE_CHAIN::INTERSECTION& hit : hits )
@@ -18323,9 +18326,9 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
             if( ( at - path[0].first ).EuclideanNorm() < pcbIUScale.mmToIU( 0.01 ) && axis.Length() > 0 )
             {
-                const VECTOR2I far = ( axis.A - at ).EuclideanNorm() > ( axis.B - at ).EuclideanNorm() ? axis.A : axis.B;
-                const int      step = std::min( (int) pcbIUScale.mmToIU( 0.05 ), (int) ( far - at ).EuclideanNorm() );
-                at += ( far - at ).Resize( step );
+                const VECTOR2I farSpot = ( axis.A - at ).EuclideanNorm() > ( axis.B - at ).EuclideanNorm() ? axis.A : axis.B;
+                const int      step = std::min( (int) pcbIUScale.mmToIU( 0.05 ), (int) ( farSpot - at ).EuclideanNorm() );
+                at += ( farSpot - at ).Resize( step );
             }
 
             if( at != path[0].first )
@@ -18996,7 +18999,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                         std::vector<bool>   in( pads.size(), false );
                         std::vector<double> dist( pads.size(), std::numeric_limits<double>::max() );
-                        std::vector<size_t> near( pads.size(), 0 );
+                        std::vector<size_t> nearSpot( pads.size(), 0 );
                         dist[0] = 0;
 
                         for( size_t step = 0; step < pads.size(); ++step )
@@ -19013,10 +19016,10 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                             if( step > 0 )
                             {
-                                const COPPER_PATH path = copperPath( board, pads[near[u]], pads[u] );
+                                const COPPER_PATH path = copperPath( board, pads[nearSpot[u]], pads[u] );
 
                                 // a pair still open is judged too once the window joins it
-                                padWays.push_back( { n, pads[near[u]], pads[u], path.length, path.vias, path.joined && wayOver( path, nullptr ) } );
+                                padWays.push_back( { n, pads[nearSpot[u]], pads[u], path.length, path.vias, path.joined && wayOver( path, nullptr ) } );
                             }
 
                             for( size_t i = 0; i < pads.size(); ++i )
@@ -19024,7 +19027,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                                 const double d = ( VECTOR2D( pads[i]->GetPosition() ) - VECTOR2D( pads[u]->GetPosition() ) ).EuclideanNorm();
 
                                 if( !in[i] && d < dist[i] )
-                                    dist[i] = d, near[i] = u;
+                                    dist[i] = d, nearSpot[i] = u;
                             }
                         }
                     }
@@ -23604,7 +23607,7 @@ static KOPENAPI_RESULT h_pcb_net_ways( KOPENAPI_CONTEXT& aCtx, const nlohmann::j
         {
             std::vector<bool>   in( pads.size(), false );
             std::vector<double> dist( pads.size(), std::numeric_limits<double>::max() );
-            std::vector<size_t> near( pads.size(), 0 );
+            std::vector<size_t> nearSpot( pads.size(), 0 );
             dist[0] = 0;
 
             for( size_t step = 0; step < pads.size(); ++step )
@@ -23621,8 +23624,8 @@ static KOPENAPI_RESULT h_pcb_net_ways( KOPENAPI_CONTEXT& aCtx, const nlohmann::j
 
                 if( step > 0 )
                 {
-                    const COPPER_PATH path = copperPath( board, pads[near[u]], pads[u] );
-                    nlohmann::json    way = { { "from", name( pads[near[u]] ) }, { "to", name( pads[u] ) }, { "joined", path.joined } };
+                    const COPPER_PATH path = copperPath( board, pads[nearSpot[u]], pads[u] );
+                    nlohmann::json    way = { { "from", name( pads[nearSpot[u]] ) }, { "to", name( pads[u] ) }, { "joined", path.joined } };
 
                     if( path.joined )
                     {
@@ -23653,7 +23656,7 @@ static KOPENAPI_RESULT h_pcb_net_ways( KOPENAPI_CONTEXT& aCtx, const nlohmann::j
                     const double d = ( VECTOR2D( pads[i]->GetPosition() ) - VECTOR2D( pads[u]->GetPosition() ) ).EuclideanNorm();
 
                     if( !in[i] && d < dist[i] )
-                        dist[i] = d, near[i] = u;
+                        dist[i] = d, nearSpot[i] = u;
                 }
             }
         }

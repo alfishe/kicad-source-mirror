@@ -143,8 +143,6 @@ public:
         int m_count;
     };
 
-    typedef std::vector<INTERSECTION> INTERSECTIONS;
-
 
     /**
      * Initialize an empty line chain.
@@ -665,25 +663,22 @@ public:
      * Find all intersection points between our line chain and the segment \a aSeg.
      *
      * @param aSeg is the segment chain to find intersections with.
-     * @param aIp is the reference to a vector to store found intersections. Intersection points
-     *        are sorted with increasing distances from point aSeg.a.
+     * @param aIp is a reference to a vector to store the unordered set of found intersections.
      * @return the number of intersections found.
      */
-    int Intersect( const SEG& aSeg, INTERSECTIONS& aIp ) const;
+    int Intersect( const SEG& aSeg, std::vector<INTERSECTION>& aIp ) const;
 
     /**
      * Find all intersection points between our line chain and the line chain \a aChain.
      *
      * @param aChain is the line chain to find intersections with.
-     * @param aIp is reference to a vector to store found intersections. Intersection points are
-     *        sorted with increasing path lengths from the starting point of \a aChain.
+     * @param aIp is a reference to a vector to store the unordered set of found intersections.
      * @param aExcludeColinearAndTouching
      * @param aChainBBox
      * @return the number of intersections found.
      */
-    int Intersect( const SHAPE_LINE_CHAIN& aChain, INTERSECTIONS& aIp,
-                   bool aExcludeColinearAndTouching = false,
-                   BOX2I* aChainBBox = nullptr ) const;
+    int Intersect( const SHAPE_LINE_CHAIN& aChain, std::vector<INTERSECTION>& aIp,
+                   bool aExcludeColinearAndTouching = false, BOX2I* aChainBBox = nullptr ) const;
 
     /**
      * Compute the walk path length from the beginning of the line chain and the point \a aP
@@ -843,7 +838,7 @@ public:
      * @param aMaxError is the max error used for rounding.
      * @param aLeft left line chain output.
      * @param aRight right line chain output.
-     * @param aSimplify set to run Simplify on the inflated polygon.
+     * @param aSimplify set to union the offset again, which merges outlines that touch.
      */
     bool OffsetLine( int aAmount, CORNER_STRATEGY aCornerStrategy, int aMaxError,
                      SHAPE_LINE_CHAIN& aLeft, SHAPE_LINE_CHAIN& aRight,
@@ -927,6 +922,12 @@ protected:
      */
     void splitArc( ssize_t aPtIndex, bool aCoincident = false );
 
+    /**
+     * Check that \p aPiece of \p aArc keeps the points from \p aFrom to its far end, walking by
+     * \p aStep, about as close as \p aArc did.
+     */
+    bool pieceHoldsPoints( const SHAPE_ARC& aArc, const SHAPE_ARC& aPiece, ssize_t aFrom, int aStep ) const;
+
     void amendArc( size_t aArcIndex, const VECTOR2I& aNewStart, const VECTOR2I& aNewEnd );
 
     void amendArcStart( size_t aArcIndex, const VECTOR2I& aNewStart )
@@ -966,6 +967,11 @@ protected:
      * Merge the first and last point if they are the same and this chain is closed.
      */
     void mergeFirstLastPointIfNeeded();
+
+    /**
+     * Convert the closing arc of a closed chain to points once index 0 no longer ends it.
+     */
+    void fixClosingArc();
 
 private:
 

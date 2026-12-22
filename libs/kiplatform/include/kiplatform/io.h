@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -271,6 +272,46 @@ namespace IO
     bool AtomicRename( const wxString& aSrc, const wxString& aDst, wxString* aError = nullptr );
 
     /**
+     * Moves @p aSrc to @p aDst only when nothing exists at @p aDst, in one step, so a file
+     * another process creates there meanwhile is never replaced. Both paths must live on the
+     * same filesystem.
+     *
+     * Linux uses renameat2 with RENAME_NOREPLACE, macOS renamex_np with RENAME_EXCL and Windows
+     * MoveFileExW without MOVEFILE_REPLACE_EXISTING. A POSIX filesystem that refuses those flags
+     * falls back to link(2) then unlink(2), which never replaces either. One without hard links,
+     * such as FAT or SSHFS, gets CopyToNewFile() and then unlink(2).
+     *
+     * On failure @p aSrc is left in place so the caller can clean up.
+     *
+     * @param aSrc     source path, typically a sibling temp file of aDst.
+     * @param aDst     destination path.
+     * @param aExists  optional, set true when nothing moved because @p aDst exists.
+     * @param aError   optional out-parameter populated with a human-readable message.
+     * @return true if @p aSrc now lives at @p aDst.
+     */
+    bool RenameNoReplace( const wxString& aSrc, const wxString& aDst, bool* aExists = nullptr,
+                          wxString* aError = nullptr );
+
+#ifndef _WIN32
+    /**
+     * Copies @p aSrc to a file created at @p aDst only when nothing exists there. The create is
+     * exclusive (O_CREAT|O_EXCL), so a file another process makes at @p aDst is never touched.
+     * @p aSrc is left as it was.
+     *
+     * The copy is flushed to disk before closing. A partial @p aDst is removed on failure while
+     * it is still the file this call created.
+     *
+     * @param aSrc     file to copy.
+     * @param aDst     path of the new file.
+     * @param aExists  optional, set true when nothing was copied because @p aDst exists.
+     * @param aError   optional out-parameter populated with a human-readable message.
+     * @return true if @p aDst now holds a full copy of @p aSrc.
+     */
+    bool CopyToNewFile( const wxString& aSrc, const wxString& aDst, bool* aExists = nullptr,
+                        wxString* aError = nullptr );
+#endif
+
+    /**
      * Returns a unique sibling path of @p aTargetPath suitable as an atomic-save temp
      * file. The sibling lives in the same directory so rename() stays atomic. Uniqueness
      * is provided by process pid plus a process-wide atomic counter.
@@ -338,7 +379,8 @@ namespace IO
      * and closed. Clears any read-only/hidden attributes on an existing @p aTargetPath,
      * duplicates its permissions onto the temp file, atomically renames @p aTempPath
      * onto @p aTargetPath, and fsyncs the containing directory so the rename itself is
-     * durable across power loss.
+     * durable across power loss. The permission copy is best effort since some volumes
+     * cannot store them; the save proceeds with the temp file's own permissions.
      *
      * On failure @p aTempPath is left in place for the caller to clean up.
      *
@@ -357,8 +399,8 @@ namespace IO
      * byte-identical to @p aData -- never truncated or partially written.
      *
      * If @p aTargetPath already exists its permissions are duplicated onto the
-     * replacement, and any read-only/hidden attributes are cleared first so cloud
-     * sync services don't block the rename.
+     * replacement where the volume supports that, and any read-only/hidden attributes
+     * are cleared first so cloud sync services don't block the rename.
      *
      * @param aTargetPath final destination path.
      * @param aData       pointer to bytes to write.
@@ -369,6 +411,15 @@ namespace IO
      */
     bool AtomicWriteFile( const wxString& aTargetPath, const void* aData, size_t aSize,
                           wxString* aError = nullptr );
+
+    /**
+     * AtomicWriteFile() that asks @p aCommit, once the temp file is durable and just before
+     * the rename, whether to go on. Checking the target there leaves only the rename between
+     * the check and the replacement. When @p aCommit returns false the temp file is removed,
+     * @p aTargetPath is left as it is, and the call returns false with @p aError unset.
+     */
+    bool AtomicWriteFile( const wxString& aTargetPath, const void* aData, size_t aSize, wxString* aError,
+                          const std::function<bool()>& aCommit );
 } // namespace IO
 } // namespace KIPLATFORM
 

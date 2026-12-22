@@ -258,14 +258,15 @@ bool DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS::TransferDataFromWindow()
                                       m_parent->SetCurrentSheet( aSheet );
                                   } );
 
+    // Reset the view to where we left the user before the push retitles and redraws it
+    m_parent->SetCurrentSheet( currentSheet );
+
     if( !commit.Empty() )
     {
         commit.Push( _( "Edit Text and Graphics" ) );
         m_parent->HardRedraw();
     }
 
-    // Reset the view to where we left the user
-    m_parent->SetCurrentSheet( currentSheet );
     m_parent->Refresh();
 
     return true;

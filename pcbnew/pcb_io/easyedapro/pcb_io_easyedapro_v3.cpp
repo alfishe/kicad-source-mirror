@@ -58,7 +58,7 @@ const EASYEDAPRO::V3_DOC_PARSER& PCB_IO_EASYEDAPRO_V3::getCachedLibraryParser( c
     if( !m_cachedLibraryParser || m_cachedLibraryPath != aLibraryPath || m_cachedLibraryTimestamp != timestamp )
     {
         m_cachedLibraryParser = std::make_unique<EASYEDAPRO::V3_DOC_PARSER>( aLibraryPath );
-        m_cachedLibraryParser->LoadLibrary();
+        m_cachedLibraryParser->LoadArLibrary();
         m_cachedLibraryPath = aLibraryPath;
         m_cachedLibraryTimestamp = timestamp;
     }
@@ -91,6 +91,15 @@ PCB_IO_EASYEDAPRO_V3::EnumerateProjectBoards( const wxString& aFileName ) const
     }
 
     return result;
+}
+
+
+std::vector<IMPORT_PROJECT_DESC> PCB_IO_EASYEDAPRO_V3::EnumerateProjectEntries( const wxString& aFileName ) const
+{
+    EASYEDAPRO::V3_DOC_PARSER parser( aFileName );
+    parser.Load();
+
+    return EASYEDAPRO::ProjectToSelectorDialog( EASYEDAPRO::BuildV3ProjectIndexFromRawDocs( parser, false ) );
 }
 
 

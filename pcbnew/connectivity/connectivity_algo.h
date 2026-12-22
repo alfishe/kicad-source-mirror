@@ -265,12 +265,15 @@ public:
     bool Add( BOARD_ITEM* aItem );
 
     /**
+     * @param aSingleNetSource when given, only clusters of the net this item is on are returned.
+     *                         The net is read after the pending connection search, which may change it.
      * @param aNets when given, only items of the nets set in it seed or join clusters (net-bound
      *              modes only: clusters never cross nets there, so theirs come out as without it).
      * @param aItems when given, only items whose list index is set in it take part.  It must
      *               hold whole clusters, which then come out as without it.
      */
-    const CLUSTERS SearchClusters( CLUSTER_SEARCH_MODE aMode, bool aExcludeZones, int aSingleNet,
+    const CLUSTERS SearchClusters( CLUSTER_SEARCH_MODE aMode, bool aExcludeZones,
+                                   const BOARD_CONNECTED_ITEM* aSingleNetSource,
                                    const std::vector<bool>* aNets = nullptr,
                                    const std::vector<bool>* aItems = nullptr );
     const CLUSTERS SearchClusters( CLUSTER_SEARCH_MODE aMode );
@@ -285,7 +288,7 @@ public:
      * Fill in the isolated islands map with copper islands that are not connected to a net.
      */
     void FillIsolatedIslandsMap( std::map<ZONE*, std::map<PCB_LAYER_ID, ISOLATED_ISLANDS>>& aMap,
-                                 bool aConnectivityAlreadyRebuilt );
+                                 bool aConnectivityAlreadyRebuilt, COMMIT* aCommit = nullptr );
 
     const CLUSTERS& GetClusters();
 
@@ -317,7 +320,7 @@ public:
     void SetProgressReporter( PROGRESS_REPORTER* aReporter );
 
 private:
-    void searchConnections();
+    void searchConnections( COMMIT* aCommit = nullptr );
 
     void propagateConnections( BOARD_COMMIT* aCommit = nullptr );
 
@@ -358,11 +361,10 @@ private:
 class CN_VISITOR
 {
 public:
-    CN_VISITOR( CN_ITEM* aItem, std::vector<std::pair<CN_ITEM*, int>>* aDeferredNetCodes,
-                std::mutex* aDeferredNetCodesMutex ) :
+    CN_VISITOR( CN_ITEM* aItem, std::vector<CN_ITEM*>* aZoneVias, std::mutex* aZoneViasMutex ) :
         m_item( aItem ),
-        m_deferredNetCodes( aDeferredNetCodes ),
-        m_deferredNetCodesMutex( aDeferredNetCodesMutex )
+        m_zoneVias( aZoneVias ),
+        m_zoneViasMutex( aZoneViasMutex )
     {}
 
     bool operator()( CN_ITEM* aCandidate );
@@ -375,10 +377,10 @@ protected:
 protected:
     CN_ITEM* m_item;        ///< The item we are looking for connections to.
 
-    /// Deferred net code changes collected during parallel connectivity search. Thread-safe
-    /// collection via mutex. Processed after parallel search completes.
-    std::vector<std::pair<CN_ITEM*, int>>* m_deferredNetCodes;
-    std::mutex* m_deferredNetCodesMutex;
+    /// Vias found touching a zone during parallel connectivity search. Thread-safe
+    /// collection via mutex. Their net codes are resolved after parallel search completes.
+    std::vector<CN_ITEM*>* m_zoneVias;
+    std::mutex*            m_zoneViasMutex;
 };
 
 #endif

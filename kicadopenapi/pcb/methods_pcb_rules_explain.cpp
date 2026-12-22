@@ -79,7 +79,8 @@ const std::map<std::string, KIND>& constraintKinds()
         { "thermal_spoke_width", { THERMAL_SPOKE_WIDTH_CONSTRAINT, false } },
         { "solder_mask_expansion", { SOLDER_MASK_EXPANSION_CONSTRAINT, false } },
         { "text_height", { TEXT_HEIGHT_CONSTRAINT, false } },
-        { "text_thickness", { TEXT_THICKNESS_CONSTRAINT, false } },
+        { "line_width", { LINE_WIDTH_CONSTRAINT, false } },
+        { "text_thickness", { LINE_WIDTH_CONSTRAINT, false } },   // its name before KiCad 11
     };
 
     return kinds;

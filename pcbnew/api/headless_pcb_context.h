@@ -56,7 +56,7 @@ public:
 
     bool IsContentModified() const override { return m_contentModified; }
 
-    void SetContentModified( bool aModified = true ) override { m_contentModified = aModified; }
+    void SetContentModified( bool aModified = true ) override;
 
     bool SaveBoard() override;
 
@@ -68,7 +68,7 @@ public:
 
     std::unique_ptr<BOARD_NETLIST_UPDATER> MakeNetlistUpdater() override;
 
-    void OnNetlistChanged( BOARD_NETLIST_UPDATER& aUpdater ) override;
+    void OnNetlistChanged( BOARD_NETLIST_UPDATER& aUpdater, bool aInteractive = true ) override;
 
     bool RevertToSaved() override;
 

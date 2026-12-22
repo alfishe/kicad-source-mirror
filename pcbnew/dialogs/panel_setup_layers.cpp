@@ -139,7 +139,6 @@ void PANEL_SETUP_LAYERS::initialize_front_tech_layers()
             new wxStaticText( m_LayersListPanel, wxID_ANY, _( "Off-board, testing" ),
                               wxDefaultPosition, wxDefaultSize, 0 );
     m_CrtYdFrontStaticText->Wrap( -1 );
-    m_CrtYdFrontStaticText->SetMinSize( wxSize( 150, -1 ) );
 
     m_LayersSizer->Add( m_CrtYdFrontStaticText, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT | wxLEFT, 5 );
 
@@ -594,9 +593,13 @@ void PANEL_SETUP_LAYERS::SyncCopperLayers( int aNumCopperLayers )
     m_pcb = &temp;
     transferDataFromWindow();
 
-    for( size_t ii = 0; ii < m_enabledLayers.size(); ii++ )
+    for( int ii = 0; ii < (int) m_enabledLayers.size(); ii++ )
     {
-        if( IsCopperLayer( int( ii ) ) )
+        if( IsCopperLayer( ToLAYER_ID( ii ) ) )
+            m_enabledLayers.reset( ii );
+        else if( getCheckBox( ToLAYER_ID( ii ) ) && getCheckBox( ToLAYER_ID( ii ) )->IsChecked() )
+            m_enabledLayers.set( ii );
+        else
             m_enabledLayers.reset( ii );
     }
 
@@ -824,6 +827,10 @@ bool PANEL_SETUP_LAYERS::transferDataFromWindow()
             default: t = LT_UNDEFINED; break;
             }
 
+            // A user layer loaded as "user" has no type and is shown as auxiliary, so keep it as loaded
+            if( t == LT_AUX && m_pcb->GetLayerType( layer ) == LT_UNDEFINED )
+                t = LT_UNDEFINED;
+
             if( m_pcb->GetLayerType( layer ) != t )
             {
                 m_pcb->SetLayerType( layer, t );
@@ -983,33 +990,12 @@ bool PANEL_SETUP_LAYERS::testLayerNames()
         ctl = (wxTextCtrl*) getName( layer );
         wxString name = ctl->GetValue();
 
-        // Check name for legality:
-        // 1) Cannot be blank.
-        // 2) Cannot have blanks.
-        // 3) Cannot have " chars
-        // 4) Cannot be 'signal'
-        // 5) Must be unique.
-        // 6) Cannot have illegal chars in filenames ( some filenames are built from layer names )
-        //    like : % $ \ " / :
-        wxString badchars = wxFileName::GetForbiddenChars( wxPATH_DOS );
-        badchars.Append( '%' );
+        // A name must also be unique, which LayerNameError() cannot know about.
+        wxString error = LayerNameError( name );
 
-        if( !name )
+        if( !error.IsEmpty() )
         {
-            PAGED_DIALOG::GetDialog( this )->SetError( _( "Layer must have a name." ), this, ctl );
-            return false;
-        }
-
-        if( name.find_first_of( badchars ) != wxString::npos )
-        {
-            wxString msg = wxString::Format(_( "%s are forbidden in layer names." ), badchars );
-            PAGED_DIALOG::GetDialog( this )->SetError( msg, this, ctl );
-            return false;
-        }
-
-        if( name == wxT( "signal" ) )
-        {
-            PAGED_DIALOG::GetDialog( this )->SetError( _( "Layer name \"signal\" is reserved." ), this, ctl );
+            PAGED_DIALOG::GetDialog( this )->SetError( error, this, ctl );
             return false;
         }
 
@@ -1205,7 +1191,7 @@ void PANEL_SETUP_LAYERS::addUserDefinedLayer( wxCommandEvent& aEvent )
     PANEL_SETUP_LAYERS_CTLs& ctl = m_layersControls[layer];
 
     // All user-defined layers should have a checkbox
-    wxASSERT( ctl.checkbox );
+    wxCHECK2( ctl.checkbox, return );
     ctl.checkbox->SetValue( true );
 
     wxTextCtrl* textCtrl = dynamic_cast<wxTextCtrl*>( ctl.name );

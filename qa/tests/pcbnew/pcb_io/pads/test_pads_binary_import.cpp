@@ -21,6 +21,7 @@
 #include <pcbnew_utils/board_test_utils.h>
 #include <pcbnew_utils/board_file_utils.h>
 #include <qa_utils/wx_utils/unit_test_utils.h>
+#include <qa_utils/file_utils.h>
 
 #include <pcb_io/pads/pcb_io_pads_binary.h>
 #include <pcb_io/pads/pcb_io_pads.h>
@@ -50,7 +51,6 @@
 #include <project/net_settings.h>
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -124,13 +124,10 @@ static std::shared_ptr<BOARD> CachedLoad( const wxString& aFilename, bool aBinar
     {
         if( aBinary )
         {
-            static const std::filesystem::path stagedRoot =
-                    std::filesystem::temp_directory_path()
-                    / ( "kicad_pads_binary_cached_"
-                        + std::to_string( std::chrono::steady_clock::now().time_since_epoch().count() ) );
-            const std::filesystem::path source( aFilename.ToStdString() );
-            const std::filesystem::path stagedDirectory =
-                    stagedRoot / std::to_string( std::hash<std::string>{}( key ) );
+            static const KI_TEST::SCOPED_TEMP_DIR stagedRoot( wxS( "kicad_pads_binary_cached" ) );
+            const std::filesystem::path           source( aFilename.ToStdString() );
+            const std::filesystem::path           stagedDirectory =
+                    stagedRoot.Path() / std::to_string( std::hash<std::string>{}( key ) );
             const std::filesystem::path stagedPath = stagedDirectory / source.filename();
 
             std::filesystem::create_directories( stagedDirectory );
@@ -139,7 +136,7 @@ static std::shared_ptr<BOARD> CachedLoad( const wxString& aFilename, bool aBinar
                                           std::filesystem::perm_options::add );
 
             PCB_IO_PADS_BINARY plugin;
-            board.reset( plugin.LoadBoard( wxString::FromUTF8( stagedPath.string() ), nullptr ).release() );
+            board.reset( plugin.LoadBoard( FromFsPath( stagedPath ), nullptr ).release() );
         }
         else
         {
@@ -2040,7 +2037,7 @@ BOOST_AUTO_TEST_CASE( DecalNameTableRejectsOversizedCount )
 
     PADS_IO::BINARY_PARSER parser;
 
-    BOOST_CHECK_EXCEPTION( parser.Parse( wxString::FromUTF8( mutated.string() ) ), IO_ERROR,
+    BOOST_CHECK_EXCEPTION( parser.Parse( FromFsPath( mutated ) ), IO_ERROR,
                            []( const IO_ERROR& aError )
                            {
                                return aError.What().Contains( wxT( "decal-name table extent" ) );
@@ -3024,28 +3021,28 @@ BOOST_AUTO_TEST_CASE( BinaryPadConnectionMatchesAsc )
         {
             for( PAD* pad : fp->Pads() )
             {
-                if( pad->GetLocalZoneConnection() == ZONE_CONNECTION::THERMAL )
-                {
+                if( pad->GetLocalZoneConnection( PADSTACK::ALL_LAYERS ) == ZONE_CONNECTION::THERMAL )
                     keys.insert( fp->GetReference().ToStdString() + "." + pad->GetNumber().ToStdString() );
-                }
             }
         }
 
         return keys;
     };
 
-    auto everyPourIsSolid = []( const std::shared_ptr<BOARD>& aBoard )
-    {
-        for( ZONE* zone : aBoard->Zones() )
-        {
-            if( !zone->GetIsRuleArea() && zone->GetNetCode() > 0 && zone->GetPadConnection() != ZONE_CONNECTION::FULL )
+    auto everyPourIsSolid =
+            []( const std::shared_ptr<BOARD>& aBoard )
             {
-                return false;
-            }
-        }
+                for( ZONE* zone : aBoard->Zones() )
+                {
+                    if( !zone->GetIsRuleArea() && zone->GetNetCode() > 0
+                            && zone->GetPadConnection() != ZONE_CONNECTION::FULL )
+                    {
+                        return false;
+                    }
+                }
 
-        return true;
-    };
+                return true;
+            };
 
     for( const PADS_BINARY_BOARD_INFO& board : PADS_BINARY_BOARDS )
     {
@@ -3072,11 +3069,9 @@ BOOST_AUTO_TEST_CASE( BinaryPadConnectionMatchesAsc )
                                                         << ( extra.empty() ? std::string( "-" ) : extra.front() ) );
 
             BOOST_CHECK_MESSAGE( everyPourIsSolid( binary ),
-                                 "binary netted pours must connect solid, leaving relief to the "
-                                 "per-pad overrides" );
+                                 "binary netted pours must connect solid, leaving relief to the per-pad overrides" );
             BOOST_CHECK_MESSAGE( everyPourIsSolid( ascii ),
-                                 "ASCII netted pours must connect solid, leaving relief to the "
-                                 "per-pad overrides" );
+                                 "ASCII netted pours must connect solid, leaving relief to the per-pad overrides" );
         }
     }
 }
@@ -3231,21 +3226,22 @@ BOOST_AUTO_TEST_CASE( ThermalReliefRowsReachBinaryPads )
     BOOST_REQUIRE( binary != nullptr );
     BOOST_REQUIRE( ascii != nullptr );
 
-    auto thermalPadKeys = []( const std::shared_ptr<BOARD>& aBoard )
-    {
-        std::set<std::string> keys;
-
-        for( FOOTPRINT* footprint : aBoard->Footprints() )
-        {
-            for( PAD* pad : footprint->Pads() )
+    auto thermalPadKeys =
+            []( const std::shared_ptr<BOARD>& aBoard )
             {
-                if( pad->GetLocalZoneConnection() == ZONE_CONNECTION::THERMAL )
-                    keys.insert( footprint->GetReference().ToStdString() + "." + pad->GetNumber().ToStdString() );
-            }
-        }
+                std::set<std::string> keys;
 
-        return keys;
-    };
+                for( FOOTPRINT* footprint : aBoard->Footprints() )
+                {
+                    for( PAD* pad : footprint->Pads() )
+                    {
+                        if( pad->GetLocalZoneConnection( PADSTACK::ALL_LAYERS ) == ZONE_CONNECTION::THERMAL )
+                            keys.insert( footprint->GetReference().ToStdString() + "." + pad->GetNumber().ToStdString() );
+                    }
+                }
+
+                return keys;
+            };
 
     const std::set<std::string> binKeys = thermalPadKeys( binary );
     const std::set<std::string> ascKeys = thermalPadKeys( ascii );

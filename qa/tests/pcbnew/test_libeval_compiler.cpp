@@ -28,6 +28,7 @@
 #include <geometry/eda_angle.h>
 #include <pcbnew/pcbexpr_evaluator.h>
 #include <drc/drc_rule.h>
+#include <drc/drc_rule_condition.h>
 #include <drc/drc_rule_parser.h>
 #include <ki_exception.h>
 #include <reporter.h>
@@ -37,16 +38,19 @@
 #include <pcbnew/pcb_table.h>
 #include <pcbnew/pcb_track.h>
 #include <pcbnew/footprint.h>
+#include <pcbnew/pad.h>
 #include <pcbnew/pcb_text.h>
+#include <pcbnew/pad.h>
 #include <pcbnew/zone.h>
 #include <project/net_settings.h>
 #include <properties/property.h>
 #include <properties/property_mgr.h>
 #include <dialogs/dialog_find_by_properties.h>
 
-BOOST_AUTO_TEST_SUITE( Libeval_Compiler )
 
-struct EXPR_TO_TEST
+BOOST_AUTO_TEST_SUITE(Libeval_Compiler)
+
+    struct EXPR_TO_TEST
 {
     wxString       expression;
     bool           expectError;
@@ -61,59 +65,8 @@ struct EXPR_TO_TEST
 
 using VAL = LIBEVAL::VALUE;
 
-const static std::vector<EXPR_TO_TEST> simpleExpressions = {
-    { "10mm + 20 mm", false, VAL( 30e6 ) },
-    { "3*(7+8)", false, VAL( 3 * ( 7 + 8 ) ) },
-    { "3*7+8", false, VAL( 3 * 7 + 8 ) },
-    { "(3*7)+8", false, VAL( 3 * 7 + 8 ) },
-    { "10mm + 20)", true, VAL( 0 ) },
-
-    { "1", false, VAL(1) },
-    { "1.5", false, VAL(1.5) },
-    { "1,5", false, VAL(1.5) },
-    { "1mm", false, VAL(1e6) },
-    // Any White-space is OK
-    { "   1 +     2    ", false, VAL(3) },
-    // Decimals are OK in expressions
-    { "1.5 + 0.2 + 0.1", false, VAL(1.8) },
-    // Negatives are OK
-    { "3 - 10", false, VAL(-7) },
-    // Lots of operands
-    { "1 + 2 + 10 + 1000.05", false, VAL(1013.05) },
-    // Operator precedence
-    { "1 + 2 - 4 * 20 / 2", false, VAL(-37) },
-    // Parens
-    { "(1)", false, VAL(1) },
-    // Parens affect precedence
-    { "-(1 + (2 - 4)) * 20.8 / 2", false, VAL(10.4) },
-    // Unary addition is a sign, not a leading operator
-    { "+2 - 1", false, VAL(1) },
-    // A short-circuited || must yield a normalized 1, not the raw (nonzero) left operand, so a
-    // boolean feeding a further operator behaves the same as the non-short-circuited path.
-    { "(2 || 0) == 1", false, VAL(1) },
-    { "(7 || 0) + 5", false, VAL(6) }
-};
-
-
-const static std::vector<EXPR_TO_TEST> introspectionExpressions = {
-    { "A.type == 'Pad' && B.type == 'Pad' && (A.existsOnLayer('F.Cu'))", false, VAL( 0.0 ) },
-    { "A.Width > B.Width", false, VAL( 0.0 ) },
-    { "A.Width + B.Width", false, VAL( pcbIUScale.MilsToIU(10) + pcbIUScale.MilsToIU(20) ) },
-    { "A.Netclass", false, VAL( "HV_LINE" ) },
-    { "A.Net_Class == 'HV_LINE'", false, VAL( 1.0 ) },
-    { "(A.Netclass == 'HV_LINE') && (B.netclass == 'otherClass') && (B.netclass != 'F.Cu')", false, VAL( 1.0 ) },
-    { "A.Netclass + 1.0", false, VAL( 1.0 ) },
-    { "A.hasNetclass('HV_LINE')", false, VAL( 1.0 ) },
-    { "A.hasNetclass('HV_*')", false, VAL( 1.0 ) },
-    { "A.existsOnLayer(B.Layer)", false, VAL( 1.0 ) },
-    { "A.type == 'Track' && B.type == 'Track' && A.layer == 'F.Cu'", false, VAL( 1.0 ) },
-    { "(A.type == 'Track') && (B.type == 'Track') && (A.layer == 'F.Cu')", false, VAL( 1.0 ) },
-    { "A.type == 'Via' && A.isMicroVia()", false, VAL(0.0) }
-};
-
-
-static bool testEvalExpr( const wxString& expr, const LIBEVAL::VALUE& expectedResult, bool expectError = false,
-                          BOARD_ITEM* itemA = nullptr, BOARD_ITEM* itemB = nullptr )
+static bool testEvalExpr( const wxString& expr, const LIBEVAL::VALUE& expectedResult,
+                          BOARD_ITEM* itemA, BOARD_ITEM* itemB, bool expectError = false )
 {
     PCBEXPR_COMPILER  compiler( new PCBEXPR_UNIT_RESOLVER() );
     PCBEXPR_UCODE     ucode;
@@ -168,9 +121,10 @@ static void expectCompileError( const wxString& aExpr )
     PCBEXPR_UCODE    ucode;
     PCBEXPR_CONTEXT  preflight( NULL_CONSTRAINT, UNDEFINED_LAYER );
 
-    compiler.Compile( aExpr, &ucode, &preflight );
+    bool ok = compiler.Compile( aExpr, &ucode, &preflight );
 
     BOOST_CHECK_MESSAGE( compiler.IsErrorPending(), "Expected a compile error for: " << aExpr.mb_str() );
+    BOOST_CHECK_MESSAGE( !ok, "Expected compilation to fail for: " << aExpr.mb_str() );
 }
 
 
@@ -180,15 +134,61 @@ static void expectCompileSuccess( const wxString& aExpr )
     PCBEXPR_UCODE    ucode;
     PCBEXPR_CONTEXT  preflight( NULL_CONSTRAINT, UNDEFINED_LAYER );
 
-    compiler.Compile( aExpr, &ucode, &preflight );
+    bool ok = compiler.Compile( aExpr, &ucode, &preflight );
 
     BOOST_CHECK_MESSAGE( !compiler.IsErrorPending(), "Expected expression to compile: " << aExpr.mb_str() );
+    BOOST_CHECK_MESSAGE( ok, "Expected expression to compile: " << aExpr.mb_str() );
 }
 
 
-BOOST_DATA_TEST_CASE( SimpleExpressions, boost::unit_test::data::make( simpleExpressions ), expr )
+BOOST_AUTO_TEST_CASE( SimpleExpressions )
 {
-    testEvalExpr( expr.expression, expr.expectedResult, expr.expectError );
+    auto test =
+        [&]( const wxString& expr, const LIBEVAL::VALUE& expectedResult )
+            {
+                testEvalExpr( expr, expectedResult, nullptr, nullptr );
+            };
+
+    test( "10mm + 20 mm",              VAL( 30e6 ) );
+    test( "3*(7+8)",                   VAL( 3 * ( 7 + 8 ) ) );
+    test( "3*7+8",                     VAL( 3 * 7 + 8 ) );
+    test( "(3*7)+8",                   VAL( 3 * 7 + 8 ) );
+
+    testEvalExpr( "10mm + 20)",        VAL( 0 ), nullptr, nullptr, true );
+
+    test( "1",                         VAL( 1 ) );
+    test( "1.5",                       VAL( 1.5 ) );
+    test( "1,5",                       VAL( 1.5 ) );
+    test( "1mm",                       VAL( 1e6 ) );
+
+    // Any White-space is OK
+    test( "   1 +     2    ",          VAL( 3 ) );
+
+    // Decimals are OK in expressions
+    test( "1.5 + 0.2 + 0.1",           VAL( 1.8 ) );
+
+    // Negatives are OK
+    test( "3 - 10",                    VAL( -7 ) );
+
+    // Lots of operands
+    test( "1 + 2 + 10 + 1000.05",      VAL( 1013.05 ) );
+
+    // Operator precedence
+    test( "1 + 2 - 4 * 20 / 2",        VAL( -37 ) );
+
+    // Parens
+    test( "(1)",                       VAL( 1 ) );
+
+    // Parens affect precedence
+    test( "-(1 + (2 - 4)) * 20.8 / 2", VAL( 10.4 ) );
+
+    // Unary addition is a sign, not a leading operator
+    test( "+2 - 1",                    VAL( 1 ) );
+
+    // A short-circuited || must yield a normalized 1, not the raw (nonzero) left operand, so a
+    // boolean feeding a further operator behaves the same as the non-short-circuited path.
+    test( "(2 || 0) == 1",             VAL( 1 ) );
+    test( "(7 || 0) + 5",              VAL( 6 ) );
 }
 
 
@@ -221,10 +221,25 @@ BOOST_AUTO_TEST_CASE( IntrospectedProperties )
     trackA.SetWidth( pcbIUScale.MilsToIU( 10 ) );
     trackB.SetWidth( pcbIUScale.MilsToIU( 20 ) );
 
-    for( const auto& expr : introspectionExpressions )
-    {
-        testEvalExpr( expr.expression, expr.expectedResult, expr.expectError, &trackA, &trackB );
-    }
+    auto test =
+        [&]( const wxString& expr, const LIBEVAL::VALUE& expectedResult )
+        {
+            testEvalExpr( expr, expectedResult, &trackA, &trackB );
+        };
+
+    test( "A.type == 'Pad' && B.type == 'Pad' && (A.existsOnLayer('F.Cu'))", VAL( 0.0 ) );
+    test( "A.Width > B.Width",            VAL( 0.0 ) );
+    test( "A.Width + B.Width",            VAL( pcbIUScale.MilsToIU( 10 ) + pcbIUScale.MilsToIU( 20 ) ) );
+    test( "A.Netclass",                   VAL( "HV_LINE" ) );
+    test( "A.Net_Class == 'HV_LINE'",     VAL( 1.0 ) );
+    test( "(A.Netclass == 'HV_LINE') && (B.netclass == 'otherClass') && (B.netclass != 'F.Cu')", VAL( 1.0 ) );
+    test( "A.Netclass + 1.0",             VAL( 1.0 ) );
+    test( "A.hasNetclass('HV_LINE')",     VAL( 1.0 ) );
+    test( "A.hasNetclass('HV_*')",        VAL( 1.0 ) );
+    test( "A.existsOnLayer(B.Layer)",     VAL( 1.0 ) );
+    test( "A.type == 'Track' && B.type == 'Track' && A.layer == 'F.Cu'",       VAL( 1.0 ) );
+    test( "(A.type == 'Track') && (B.type == 'Track') && (A.layer == 'F.Cu')", VAL( 1.0 ) );
+    test( "A.type == 'Via' && A.isMicroVia()",                                 VAL( 0.0 ) );
 }
 
 
@@ -241,23 +256,72 @@ BOOST_AUTO_TEST_CASE( IntrospectedExtendedNumericProperties )
     zone.SetHatchOrientation( EDA_ANGLE( 45.0, DEGREES_T ) );
     zone.SetMinIslandArea( 123456789LL );
 
-    testEvalExpr( wxT( "A.Priority == 7" ), VAL( 1.0 ), false, &zone );
-    testEvalExpr( wxT( "A.Hatch_Orientation == 45deg" ), VAL( 1.0 ), false, &zone );
-    testEvalExpr( wxT( "A.Minimum_Island_Area == 123456789" ), VAL( 1.0 ), false, &zone );
+    testEvalExpr( wxT( "A.Priority == 7" ),                    VAL( 1.0 ), &zone, &zone );
+    testEvalExpr( wxT( "A.Hatch_Orientation == 45deg" ),       VAL( 1.0 ), &zone, &zone );
+    testEvalExpr( wxT( "A.Minimum_Island_Area == 123456789" ), VAL( 1.0 ), &zone, &zone );
 
     PCB_SHAPE ellipse( &brd, SHAPE_T::ELLIPSE );
     ellipse.SetEllipseRotation( EDA_ANGLE( 30.0, DEGREES_T ) );
 
-    testEvalExpr( wxT( "A.Ellipse_Rotation == 30deg" ), VAL( 1.0 ), false, &ellipse );
+    testEvalExpr( wxT( "A.Ellipse_Rotation == 30deg" ), VAL( 1.0 ), &ellipse, &ellipse );
 
     FOOTPRINT footprint( &brd );
     footprint.SetLocalSolderPasteMarginRatio( 0.125 );
 
-    testEvalExpr( wxT( "A.Solderpaste_Margin_Ratio_Override == 0.125" ), VAL( 1.0 ), false, &footprint );
+    testEvalExpr( wxT( "A.Solderpaste_Margin_Ratio_Override == 0.125" ), VAL( 1.0 ), &footprint, &footprint );
 
     footprint.SetLocalSolderPasteMarginRatio( std::nullopt );
 
-    testEvalExpr( wxT( "A.Solderpaste_Margin_Ratio_Override == null" ), VAL( 1.0 ), false, &footprint );
+    testEvalExpr( wxT( "A.Solderpaste_Margin_Ratio_Override == null" ), VAL( 1.0 ), &footprint, &footprint );
+
+    PAD* countersunkPad = new PAD( &footprint );
+
+    countersunkPad->SetAttribute( PAD_ATTRIB::PTH );
+    countersunkPad->SetDrillShape( PAD_DRILL_SHAPE::CIRCLE );
+    countersunkPad->SetDrillSize( VECTOR2I( 500000, 500000 ) );
+    countersunkPad->SetFrontPostMachining( PAD_DRILL_POST_MACHINING_MODE::COUNTERSINK );
+    countersunkPad->SetFrontPostMachiningAngle( 820 );
+    footprint.Add( countersunkPad );
+
+    // A decidegree property stores 10x the angle the rest of the UI shows, so expressions still
+    // read in degrees and the raw store must not match.
+    testEvalExpr( wxT( "A.Top_Countersink_Angle == 82deg" ), VAL( 1.0 ), countersunkPad, countersunkPad );
+    testEvalExpr( wxT( "A.Top_Countersink_Angle == 820" ), VAL( 0.0 ), countersunkPad, countersunkPad );
+}
+
+
+BOOST_AUTO_TEST_CASE( UnitlessStringProperties )
+{
+    PROPERTY_MANAGER& propMgr = PROPERTY_MANAGER::Instance();
+    propMgr.Rebuild();
+
+    BOARD     brd;
+    FOOTPRINT footprint( &brd );
+    PAD*      pad = new PAD( &footprint );
+    PCB_TEXT  text( &brd );
+
+    footprint.SetReference( wxT( "R1" ) );
+    footprint.SetValue( wxT( "4k7" ) );
+    pad->SetNumber( wxT( "2" ) );
+    footprint.Add( pad );
+    text.SetText( wxT( "4k7" ) );
+
+    testEvalExpr( wxT( "A.Pad_Number == '2'" ),        VAL( 1.0 ), pad, pad );
+    testEvalExpr( wxT( "A.Pad_Number == 2" ),          VAL( 1.0 ), pad, pad );
+    testEvalExpr( wxT( "A.Reference == 'R1'" ),        VAL( 1.0 ), &footprint, &footprint );
+    testEvalExpr( wxT( "A.Text == '4k7'" ),            VAL( 1.0 ), &text, &text );
+    testEvalExpr( wxT( "A.Text != '4700'" ),           VAL( 1.0 ), &text, &text );
+    testEvalExpr( wxT( "A.Text == 4700" ),             VAL( 1.0 ), &text, &text );
+    testEvalExpr( wxT( "A.getField('Value') > 3300" ), VAL( 1.0 ), &footprint, &footprint );
+    testEvalExpr( wxT( "A.getField('Value') > 3k3" ),  VAL( 1.0 ), &footprint, &footprint );
+    testEvalExpr( wxT( "A.Text < 1" ),                 VAL( 0.0 ), &text, &text );
+
+    // Text keeps KiCad's escape tokens in the property, so a query has to carry them too. The find
+    // dialog builds its literals against this, not against the unescaped text the grid displays.
+    text.SetText( wxT( "say {dblquote}hi{dblquote}" ) );
+
+    testEvalExpr( wxT( "A.Text == 'say {dblquote}hi{dblquote}'" ), VAL( 1.0 ), &text, &text );
+    testEvalExpr( wxT( "A.Text == 'say \"hi\"'" ), VAL( 0.0 ), &text, &text );
 }
 
 
@@ -275,13 +339,13 @@ BOOST_AUTO_TEST_CASE( RenamedProperties )
     expectCompileSuccess( wxT( "A.Origin_X == 1mm" ) );
     expectCompileSuccess( wxT( "A.Origin_Y == 2mm" ) );
 
-    testEvalExpr( wxT( "A.Origin_X == 1mm" ), VAL( 1.0 ), false, &track );
-    testEvalExpr( wxT( "A.Origin_Y == 2mm" ), VAL( 1.0 ), false, &track );
-    testEvalExpr( wxT( "A.Origin_X != A.End_X" ), VAL( 1.0 ), false, &track );
-    testEvalExpr( wxT( "A.origin_y != A.End_Y" ), VAL( 1.0 ), false, &track );
+    testEvalExpr( wxT( "A.Origin_X == 1mm" ),     VAL( 1.0 ), &track, &track );
+    testEvalExpr( wxT( "A.Origin_Y == 2mm" ),     VAL( 1.0 ), &track, &track );
+    testEvalExpr( wxT( "A.Origin_X != A.End_X" ), VAL( 1.0 ), &track, &track );
+    testEvalExpr( wxT( "A.origin_y != A.End_Y" ), VAL( 1.0 ), &track, &track );
 
-    testEvalExpr( wxT( "A.Start_X == 1mm" ), VAL( 1.0 ), false, &track );
-    testEvalExpr( wxT( "A.Start_Y == 2mm" ), VAL( 1.0 ), false, &track );
+    testEvalExpr( wxT( "A.Start_X == 1mm" ),      VAL( 1.0 ), &track, &track );
+    testEvalExpr( wxT( "A.Start_Y == 2mm" ),      VAL( 1.0 ), &track, &track );
 }
 
 
@@ -300,13 +364,11 @@ BOOST_AUTO_TEST_CASE( IntrospectedColorProperties )
                 BOOST_CHECK_EQUAL( aColor.ToCSSString(), aExpectedCss );
 
                 wxString expression = wxT( "A.Border_Color == '" ) + aExpectedCss + wxT( "'" );
-                testEvalExpr( expression, VAL( 1.0 ), false, &table );
+                testEvalExpr( expression, VAL( 1.0 ), &table, &table );
             };
 
     checkColor( COLOR4D( 0.25, 0.5, 0.75, 0.5 ), wxT( "rgba(64, 128, 191, 0.502)" ) );
-#ifndef __WXMAC__   // WXMAC doesn't have colour names initialized when run headless
-    checkColor( COLOR4D( wxString( wxT( "red" ) ) ), wxT( "rgb(255, 0, 0)" ) );
-#endif
+    checkColor( COLOR4D( 1.0, 0.0, 0.0, 1.0 ), wxT( "rgb(255, 0, 0)" ) );
 }
 
 
@@ -368,11 +430,11 @@ BOOST_AUTO_TEST_CASE( IntrospectedPropertyAvailability )
     zone.SetAssignedPriority( 7 );
     zone.SetIsRuleArea( true );
 
-    testEvalExpr( wxT( "A.Priority == 7" ), VAL( 0.0 ), false, &zone );
+    testEvalExpr( wxT( "A.Priority == 7" ), VAL( 0.0 ), &zone, &zone );
 
     zone.SetIsRuleArea( false );
 
-    testEvalExpr( wxT( "A.Priority == 7" ), VAL( 1.0 ), false, &zone );
+    testEvalExpr( wxT( "A.Priority == 7" ), VAL( 1.0 ), &zone, &zone );
 }
 
 
@@ -403,17 +465,17 @@ BOOST_AUTO_TEST_CASE( InNetChainClassWildcard )
 
     // A chain with no class assignment must not match any inNetChainClass() pattern,
     // including the '*' wildcard.
-    testEvalExpr( wxT( "A.inNetChainClass('*')" ), VAL( 0.0 ), false, &trackUnclassified, &trackUnclassified );
-    testEvalExpr( wxT( "A.inNetChainClass('HighSpeed')" ), VAL( 0.0 ), false, &trackUnclassified, &trackUnclassified );
+    testEvalExpr( wxT( "A.inNetChainClass('*')" ),         VAL( 0.0 ), &trackUnclassified, &trackUnclassified );
+    testEvalExpr( wxT( "A.inNetChainClass('HighSpeed')" ), VAL( 0.0 ), &trackUnclassified, &trackUnclassified );
 
     // Net with no chain at all must not match either.
-    testEvalExpr( wxT( "A.inNetChainClass('*')" ), VAL( 0.0 ), false, &trackNoChain, &trackNoChain );
+    testEvalExpr( wxT( "A.inNetChainClass('*')" ),         VAL( 0.0 ), &trackNoChain, &trackNoChain );
 
     // Properly classified chain must match both wildcard and exact patterns.
-    testEvalExpr( wxT( "A.inNetChainClass('*')" ), VAL( 1.0 ), false, &trackClassified, &trackClassified );
-    testEvalExpr( wxT( "A.inNetChainClass('HighSpeed')" ), VAL( 1.0 ), false, &trackClassified, &trackClassified );
-    testEvalExpr( wxT( "A.inNetChainClass('High*')" ), VAL( 1.0 ), false, &trackClassified, &trackClassified );
-    testEvalExpr( wxT( "A.inNetChainClass('LowSpeed')" ), VAL( 0.0 ), false, &trackClassified, &trackClassified );
+    testEvalExpr( wxT( "A.inNetChainClass('*')" ),         VAL( 1.0 ), &trackClassified, &trackClassified );
+    testEvalExpr( wxT( "A.inNetChainClass('HighSpeed')" ), VAL( 1.0 ), &trackClassified, &trackClassified );
+    testEvalExpr( wxT( "A.inNetChainClass('High*')" ),     VAL( 1.0 ), &trackClassified, &trackClassified );
+    testEvalExpr( wxT( "A.inNetChainClass('LowSpeed')" ),  VAL( 0.0 ), &trackClassified, &trackClassified );
 }
 
 BOOST_AUTO_TEST_CASE( StackedMicroviaExpression )
@@ -455,24 +517,24 @@ BOOST_AUTO_TEST_CASE( StackedMicroviaExpression )
     brd.Add( through );
 
     // Both hops of a stack are in it, not just the one on top.
-    testEvalExpr( wxT( "A.isStackedVia()" ), VAL( 1.0 ), false, upperHop, upperHop );
-    testEvalExpr( wxT( "A.isStackedVia()" ), VAL( 1.0 ), false, lowerHop, lowerHop );
+    testEvalExpr( wxT( "A.isStackedVia()" ), VAL( 1.0 ), upperHop, upperHop );
+    testEvalExpr( wxT( "A.isStackedVia()" ), VAL( 1.0 ), lowerHop, lowerHop );
 
     // A microvia landing on nothing is not a stack.
-    testEvalExpr( wxT( "A.isStackedVia()" ), VAL( 0.0 ), false, lone, lone );
+    testEvalExpr( wxT( "A.isStackedVia()" ), VAL( 0.0 ), lone, lone );
 
     // A through via sharing the position of a stack is not part of it.
-    testEvalExpr( wxT( "A.isStackedVia()" ), VAL( 0.0 ), false, through, through );
+    testEvalExpr( wxT( "A.isStackedVia()" ), VAL( 0.0 ), through, through );
 
     // The predicate composes with the rest of the language.
-    testEvalExpr( wxT( "A.isMicroVia() && !A.isStackedVia()" ), VAL( 1.0 ), false, lone, lone );
+    testEvalExpr( wxT( "A.isMicroVia() && !A.isStackedVia()" ), VAL( 1.0 ), lone, lone );
 
     // The relation is cached for the whole board, so an edit has to drop it.
     PCB_VIA* landing = microvia( &brd, away, In1_Cu, In2_Cu );
     brd.IncrementTimeStamp();
 
-    testEvalExpr( wxT( "A.isStackedVia()" ), VAL( 1.0 ), false, lone, lone );
-    testEvalExpr( wxT( "A.isStackedVia()" ), VAL( 1.0 ), false, landing, landing );
+    testEvalExpr( wxT( "A.isStackedVia()" ), VAL( 1.0 ), lone, lone );
+    testEvalExpr( wxT( "A.isStackedVia()" ), VAL( 1.0 ), landing, landing );
 }
 
 BOOST_AUTO_TEST_CASE( ParentNavigation )
@@ -493,21 +555,21 @@ BOOST_AUTO_TEST_CASE( ParentNavigation )
 
     // The headline capability: getField() only returns a value when its receiver is a
     // footprint, so this passes solely because navigation steps from the text to its parent.
-    testEvalExpr( wxT( "A.Parent.getField('Reference') == 'J1'" ), VAL( 1.0 ), false, text, text );
+    testEvalExpr( wxT( "A.Parent.getField('Reference') == 'J1'" ), VAL( 1.0 ), text, text );
 
     // The exact pattern from the issue (parent field compared to the text's own value).
-    testEvalExpr( wxT( "A.Parent.getField('Reference') == A.Text" ), VAL( 1.0 ), false, text, text );
+    testEvalExpr( wxT( "A.Parent.getField('Reference') == A.Text" ), VAL( 1.0 ), text, text );
 
     // The parent resolves to a footprint object that can be type-queried.
-    testEvalExpr( wxT( "A.Parent.Type == 'Footprint'" ), VAL( 1.0 ), false, text, text );
+    testEvalExpr( wxT( "A.Parent.Type == 'Footprint'" ), VAL( 1.0 ), text, text );
 
     // Regression: the terminal "Parent" string still yields the parent footprint reference,
     // i.e. the object and the string refer to the same parent.
-    testEvalExpr( wxT( "A.Parent == 'J1'" ), VAL( 1.0 ), false, text, text );
+    testEvalExpr( wxT( "A.Parent == 'J1'" ), VAL( 1.0 ), text, text );
 
     // Without navigation getField() has a non-footprint receiver and returns "", so this must
     // NOT match - it guards against the navigation silently applying to the base item.
-    testEvalExpr( wxT( "A.getField('Reference') == 'J1'" ), VAL( 0.0 ), false, text, text );
+    testEvalExpr( wxT( "A.getField('Reference') == 'J1'" ), VAL( 0.0 ), text, text );
 
     // Error cases.  These are code-generation errors (not parse errors), which the shared
     // testEvalExpr does not observe through Compile()'s return value, so check the pending-error
@@ -534,8 +596,8 @@ BOOST_AUTO_TEST_CASE( PropertyParentFallback )
     PCB_TEXT* text = new PCB_TEXT( &fp );
     fp.Add( text );
 
-    testEvalExpr( wxT( "A.Reference == 'J1'" ), VAL( 1.0 ), false, text, text );
-    testEvalExpr( wxT( "A.Reference == 'J2'" ), VAL( 0.0 ), false, text, text );
+    testEvalExpr( wxT( "A.Reference == 'J1'" ), VAL( 1.0 ), text, text );
+    testEvalExpr( wxT( "A.Reference == 'J2'" ), VAL( 0.0 ), text, text );
 }
 
 
@@ -548,11 +610,11 @@ BOOST_AUTO_TEST_CASE( BoolPropertyEvaluation )
 
     FOOTPRINT fp( &brd );
 
-    testEvalExpr( wxT( "A.Do_not_Populate == 0" ), VAL( 1.0 ), false, &fp, &fp );
+    testEvalExpr( wxT( "A.Do_not_Populate == 0" ), VAL( 1.0 ), &fp, &fp );
 
     fp.SetDNP( true );
 
-    testEvalExpr( wxT( "A.Do_not_Populate == 1" ), VAL( 1.0 ), false, &fp, &fp );
+    testEvalExpr( wxT( "A.Do_not_Populate == 1" ), VAL( 1.0 ), &fp, &fp );
 }
 
 
@@ -573,28 +635,26 @@ BOOST_AUTO_TEST_CASE( VariantAwareEvaluation )
     brd.AddVariant( wxT( "V1" ) );
     brd.SetCurrentVariant( wxT( "V1" ) );
 
-    testEvalExpr( wxT( "A.Do_not_Populate == 1" ), VAL( 1.0 ), false, &fp, &fp );
-    testEvalExpr( wxT( "A.getField('Value') == 'VariantVal'" ), VAL( 1.0 ), false, &fp, &fp );
+    testEvalExpr( wxT( "A.Do_not_Populate == 1" ),              VAL( 1.0 ), &fp, &fp );
+    testEvalExpr( wxT( "A.getField('Value') == 'VariantVal'" ), VAL( 1.0 ), &fp, &fp );
 
     // Without a current variant the base values apply.
     brd.SetCurrentVariant( wxEmptyString );
 
-    testEvalExpr( wxT( "A.Do_not_Populate == 0" ), VAL( 1.0 ), false, &fp, &fp );
-    testEvalExpr( wxT( "A.getField('Value') == 'BaseVal'" ), VAL( 1.0 ), false, &fp, &fp );
+    testEvalExpr( wxT( "A.Do_not_Populate == 0" ),           VAL( 1.0 ), &fp, &fp );
+    testEvalExpr( wxT( "A.getField('Value') == 'BaseVal'" ), VAL( 1.0 ), &fp, &fp );
 }
 
 
-// Reference resolves as a property with the fallback above, so the query normalizer
-// must leave it alone. getField() has no such fallback.
+// Mandatory fields resolve as properties with the fallback above, so the query normalizer
+// must leave them alone. getField() has no such fallback.
 BOOST_AUTO_TEST_CASE( FieldAliasNormalization )
 {
     std::vector<PROPERTY_ROW_DATA> rows;
 
     BOOST_CHECK_EQUAL( normalizeQueryFieldAliases( wxS( "A.Reference == 'R1'" ), rows ), wxS( "A.Reference == 'R1'" ) );
 
-    // A field with no property behind it needs the rewrite to resolve at all.
-    BOOST_CHECK_EQUAL( normalizeQueryFieldAliases( wxS( "A.Value == 'X'" ), rows ),
-                       wxS( "A.getField('Value') == 'X'" ) );
+    BOOST_CHECK_EQUAL( normalizeQueryFieldAliases( wxS( "A.Value == 'X'" ), rows ), wxS( "A.Value == 'X'" ) );
 
     PROPERTY_ROW_DATA customField;
     customField.propertyName = wxS( "My Field" );
@@ -604,6 +664,34 @@ BOOST_AUTO_TEST_CASE( FieldAliasNormalization )
 
     BOOST_CHECK_EQUAL( normalizeQueryFieldAliases( wxS( "A.My_Field == 'X'" ), { customField } ),
                        wxS( "A.getField('My Field') == 'X'" ) );
+
+    // A name that cannot be escaped into a literal is left for the compiler to report.
+    PROPERTY_ROW_DATA trailingBackslash;
+    trailingBackslash.propertyName = wxS( "Path\\" );
+    trailingBackslash.property = nullptr;
+    trailingBackslash.matchMode = PROPERTY_MATCH_MODE::MATCHING;
+    trailingBackslash.isMixed = false;
+
+    BOOST_CHECK_EQUAL( normalizeQueryFieldAliases( wxS( "A.Path\\ == 'X'" ), { trailingBackslash } ),
+                       wxS( "A.Path\\ == 'X'" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( RenamedLayerMatchesEitherName )
+{
+    PROPERTY_MANAGER::Instance().Rebuild();
+
+    BOARD brd;
+    brd.SetLayerName( F_Cu, wxT( "Top Copper" ) );
+
+    // The editor registers the board name alongside the canonical one on every stackup change.
+    ENUM_MAP<PCB_LAYER_ID>::Instance().Map( F_Cu, brd.GetLayerName( F_Cu ) );
+
+    PCB_SHAPE shape( &brd, SHAPE_T::SEGMENT );
+    shape.SetLayer( F_Cu );
+
+    testEvalExpr( wxT( "A.Layer == 'Top Copper'" ), VAL( 1.0 ), &shape, &shape );
+    testEvalExpr( wxT( "A.Layer == 'F.Cu'" ), VAL( 1.0 ), &shape, &shape );
 }
 
 
@@ -703,6 +791,123 @@ BOOST_AUTO_TEST_CASE( FunctionArgumentValidation )
     expectCompileError( wxS( "A.fromTo('U1-1')" ) );
     expectCompileError( wxS( "A.intersectsFrontCourtyard(B.UnknownProperty)" ) );
     expectCompileError( wxS( "A.intersectsFrontCourtyard(B.Parent.unknownFunction())" ) );
+
+    // Counts come from the function table, so arguments only known at run time are checked too.
+    expectCompileError( wxS( "A.isPlated(1mm)" ) );
+    expectCompileError( wxS( "A.existsOnLayer('F.Cu','B.Cu')" ) );
+    expectCompileError( wxS( "A.fromTo('U1-1','U1-2','U1-3')" ) );
+    expectCompileError( wxS( "A.existsOnLayer(A.Width, A.Width)" ) );
+    expectCompileSuccess( wxS( "A.isPlated()" ) );
+    expectCompileSuccess( wxS( "A.existsOnLayer(A.Layer)" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( ExpressionStackCapacity )
+{
+    LIBEVAL::UCODE   code;
+    LIBEVAL::CONTEXT context;
+
+    // Reach the exact capacity before reducing the operands to a single result.
+    for( int i = 0; i < LIBEVAL::CONTEXT::STACK_CAPACITY; ++i )
+        code.AddOp( new LIBEVAL::UOP( TR_UOP_PUSH_VALUE, std::make_unique<VAL>( 1.0 ) ) );
+
+    for( int i = 1; i < LIBEVAL::CONTEXT::STACK_CAPACITY; ++i )
+        code.AddOp( new LIBEVAL::UOP( TR_OP_ADD ) );
+
+    wxString error;
+    context.SetErrorCallback( [&]( const wxString& aMessage, int ) { error = aMessage; } );
+
+    BOOST_CHECK_EQUAL( code.Run( &context )->AsDouble(), LIBEVAL::CONTEXT::STACK_CAPACITY );
+    BOOST_CHECK( error.IsEmpty() );
+    BOOST_CHECK_EQUAL( context.SP(), 0 );
+
+    LIBEVAL::UCODE   overflowCode;
+    LIBEVAL::CONTEXT overflowContext;
+
+    for( int i = 0; i <= LIBEVAL::CONTEXT::STACK_CAPACITY; ++i )
+        overflowCode.AddOp( new LIBEVAL::UOP( TR_UOP_PUSH_VALUE, std::make_unique<VAL>( 1.0 ) ) );
+
+    wxString overflowError;
+    overflowContext.SetErrorCallback(
+            [&]( const wxString& aMessage, int )
+            {
+                overflowError = aMessage;
+            } );
+
+    BOOST_CHECK_EQUAL( overflowCode.Run( &overflowContext )->AsDouble(), 0.0 );
+    BOOST_CHECK_EQUAL( overflowError, wxS( "Expression evaluation stack overflow" ) );
+    BOOST_CHECK_EQUAL( overflowContext.SP(), 0 );
+}
+
+
+BOOST_AUTO_TEST_CASE( ExpressionStackOverflow )
+{
+    PROPERTY_MANAGER::Instance().Rebuild();
+
+    wxString args = wxS( "'F.Cu'" );
+
+    for( int i = 0; i < LIBEVAL::CONTEXT::STACK_CAPACITY; ++i )
+        args += wxS( ", 'F.Cu'" );
+
+    PCBEXPR_COMPILER literalCompiler( new PCBEXPR_UNIT_RESOLVER() );
+    PCBEXPR_CONTEXT  preflight( NULL_CONSTRAINT, F_Cu );
+    PCBEXPR_UCODE    literalCode;
+
+    BOOST_CHECK( !literalCompiler.Compile( wxS( "A.existsOnLayer(" ) + args + wxS( ")" ), &literalCode, &preflight ) );
+    BOOST_CHECK_EQUAL( preflight.SP(), 0 );
+    BOOST_CHECK( !preflight.HasErrorCallback() );
+
+    PCBEXPR_COMPILER compiler( new PCBEXPR_UNIT_RESOLVER() );
+    PCBEXPR_UCODE    dynamicCode;
+    wxString         expression = wxS( "A.Layer == 'F.Cu' && A.existsOnLayer(B.Layer, " )
+                                   + args + wxS( ")" );
+
+    BOOST_CHECK( !compiler.Compile( expression, &dynamicCode, &preflight ) );
+
+    BOARD     board;
+    PCB_TRACK track( &board );
+    track.SetLayer( F_Cu );
+
+    PCBEXPR_CONTEXT context( NULL_CONSTRAINT, F_Cu );
+    context.SetItems( &track, &track );
+
+    // The same compiler after a failed compilation.
+    PCBEXPR_UCODE validCode;
+    BOOST_REQUIRE( compiler.Compile( wxS( "A.existsOnLayer('F.Cu')" ), &validCode, &preflight ) );
+    BOOST_CHECK_EQUAL( validCode.Run( &context )->AsDouble(), 1.0 );
+}
+
+
+BOOST_AUTO_TEST_CASE( MalformedConditionSwappedItemRetry )
+{
+    PROPERTY_MANAGER::Instance().Rebuild();
+
+    BOARD     board;
+    PCB_TRACK trackA( &board );
+    PCB_TRACK trackB( &board );
+    trackA.SetLayer( F_Cu );
+    trackB.SetLayer( B_Cu );
+
+    // A call that would leave its unused arguments on the stack is rejected when the rule is
+    // read, so no evaluation starts from an unbalanced stack.
+    wxString args = wxS( "'F.Cu'" );
+
+    for( int i = 1; i < LIBEVAL::CONTEXT::STACK_CAPACITY / 2; ++i )
+        args += wxS( ", 'F.Cu'" );
+
+    wxString                               source = wxS( "(version 1)(rule test (condition \"A.existsOnLayer(" ) + args
+                                                    + wxS( ")\")(constraint clearance (min 0.2mm)))" );
+    std::vector<std::shared_ptr<DRC_RULE>> rules;
+    DRC_RULES_PARSER                       parser( source, wxS( "stack cleanup regression" ) );
+    WX_STRING_REPORTER                     reporter;
+
+    parser.Parse( rules, &reporter );
+    BOOST_CHECK( reporter.GetMessages().Contains( wxS( "ERROR:" ) ) );
+
+    // Conditions are commutative, so one that is false for (A,B) must be retried as (B,A).
+    DRC_RULE_CONDITION validCondition( wxS( "A.Layer == 'B.Cu' && B.Layer == 'F.Cu'" ) );
+    BOOST_REQUIRE( validCondition.Compile( nullptr ) );
+    BOOST_CHECK( validCondition.EvaluateFor( &trackA, &trackB, CLEARANCE_CONSTRAINT, F_Cu ) );
 }
 
 
@@ -710,20 +915,27 @@ BOOST_AUTO_TEST_CASE( SingleItemRulePreflight )
 {
     PROPERTY_MANAGER::Instance().Rebuild();
 
-    for( const wxString& constraint : {
-                 wxString( "assertion \"A.Type == 'Graphic'\"" ),
-                 wxString( "hole_size (min 0.2mm)" ), wxString( "text_height (min 1mm)" ),
-                 wxString( "text_thickness (min 0.1mm)" ),
-                 wxString( "track_segment_length (min 1mm)" ), wxString( "annular_width (min 0.1mm)" ),
-                 wxString( "solder_mask_expansion (opt 0mm)" ),
-                 wxString( "solder_paste_abs_margin (opt 0mm)" ),
-                 wxString( "solder_paste_rel_margin (opt 0mm)" ), wxString( "disallow track" ),
-                 wxString( "via_diameter (min 0.5mm)" ), wxString( "length (max 100mm)" ),
-                 wxString( "net_chain_length (max 100mm)" ), wxString( "stub_length (max 1mm)" ),
-                 wxString( "return_path (layer 'B.Cu')" ), wxString( "skew (max 1mm)" ),
-                 wxString( "via_count (max 2)" ),
-                 wxString( "via_dangling (max 0)" ), wxString( "bridged_mask (min 0)" ),
-                 wxString( "microvia_stack_depth (max 2)" ), wxString( "microvia_aspect_ratio (max 1)" ) } )
+    for( const wxString& constraint : { wxString( "assertion \"A.Type == 'Graphic'\"" ),
+                                        wxString( "hole_size (min 0.2mm)" ),
+                                        wxString( "text_height (min 1mm)" ),
+                                        wxString( "text_thickness (min 0.1mm)" ),
+                                        wxString( "track_segment_length (min 1mm)" ),
+                                        wxString( "annular_width (min 0.1mm)" ),
+                                        wxString( "solder_mask_expansion (opt 0mm)" ),
+                                        wxString( "solder_paste_abs_margin (opt 0mm)" ),
+                                        wxString( "solder_paste_rel_margin (opt 0mm)" ),
+                                        wxString( "disallow track" ),
+                                        wxString( "via_diameter (min 0.5mm)" ),
+                                        wxString( "length (max 100mm)" ),
+                                        wxString( "net_chain_length (max 100mm)" ),
+                                        wxString( "stub_length (max 1mm)" ),
+                                        wxString( "return_path (layer 'B.Cu')" ),
+                                        wxString( "skew (max 1mm)" ),
+                                        wxString( "via_count (max 2)" ),
+                                        wxString( "via_dangling (max 0)" ),
+                                        wxString( "bridged_mask (min 0)" ),
+                                        wxString( "microvia_stack_depth (max 2)" ),
+                                        wxString( "hole_aspect_ratio (max 1)" ) } )
     {
         for( bool conditionFirst : { true, false } )
         {
@@ -810,6 +1022,30 @@ BOOST_AUTO_TEST_CASE( PairConditionsInSingleItemRules )
             DRC_RULES_PARSER parser( wxS( "(version 1)(rule test " ) + body + wxS( ")" ), wxS( "preflight" ) );
             parser.Parse( rules, &reporter );
             BOOST_CHECK_MESSAGE( !reporter.GetMessages().Contains( wxS( "ERROR:" ) ), reporter.GetMessages() );
+        }
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( AssertionExpressionFailsRuleFile )
+{
+    PROPERTY_MANAGER::Instance().Rebuild();
+
+    for( const wxString& expression :
+         { wxString( "A.unknownMethod(1mm)" ), wxString( "A.existsOnLayer('F.Cu','B.Cu')" ),
+           wxString( "A.Track_Width > 0.1mm" ) } )
+    {
+        BOOST_TEST_CONTEXT( expression )
+        {
+            wxString source = wxS( "(version 1)(rule test (constraint assertion \"" ) + expression + wxS( "\"))" );
+            std::vector<std::shared_ptr<DRC_RULE>> rules;
+            DRC_RULES_PARSER                       parser( source, wxS( "assertion expression" ) );
+
+            BOOST_CHECK_EXCEPTION( parser.Parse( rules, nullptr ), PARSE_ERROR,
+                                   []( const PARSE_ERROR& error )
+                                   {
+                                       return error.What().Contains( wxS( "Could not parse expression" ) );
+                                   } );
         }
     }
 }

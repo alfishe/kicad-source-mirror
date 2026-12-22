@@ -46,7 +46,7 @@ EDA_DRAW_PANEL_GAL( aParentWindow, aWindowId, aPosition, aSize, aOptions, aGalTy
 {
     m_view = new KIGFX::VIEW();
     m_view->SetGAL( m_gal );
-    GetGAL()->SetWorldUnitLength( 1.0/gerbIUScale.IU_PER_MM /* 10 nm */ / 25.4 /* 1 inch in mm */ );
+    GetGAL()->SetWorldUnitLength( GBR_WORLD_UNIT );
 
     m_painter = std::make_unique<KIGFX::GERBVIEW_PAINTER>( m_gal );
     m_view->SetPainter( m_painter.get() );
@@ -112,9 +112,9 @@ bool GERBVIEW_DRAW_PANEL_GAL::SwitchBackend( GAL_TYPE aGalType )
 {
     bool rv = EDA_DRAW_PANEL_GAL::SwitchBackend( aGalType );
 
-    // The next onPaint event will call m_view->UpdateItems() that is very time consuming
-    // after switching to opengl. Clearing m_view and rebuild it is much faster
-    if( aGalType == GAL_TYPE_OPENGL )
+    // UpdateItems() is very slow after switching to an accelerated backend, so rebuild the view.
+    // The base call may have ended on the fallback canvas.
+    if( rv && IsAccelerated( m_backend ) )
     {
         GERBVIEW_FRAME* frame = dynamic_cast<GERBVIEW_FRAME*>( GetParentEDAFrame() );
 
@@ -122,24 +122,22 @@ bool GERBVIEW_DRAW_PANEL_GAL::SwitchBackend( GAL_TYPE aGalType )
         {
             m_view->Clear();
 
-            for( int layer = GERBER_DRAWLAYERS_COUNT-1; layer>= 0; --layer )
+            for( int layer = GERBER_DRAWLAYERS_COUNT - 1; layer >= 0; --layer )
             {
                 GERBER_FILE_IMAGE* gerber = frame->GetImagesList()->GetGbrImage( layer );
 
-                if( gerber == nullptr )    // Graphic layer not yet used
+                if( gerber == nullptr )
                     continue;
 
                 for( GERBER_DRAW_ITEM* item : gerber->GetItems() )
-                {
-                    m_view->Add (item );
-                }
+                    m_view->Add( item );
             }
         }
     }
 
     setDefaultLayerDeps();
 
-    GetGAL()->SetWorldUnitLength( 1.0/gerbIUScale.IU_PER_MM /* 10 nm */ / 25.4 /* 1 inch in mm */ );
+    GetGAL()->SetWorldUnitLength( GBR_WORLD_UNIT );
 
     return rv;
 }
@@ -147,8 +145,8 @@ bool GERBVIEW_DRAW_PANEL_GAL::SwitchBackend( GAL_TYPE aGalType )
 
 void GERBVIEW_DRAW_PANEL_GAL::setDefaultLayerDeps()
 {
-    // caching makes no sense for Cairo and other software renderers
-    auto target = m_backend == GAL_TYPE_OPENGL ? KIGFX::TARGET_CACHED : KIGFX::TARGET_NONCACHED;
+    // Cairo keeps cached groups in screen coordinates, so caching makes no sense for it
+    auto target = IsAccelerated( m_backend ) ? KIGFX::TARGET_CACHED : KIGFX::TARGET_NONCACHED;
 
     for( int i = 0; i < KIGFX::VIEW::VIEW_MAX_LAYERS; i++ )
         m_view->SetLayerTarget( i, target );

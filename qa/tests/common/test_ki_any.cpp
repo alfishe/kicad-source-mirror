@@ -94,10 +94,13 @@ static_assert(!std::is_constructible_v<any,
 
 static_assert( std::is_copy_constructible_v<std::tuple<any>> );
 
+namespace
+{
 struct A {
     A(const A&) = default;
     explicit A(any value);
 };
+} // namespace
 static_assert(std::is_copy_constructible_v<A>);
 
 BOOST_AUTO_TEST_SUITE( ki_any )
@@ -179,7 +182,8 @@ BOOST_AUTO_TEST_CASE( AnyCast_3 )
     MoveEnabled m;
     MoveEnabled m2 = any_cast<MoveEnabled>(any(m));
     BOOST_CHECK(move_count == 1);
-    MoveEnabled&& m3 = any_cast<MoveEnabled&&>(any(m));
+    any a( m );
+    MoveEnabled&& m3 = any_cast<MoveEnabled&&>( std::move( a ) );
     BOOST_CHECK(move_count == 1);
 }
 

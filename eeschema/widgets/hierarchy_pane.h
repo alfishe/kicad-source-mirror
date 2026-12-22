@@ -137,6 +137,8 @@ private:
     void onTreeRightClick( wxTreeEvent& event );
     void onTreeEditFinished( wxTreeEvent& event );
 
+    void renameSheet( const SCH_SHEET_PATH& aPath, const wxString& aNewName );
+
     /**
      * @return String with page number in parenthesis
      */
@@ -146,6 +148,9 @@ private:
      * @return String with page number in parenthesis
     */
     wxString formatPageString( const wxString& aName, const wxString& aPage );
+
+    /// The sheet's name, or its file's name when it has none, with the page number in parentheses.
+    wxString formatSheetLabel( const SCH_SHEET_PATH& aPath );
 
     /**
      * When renaming the sheets in tree it is helpful to highlight

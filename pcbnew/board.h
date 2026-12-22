@@ -18,12 +18,12 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#ifndef CLASS_BOARD_H_
-#define CLASS_BOARD_H_
+#pragma once
 
 #include <atomic>
 #include <functional>
 #include <board_item_container.h>
+#include <board_item_index.h>
 #include <board_stackup_manager/board_stackup.h>
 #include <core/mirror.h>
 #include <drill/drill_chart_model.h>
@@ -76,6 +76,7 @@ class COMPONENT;
 class PROJECT;
 class PROGRESS_REPORTER;
 class PCB_BOARD_OUTLINE;
+class BOARD_TEXT_VAR_ADAPTER;
 
 namespace KIGFX
 {
@@ -744,7 +745,7 @@ public:
     /**
      * Rebind the UUID of an attached item and keep the item-by-id cache coherent.
      */
-    void RebindItemUuid( BOARD_ITEM* aItem, const KIID& aNewId );
+    void RebindItemUuid( BOARD_ITEM& aItem, const KIID& aNewId ) { m_itemIndex.Rebind( aItem, aNewId ); }
 
     /**
      * Rebind duplicate attached-item UUIDs so each live board item has a unique ID.
@@ -757,8 +758,6 @@ public:
      */
     int RepairDuplicateItemUuids( std::vector<std::pair<BOARD_ITEM*, KIID>>* aReplaced = nullptr,
                                   bool aDryRun = false );
-
-    void FillItemMap( std::map<KIID, EDA_ITEM*>& aMap );
 
     /**
      * Convert cross-references back and forth between ${refDes:field} and ${kiid:field}
@@ -810,6 +809,15 @@ public:
     std::vector<PCB_MARKER*> ResolveDRCExclusions( bool aCreateMarkers );
 
     /**
+     * Resolve exclusions again after the project file was reread.
+     *
+     * @param aStale receives the markers whose exclusion the file no longer holds.  A fresh load
+     *               would not have them, so the caller removes them.
+     * @return the markers created for exclusions that had none, as ResolveDRCExclusions( true ).
+     */
+    std::vector<PCB_MARKER*> ReloadDRCExclusions( std::vector<PCB_MARKER*>& aStale );
+
+    /**
      * Scan existing markers and record data from any that are Excluded.
      */
     void RecordDRCExclusions();
@@ -830,6 +838,7 @@ public:
      * Replace @a aExisting with @a aNew, preserving connectivity and metadata.
      */
     void ExchangeFootprint( FOOTPRINT* aExisting, FOOTPRINT* aNew, BOARD_COMMIT& aCommit,
+                            FLIP_DIRECTION aFlipDirection,
                             bool aMatchPadPositions,
                             bool aDeleteExtraTexts = true,
                             bool aResetTextLayers = true,
@@ -1008,8 +1017,10 @@ public:
     /**
      * @return the BOARD_DESIGN_SETTINGS for this BOARD
      */
-    BOARD_DESIGN_SETTINGS& GetDesignSettings() const;
-    void                   SetDesignSettings( const BOARD_DESIGN_SETTINGS& aSettings );
+    BOARD_DESIGN_SETTINGS&       GetDesignSettings();
+    const BOARD_DESIGN_SETTINGS& GetDesignSettings() const;
+
+    void SetDesignSettings( const BOARD_DESIGN_SETTINGS& aSettings );
 
     /**
      * Invalidate the clearance cache for a specific item.
@@ -1094,9 +1105,12 @@ public:
      * @param aOutlines is the SHAPE_POLY_SET to fill in with items outline.
      * @param aRenderSettings is used to convert a SHAPE_SEGMENT when not a simple segment.
      * if not specified, a default setting will be used
+     * @param aFPItemFilter returns false for footprint texts, fields and graphics to leave out;
+     *                      ignored if empty.
      */
     void ConvertBrdLayerToPolygonalContours( PCB_LAYER_ID aLayer, SHAPE_POLY_SET& aOutlines,
-                                             KIGFX::RENDER_SETTINGS* aRenderSettings = nullptr ) const;
+                                             KIGFX::RENDER_SETTINGS* aRenderSettings = nullptr,
+                                             const std::function<bool( const BOARD_ITEM& )>& aFPItemFilter = {} ) const;
 
     /**
      * Return the ID of a layer.
@@ -1208,6 +1222,21 @@ public:
      * @return the net if found or NULL if not found.
      */
     NETINFO_ITEM* FindNet( const wxString& aNetname ) const;
+
+    /**
+     * Return the net with the given name, adding it to the board if there is none.
+     *
+     * Use this rather than Add() when the name may already exist, because Add() deletes a
+     * duplicate net.
+     *
+     * @param aNetName The net name.
+     * @param aNetCode The code for a new net, or -1 to assign one.
+     * @param aMode How to add a new net.
+     * @param aSkipConnectivity True to leave a new net out of the connectivity data.
+     * @return the net on this board with that name.
+     */
+    NETINFO_ITEM* FindOrAddNet( const wxString& aNetName, int aNetCode = -1, ADD_MODE aMode = ADD_MODE::INSERT,
+                                bool aSkipConnectivity = false );
 
     /**
      * Fetch the coupled netname for a given net.
@@ -1369,6 +1398,11 @@ public:
         return m_netChainColors;
     }
 
+    void ClearNetChainColors()
+    {
+        m_netChainColors.clear();
+    }
+
     /**
      * Return the set of netname candidates for netclass assignment.
      */
@@ -1380,6 +1414,9 @@ public:
      * Must be called after a Design Rules edit, or after reading a netlist (or editing
      * the list of nets)  Also this function removes the non existing nets in netclasses
      * and add net nets in default netclass (this happens after reading a netlist)
+     *
+     * Listeners hear OnBoardNetSettingsChanged only when something they display changed: a net's
+     * netclasses, or the name, priority, color or tuning profile of a netclass, or a net color.
      */
     void SynchronizeNetsAndNetClasses( bool aResetTrackAndViaSizes );
 
@@ -1648,7 +1685,7 @@ public:
     void OnRatsnestChanged();
 
     /**
-     * Notify the board that the listed zones were just refilled. 
+     * Notify the board that the listed zones were just refilled.
      */
     void OnZonesFilled( const std::vector<ZONE*>& aZones );
 
@@ -1728,24 +1765,21 @@ public:
      */
     std::weak_ptr<void> GetHistoryLifetimeToken() const { return m_historyLifetime; }
 
-    const std::unordered_map<KIID, BOARD_ITEM*>& GetItemByIdCache() const
-    {
-        return m_itemByIdCache;
-    }
-
-    bool IsItemIndexedById( const BOARD_ITEM* aItem ) const
-    {
-        return m_cachedIdByItem.contains( aItem );
-    }
+    // --------- Items-by-index facades ---------
 
     /**
-     * Return a cached item for @a aId if the entry is still self-consistent.
+     * Return true if @a aItem is currently indexed.
      *
-     * UUIDs can still be rewritten in-place in some attached-item paths.  When that happens, the
-     * cache may temporarily contain a stale alias from the old UUID to the live item.  Drop those
-     * aliases on read so lookups never return an item whose current UUID no longer matches the key.
+     * This does NOT dereference the pointer, so it is safe to call even if
+     * the item has been deleted.
      */
-    BOARD_ITEM* GetCachedItemById( const KIID& aId ) const;
+    bool IsItemIndexedById( const BOARD_ITEM* aItem ) const { return m_itemIndex.IsIndexed( aItem ); }
+
+    /**
+     * Return true if an index entry for @a aId exists. Use ResolveItem() if you need
+     * to have the index verify the item's existence and repair cache misses.
+     */
+    bool IsItemIndexedById( const KIID& aId ) const { return m_itemIndex.IsIndexed( aId ); }
 
     /**
      * Add an item to the item-by-id cache.
@@ -1753,81 +1787,19 @@ public:
      * This is called by FOOTPRINT::Add() when items are added to footprints that are already
      * on the board, to keep the cache in sync.
      */
-    void CacheItemById( BOARD_ITEM* aItem ) const;
+    void CacheItemById( BOARD_ITEM& aItem ) const { m_itemIndex.BindItem( aItem ); }
 
-    /**
-     * Remove an item from the item-by-id cache.
-     *
-     * This is called by FOOTPRINT::Remove() when items are removed from footprints that are
-     * already on the board, to keep the cache in sync.
-     */
-    void UncacheItemById( const KIID& aId ) const;
+    void CacheItemSubtreeById( BOARD_ITEM& aItem ) { m_itemIndex.BindSubtree( aItem ); }
 
-    void CacheItemSubtreeById( BOARD_ITEM* aItem )
-    {
-        wxCHECK( aItem, /* void */ );
+    void CacheChildrenById( const BOARD_ITEM& aParent ) { m_itemIndex.BindChildren( aParent ); }
 
-        CacheItemById( aItem );
+    /// Uncache an item and its children.  Pointer-keyed, so a temporary copy sharing the UUID
+    /// of a live item is left alone.
+    void UncacheItemSubtreeById( const BOARD_ITEM& aItem ) { m_itemIndex.UnbindSubtree( aItem ); }
 
-        aItem->RunOnChildren(
-                [this]( BOARD_ITEM* aChild )
-                {
-                    CacheItemSubtreeById( aChild );
-                },
-                RECURSE_MODE::NO_RECURSE );
-    }
+    void UncacheChildrenById( const BOARD_ITEM& aParent ) { m_itemIndex.UnbindChildren( aParent ); }
 
-    void CacheChildrenById( const BOARD_ITEM* aParent )
-    {
-        wxCHECK( aParent, /* void */ );
-
-        aParent->RunOnChildren(
-                [this]( BOARD_ITEM* aChild )
-                {
-                    CacheItemSubtreeById( aChild );
-                },
-                RECURSE_MODE::NO_RECURSE );
-    }
-
-    void UncacheItemSubtreeById( const BOARD_ITEM* aItem )
-    {
-        wxCHECK( aItem, /* void */ );
-
-        // Pointer-keyed eviction: never remove an entry that belongs to a
-        // different live item with the same UUID (e.g. a temporary copy).
-        UncacheItemByPtr( aItem );
-
-        aItem->RunOnChildren(
-                [this]( BOARD_ITEM* aChild )
-                {
-                    UncacheItemSubtreeById( aChild );
-                },
-                RECURSE_MODE::NO_RECURSE );
-    }
-
-    void UncacheChildrenById( const BOARD_ITEM* aParent )
-    {
-        wxCHECK( aParent, /* void */ );
-
-        aParent->RunOnChildren(
-                [this]( BOARD_ITEM* aChild )
-                {
-                    UncacheItemSubtreeById( aChild );
-                },
-                RECURSE_MODE::NO_RECURSE );
-    }
-
-    /**
-     * Remove every cache entry that still points to @a aItem.
-     *
-     * Safe to call from ~BOARD_ITEM and UUID-rebind paths: avoids evicting live items that
-     * share the same UUID while still purging stale aliases after in-place UUID changes.
-     */
-    void UncacheItemByPtr( const BOARD_ITEM* aItem );
-
-    BOARD_ITEM* CacheAndReturnItemById( const KIID& aId, BOARD_ITEM* aItem ) const;
-
-    void ClearItemByIdCache();
+    void ClearItemByIdCache() { m_itemIndex.Clear(); }
 
     // --------- Item order comparators ---------
 
@@ -1840,6 +1812,8 @@ public:
     {
         bool operator()( const BOARD_ITEM* aFirst, const BOARD_ITEM* aSecond ) const;
     };
+
+    BOARD_TEXT_VAR_ADAPTER* GetTextVarAdapter() const { return m_textVarAdapter.get(); }
 
 public:
     /**
@@ -1857,9 +1831,9 @@ public:
     mutable std::shared_mutex                             m_CachesMutex;
     // These predicate caches are written per item-pair from every DRC worker thread, so they
     // carry their own internal sharded locks and are NOT covered by m_CachesMutex.
-    SHARDED_CACHE<PTR_PTR_CACHE_KEY, bool>                m_IntersectsCourtyardCache;
-    SHARDED_CACHE<PTR_PTR_CACHE_KEY, bool>                m_IntersectsFCourtyardCache;
-    SHARDED_CACHE<PTR_PTR_CACHE_KEY, bool>                m_IntersectsBCourtyardCache;
+    SHARDED_CACHE<PTR_PTR_LAYER_CACHE_KEY, bool>          m_IntersectsCourtyardCache;
+    SHARDED_CACHE<PTR_PTR_LAYER_CACHE_KEY, bool>          m_IntersectsFCourtyardCache;
+    SHARDED_CACHE<PTR_PTR_LAYER_CACHE_KEY, bool>          m_IntersectsBCourtyardCache;
     SHARDED_CACHE<PTR_PTR_LAYER_CACHE_KEY, bool>          m_IntersectsAreaCache;
     SHARDED_CACHE<PTR_PTR_LAYER_CACHE_KEY, bool>          m_IntersectsKeepoutCache;
     SHARDED_CACHE<PTR_PTR_LAYER_CACHE_KEY, bool>          m_EnclosedByAreaCache;
@@ -1960,21 +1934,20 @@ private:
     PCB_BOARD_OUTLINE*  m_boardOutline;
     PCB_POINTS          m_points;
 
-    // Cache for fast access to items in the containers above by KIID, including children.
-    // Mutable because it's a performance cache that can be populated during const lookups.
-    // NOT protected by m_CachesMutex. Only safe for single-threaded access (UI, serialization).
-    mutable std::unordered_map<KIID, BOARD_ITEM*>        m_itemByIdCache;
-    mutable std::unordered_map<const BOARD_ITEM*, KIID>  m_cachedIdByItem;
+    // Identity index for the containers above, including their children.  Mutable because
+    // const lookups populate it, and NOT covered by m_CachesMutex: only safe for
+    // single-threaded access (UI, serialization).  BOARD_ITEM_INDEX owns the rules.
+    mutable BOARD_ITEM_INDEX m_itemIndex;
 
     std::map<int, LAYER> m_layers;                  // layer data
 
-    HIGH_LIGHT_INFO     m_highLight;                // current high light data
-    HIGH_LIGHT_INFO     m_highLightPrevious;        // a previously stored high light data
+    HIGH_LIGHT_INFO      m_highLight;                // current high light data
+    HIGH_LIGHT_INFO      m_highLightPrevious;        // a previously stored high light data
 
-    int                 m_fileFormatVersionAtLoad;  // the version loaded from the file
-    uint64_t            m_drillModelGeneration;
-    uint64_t            m_boardOutlineGeneration;
-    LSET                m_drillSymbolLayers;
+    int                  m_fileFormatVersionAtLoad;  // the version loaded from the file
+    uint64_t             m_drillModelGeneration;
+    uint64_t             m_boardOutlineGeneration;
+    LSET                 m_drillSymbolLayers;
 
     /**
      * Offset and symbol reach of every drill map, so a pad or track ViewBBox() does not walk
@@ -1984,24 +1957,24 @@ private:
 
     mutable std::shared_ptr<const DRILL_SYMBOL_CACHE> m_drillSymbolCache;
     mutable std::mutex                                m_drillSymbolCacheMutex;
-    wxString            m_generator;                // the generator tag from the file
 
-    std::map<wxString, wxString>        m_properties;
-    std::shared_ptr<CONNECTIVITY_DATA>  m_connectivity;
+    wxString                           m_generator;                // the generator tag from the file
+    std::map<wxString, wxString>       m_properties;
+    std::shared_ptr<CONNECTIVITY_DATA> m_connectivity;
 
     // Sentinel whose expiry signals to LOCAL_HISTORY that this board has been destroyed.
-    std::shared_ptr<void>               m_historyLifetime = std::make_shared<char>();
+    std::shared_ptr<void>              m_historyLifetime = std::make_shared<char>();
 
-    PAGE_INFO           m_paper;
-    TITLE_BLOCK         m_titles;                   // text in lower right of screen and plots
-    PCB_PLOT_PARAMS     m_plotOptions;
-    PROJECT*            m_project;                  // project this board is a part of
-    EDA_UNITS           m_userUnits;
+    PAGE_INFO                          m_paper;
+    TITLE_BLOCK                        m_titles;                // text in lower right of screen and plots
+    PCB_PLOT_PARAMS                    m_plotOptions;
+    PROJECT*                           m_project;               // project this board is a part of
+    EDA_UNITS                          m_userUnits;
 
     // Variant system
-    wxString                        m_currentVariant;        // Currently active variant (empty = default)
-    std::vector<wxString>           m_variantNames;          // All variant names in the board
-    std::map<wxString, wxString>    m_variantDescriptions;   // Descriptions for each variant
+    wxString                           m_currentVariant;        // Currently active variant (empty = default)
+    std::vector<wxString>              m_variantNames;          // All variant names in the board
+    std::map<wxString, wxString>       m_variantDescriptions;   // Descriptions for each variant
 
     /**
      * All of the board design settings are stored as a JSON object inside the project file.  The
@@ -2013,35 +1986,83 @@ private:
      * part of, so that the JSON load/store operations work.  This link is established when
      * boards are loaded from disk.
      */
-    std::unique_ptr<BOARD_DESIGN_SETTINGS> m_designSettings;
+    std::shared_ptr<BOARD_DESIGN_SETTINGS>    m_designSettings;
 
     /**
      * Teardrops in 7.0 were applied as a post-processing step (rather than from pad and via
      * properties).  If this flag is set, then auto-teardrop-generation will be disabled.
      */
-    bool                         m_legacyTeardrops = false;
+    bool                                      m_legacyTeardrops = false;
 
-    NETINFO_LIST                 m_NetInfo;         // net info list (name, design constraints...
+    NETINFO_LIST                              m_NetInfo;   // net info list (name, design constraints...
 
-    std::vector<BOARD_LISTENER*> m_listeners;
+    std::vector<BOARD_LISTENER*>              m_listeners;
 
-    bool                         m_embedFonts;
+    /// What OnBoardNetSettingsChanged listeners display
+    struct NET_LISTENER_VIEW
+    {
+        /// Net code, name, chain and newline-joined constituent netclass names
+        std::vector<std::tuple<int, wxString, wxString, wxString>> nets;
+
+        /// Netclass name, priority, PCB color and tuning profile
+        std::vector<std::tuple<wxString, int, KIGFX::COLOR4D, wxString>> netclasses;
+
+        std::map<wxString, KIGFX::COLOR4D> netColors;
+
+        bool operator==( const NET_LISTENER_VIEW& aOther ) const = default;
+    };
+
+    /// The view listeners were last notified of
+    NET_LISTENER_VIEW m_notifiedNetView;
+
+    bool                                      m_embedFonts;
 
     // Used for dummy boards, such as a footprint holder, where we don't want to make a copy
     // of all the parent's embedded data.
-    EMBEDDED_FILES*              m_embeddedFilesDelegate;
+    EMBEDDED_FILES*                           m_embeddedFilesDelegate;
 
     std::unique_ptr<COMPONENT_CLASS_MANAGER>  m_componentClassManager;
     std::unique_ptr<LENGTH_DELAY_CALCULATION> m_lengthDelayCalc;
 
-    // Reactive text-variable dependency adapter. Installed as a listener
-    // during BOARD construction; destructor order ensures it outlives no
-    // listener calls.
-    std::unique_ptr<class BOARD_TEXT_VAR_ADAPTER> m_textVarAdapter;
-
-public:
-    BOARD_TEXT_VAR_ADAPTER* GetTextVarAdapter() const { return m_textVarAdapter.get(); }
+    // Reactive text-variable dependency adapter. Installed as a listener during BOARD construction;
+    // destructor order ensures it outlives no listener calls.
+    std::unique_ptr<BOARD_TEXT_VAR_ADAPTER>   m_textVarAdapter;
 };
 
 
-#endif      // CLASS_BOARD_H_
+/**
+ * Makes a board show a variant for the lifetime of the object, then restores the one it had.
+ */
+class SCOPED_BOARD_VARIANT
+{
+public:
+    SCOPED_BOARD_VARIANT( BOARD& aBoard, const wxString& aVariant ) :
+            m_board( aBoard ),
+            m_previous( aBoard.GetCurrentVariant() )
+    {
+        m_board.SetCurrentVariant( aVariant );
+    }
+
+    /// Leaves the board's variant as it is until Select is called
+    explicit SCOPED_BOARD_VARIANT( BOARD& aBoard ) :
+            m_board( aBoard ),
+            m_previous( aBoard.GetCurrentVariant() )
+    {
+    }
+
+    ~SCOPED_BOARD_VARIANT() { m_board.SetCurrentVariant( m_previous ); }
+
+    /// An empty name keeps the variant the board shows
+    void Select( const wxString& aVariant )
+    {
+        if( !aVariant.IsEmpty() )
+            m_board.SetCurrentVariant( aVariant );
+    }
+
+    SCOPED_BOARD_VARIANT( const SCOPED_BOARD_VARIANT& ) = delete;
+    SCOPED_BOARD_VARIANT& operator=( const SCOPED_BOARD_VARIANT& ) = delete;
+
+private:
+    BOARD&   m_board;
+    wxString m_previous;
+};

@@ -486,10 +486,7 @@ void BOARD_STACKUP::Serialize( kiapi::board::BoardStackup& stackup ) const
             wxString colorStr = item->GetColor( 0 );
 
             if( IsPrmSpecified( colorStr ) )
-            {
-                KIGFX::COLOR4D color( colorStr );
-                kiapi::common::PackColor( *layer->mutable_color(), color );
-            }
+                layer->set_layer_color( colorStr );
         }
 
         switch( item->GetType() )
@@ -571,7 +568,9 @@ void BOARD_STACKUP::Serialize( google::protobuf::Any& aContainer ) const
 {
     kiapi::board::BoardStackup stackup;
     Serialize( stackup );
-    aContainer.PackFrom( stackup );
+
+    if( !aContainer.PackFrom( stackup ) )
+        wxFAIL_MSG( wxT( "Failed to pack BOARD_STACKUP" ) );
 }
 
 
@@ -643,18 +642,22 @@ bool BOARD_STACKUP::SynchronizeWithBoard( const BOARD_DESIGN_SETTINGS* aSettings
     BOARD_STACKUP stackup;
     stackup.BuildDefaultStackupList( aSettings );
 
-    auto sameLayer = []( const BOARD_STACKUP_ITEM* aFirst, const BOARD_STACKUP_ITEM* aSecond )
-    {
-        return aFirst->GetBrdLayerId() == aSecond->GetBrdLayerId()
-               && ( aFirst->GetBrdLayerId() != UNDEFINED_LAYER
-                    || aFirst->GetDielectricLayerId() == aSecond->GetDielectricLayerId() );
-    };
+    auto sameLayer =
+            []( const BOARD_STACKUP_ITEM* aFirst, const BOARD_STACKUP_ITEM* aSecond )
+            {
+                return aFirst->GetBrdLayerId() == aSecond->GetBrdLayerId()
+                       && ( aFirst->GetBrdLayerId() != UNDEFINED_LAYER
+                            || aFirst->GetDielectricLayerId() == aSecond->GetDielectricLayerId() );
+            };
 
     // First, find removed layers:
     for( BOARD_STACKUP_ITEM* curr_item: m_list )
     {
         if( std::ranges::none_of( stackup.GetList(),
-                                  [&]( const BOARD_STACKUP_ITEM* aItem ) { return sameLayer( curr_item, aItem ); } ) )
+                                  [&]( const BOARD_STACKUP_ITEM* aItem )
+                                  {
+                                      return sameLayer( curr_item, aItem );
+                                  } ) )
         {
             change = true;
             break;
@@ -690,8 +693,7 @@ bool BOARD_STACKUP::SynchronizeWithBoard( const BOARD_DESIGN_SETTINGS* aSettings
 }
 
 
-void BOARD_STACKUP::BuildDefaultStackupList( const BOARD_DESIGN_SETTINGS* aSettings,
-                                             int aActiveCopperLayersCount )
+void BOARD_STACKUP::BuildDefaultStackupList( const BOARD_DESIGN_SETTINGS* aSettings, int aActiveCopperLayersCount )
 {
     // Creates a default stackup, according to the current BOARD_DESIGN_SETTINGS settings.
     // Note: the m_TypeName string is made translatable using _HKI marker, but is not
@@ -710,8 +712,7 @@ void BOARD_STACKUP::BuildDefaultStackupList( const BOARD_DESIGN_SETTINGS* aSetti
         activeCuLayerCount = aActiveCopperLayersCount;
 
     int brd__thickness = aSettings ? aSettings->GetBoardThickness() : pcbIUScale.mmToIU( 1.6 );
-    int diel_thickness = brd__thickness -
-                         ( BOARD_STACKUP_ITEM::GetCopperDefaultThickness() * activeCuLayerCount );
+    int diel_thickness = brd__thickness - ( BOARD_STACKUP_ITEM::GetCopperDefaultThickness() * activeCuLayerCount );
 
     // Take in account the solder mask thickness:
     int sm_count = ( enabledLayer & LSET( { F_Mask, B_Mask } ) ).count();
@@ -838,6 +839,12 @@ void BOARD_STACKUP::FormatBoardStackup( OUTPUTFORMATTER* aFormatter, const BOARD
                            aFormatter->Quotew( layer_name ).c_str(),
                            aFormatter->Quotew( item->GetTypeName() ).c_str() );
 
+        // The reader rebuilds omitted values from a default item, so only differing ones need writing
+        BOARD_STACKUP_ITEM defaults( item->GetType() );
+
+        for( int idx = 1; idx < item->GetSublayersCount(); idx++ )
+            defaults.AddDielectricPrms( idx );
+
         // Output other parameters (in sub layer list there is at least one item)
         for( int idx = 0; idx < item->GetSublayersCount(); idx++ )
         {
@@ -861,31 +868,42 @@ void BOARD_STACKUP::FormatBoardStackup( OUTPUTFORMATTER* aFormatter, const BOARD
                 aFormatter->Print( ")" );
             }
 
-            if( item->HasMaterialValue( idx ) )
+            bool hasMaterial = item->HasMaterialValue( idx );
+
+            if( hasMaterial )
             {
                 aFormatter->Print( "(material %s)",
                                    aFormatter->Quotew( item->GetMaterial( idx ) ).c_str() );
             }
+            else if( defaults.HasMaterialValue( idx ) )
+            {
+                aFormatter->Print( "(material %s)", aFormatter->Quotew( NotSpecifiedPrm() ).c_str() );
+            }
 
-            if( item->HasEpsilonRValue() && item->HasMaterialValue( idx ) )
+            if( item->HasEpsilonRValue() && ( hasMaterial || item->GetEpsilonR( idx ) != defaults.GetEpsilonR( idx ) ) )
                 aFormatter->Print( "(epsilon_r %s)", FormatDouble2Str( item->GetEpsilonR( idx ) ).c_str() );
 
-            if( item->HasLossTangentValue() && item->HasMaterialValue( idx ) )
+            if( item->HasLossTangentValue()
+                && ( hasMaterial || item->GetLossTangent( idx ) != defaults.GetLossTangent( idx ) ) )
             {
                 aFormatter->Print( "(loss_tangent %s)",
                                    FormatDouble2Str( item->GetLossTangent( idx ) ).c_str() );
             }
 
-            if( item->HasSpecFreqValue() && item->HasMaterialValue( idx ) )
+            if( item->HasSpecFreqValue() )
             {
-                aFormatter->Print( "(spec_frequency %s)", FormatDouble2Str( item->GetSpecFreq( idx ) ).c_str() );
+                if( hasMaterial || item->GetSpecFreq( idx ) != defaults.GetSpecFreq( idx ) )
+                    aFormatter->Print( "(spec_frequency %s)", FormatDouble2Str( item->GetSpecFreq( idx ) ).c_str() );
 
-                wxString modelToken = wxT( "constant" );
+                if( hasMaterial || item->GetDielectricModel( idx ) != defaults.GetDielectricModel( idx ) )
+                {
+                    wxString modelToken = wxT( "constant" );
 
-                if( item->GetDielectricModel( idx ) == DIELECTRIC_MODEL::DJORDJEVIC_SARKAR )
-                    modelToken = wxT( "djordjevic_sarkar" );
+                    if( item->GetDielectricModel( idx ) == DIELECTRIC_MODEL::DJORDJEVIC_SARKAR )
+                        modelToken = wxT( "djordjevic_sarkar" );
 
-                aFormatter->Print( "(dielectric_model %s)", modelToken.ToStdString().c_str() );
+                    aFormatter->Print( "(dielectric_model %s)", modelToken.ToStdString().c_str() );
+                }
             }
         }
 
@@ -922,7 +940,7 @@ int BOARD_STACKUP::GetLayerDistance( PCB_LAYER_ID aFirstLayer, PCB_LAYER_ID aSec
     if( aSecondLayer != B_Cu && ( aSecondLayer < aFirstLayer || aFirstLayer == B_Cu ) )
         std::swap( aFirstLayer, aSecondLayer );
 
-    int total = 0;
+    int  total = 0;
     bool start = false;
     bool half = false;
 
@@ -944,7 +962,9 @@ int BOARD_STACKUP::GetLayerDistance( PCB_LAYER_ID aFirstLayer, PCB_LAYER_ID aSec
                 half = true;
         }
         else if( !start )
+        {
             continue;
+        }
 
         // Reached the stop copper layer?  we're done
         if( start && ( layer != UNDEFINED_LAYER && layer == aSecondLayer ) )
@@ -970,6 +990,65 @@ int BOARD_STACKUP::GetLayerDistance( PCB_LAYER_ID aFirstLayer, PCB_LAYER_ID aSec
 }
 
 
+int BOARD_STACKUP::GetDrillDepth( PCB_LAYER_ID aFirstLayer, PCB_LAYER_ID aSecondLayer ) const
+{
+    int  total = 0;
+    bool half = false;
+    bool done = false;
+
+    auto processStackupItem =
+            [&]( const BOARD_STACKUP_ITEM* item )
+            {
+                // Will be UNDEFINED_LAYER for dielectrics
+                const PCB_LAYER_ID layer = item->GetBrdLayerId();
+
+                if( layer != UNDEFINED_LAYER && !IsCopperLayer( layer ) )
+                    return;   // Silk/mask layer
+
+                if( item->GetSublayersCount() > 0 )
+                {
+                    for( int sublayer = 0; sublayer < item->GetSublayersCount(); sublayer++ )
+                    {
+                        const int subThickness = item->GetThickness( sublayer );
+                        total += half ? ( subThickness / 2 ) : subThickness;
+                    }
+                }
+                else if( IsCopperLayer( layer ) )
+                {
+                    total += BOARD_STACKUP_ITEM::GetCopperDefaultThickness();
+                }
+
+                if( half )
+                    done = true;
+                else if( layer == aSecondLayer )
+                    half = true;
+            };
+
+    if( IsCopperLayerLowerThan( aSecondLayer, aFirstLayer ) )
+    {
+        for( const BOARD_STACKUP_ITEM* item : m_list )
+        {
+            processStackupItem( item );
+
+            if( done )
+                return total;
+        }
+    }
+    else
+    {
+        for( const BOARD_STACKUP_ITEM* item : std::ranges::reverse_view( m_list ) )
+        {
+            processStackupItem( item );
+
+            if( done )
+                return total;
+        }
+    }
+
+    return total;
+}
+
+
 bool IsPrmSpecified( const wxString& aPrmValue )
 {
     // return true if the param value is specified:
@@ -977,7 +1056,9 @@ bool IsPrmSpecified( const wxString& aPrmValue )
     if( !aPrmValue.IsEmpty()
         && ( aPrmValue.CmpNoCase( NotSpecifiedPrm() ) != 0 )
         && aPrmValue != wxGetTranslation( NotSpecifiedPrm() ) )
+    {
         return true;
+    }
 
     return false;
 }

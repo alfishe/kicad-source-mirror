@@ -595,7 +595,7 @@ int DIALOG_CHANGE_SYMBOLS::processSymbols( SCH_COMMIT* aCommit, const std::map<S
     options.m_ResetAlternatePins = m_resetAlternatePin->IsChecked();
     options.m_ResetCustomPower = m_resetCustomPower->IsChecked();
     options.m_ResetPinMapOverrides = m_resetPinMapOverrides->IsChecked();
-    options.m_AutoplaceNewFields = frame->eeconfig()->m_AutoplaceFields.enable;
+    options.m_AutoplaceFields = frame->eeconfig()->m_AutoplaceFields.enable;
 
     SYMBOL_CHANGER changer(
             [frame]( const LIB_ID& aId )

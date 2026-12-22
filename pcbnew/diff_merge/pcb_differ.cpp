@@ -30,6 +30,7 @@
 #include <project/project_file.h>
 #include <project/net_settings.h>
 #include <netclass.h>
+#include <richio.h>
 #include <wildcards_and_files_ext.h>
 
 #include <wx/file.h>
@@ -47,6 +48,7 @@
 #include <properties/property_mgr.h>
 
 #include <algorithm>
+#include <set>
 
 
 namespace KICAD_DIFF
@@ -108,6 +110,18 @@ wxString PCB_DIFFER::itemTypeName( const BOARD_ITEM* aItem )
         return field->GetName();
 
     return aItem->GetClass();
+}
+
+
+wxString PCB_DIFFER::itemTypeLabel( const BOARD_ITEM* aItem )
+{
+    if( !aItem )
+        return wxEmptyString;
+
+    if( const PCB_FIELD* field = dynamic_cast<const PCB_FIELD*>( aItem ) )
+        return field->GetName();
+
+    return aItem->GetFriendlyName();
 }
 
 
@@ -298,7 +312,8 @@ std::vector<PROPERTY_DELTA> PCB_DIFFER::diffProperties( const BOARD_ITEM* aBefor
 }
 
 
-std::vector<ITEM_CHANGE> PCB_DIFFER::diffFootprintChildren( const FOOTPRINT* aBefore, const FOOTPRINT* aAfter ) const
+std::vector<ITEM_CHANGE> PCB_DIFFER::diffFootprintChildren( const FOOTPRINT* aBefore, const FOOTPRINT* aAfter,
+                                                        PROGRESS_SPAN& aSpan ) const
 {
     std::vector<ITEM_CHANGE> children;
 
@@ -314,6 +329,8 @@ std::vector<ITEM_CHANGE> PCB_DIFFER::diffFootprintChildren( const FOOTPRINT* aBe
 
     auto childDescriptor = [&]( const FOOTPRINT* aFp, const BOARD_ITEM* aChild ) -> ITEM_DESCRIPTOR
     {
+        aSpan.Tick();
+
         ITEM_DESCRIPTOR d = makeDescriptor( aChild );
         d.id = KIID_PATH();
         d.id.push_back( aFp->m_Uuid );
@@ -358,13 +375,15 @@ std::vector<ITEM_CHANGE> PCB_DIFFER::diffFootprintChildren( const FOOTPRINT* aBe
     collect( aAfter, afterDesc, afterMap );
 
     IDENTITY_RECONCILER reconciler( m_options.identity );
-    RECONCILIATION      recon = reconciler.Reconcile( beforeDesc, afterDesc );
+    RECONCILIATION      recon = reconciler.Reconcile( beforeDesc, afterDesc, aSpan.Ticker() );
 
     // Matched pairs: compute property deltas. Items count as "changed" if any
     // property surfaced a delta OR if their semantic operator== rejects equality
     // (which covers fields that aren't exposed through PROPERTY_MANAGER).
     for( const auto& [idA, idB] : recon.aToB )
     {
+        aSpan.Tick();
+
         auto              itA = beforeMap.find( idA );
         auto              itB = afterMap.find( idB );
         const BOARD_ITEM* a = itA == beforeMap.end() ? nullptr : itA->second;
@@ -384,6 +403,7 @@ std::vector<ITEM_CHANGE> PCB_DIFFER::diffFootprintChildren( const FOOTPRINT* aBe
         ITEM_CHANGE c;
         c.id = idA;
         c.typeName = itemTypeName( a );
+        c.typeLabel = itemTypeLabel( a );
         c.kind = CHANGE_KIND::MODIFIED;
         c.bbox = b->GetBoundingBox();
         c.refdes = itemRefdes( b );
@@ -398,6 +418,8 @@ std::vector<ITEM_CHANGE> PCB_DIFFER::diffFootprintChildren( const FOOTPRINT* aBe
 
     for( const KIID_PATH& idA : recon.aOnly )
     {
+        aSpan.Tick();
+
         auto it = beforeMap.find( idA );
 
         if( it == beforeMap.end() || !it->second )
@@ -411,6 +433,7 @@ std::vector<ITEM_CHANGE> PCB_DIFFER::diffFootprintChildren( const FOOTPRINT* aBe
         ITEM_CHANGE       c;
         c.id = idA;
         c.typeName = itemTypeName( a );
+        c.typeLabel = itemTypeLabel( a );
         c.kind = CHANGE_KIND::REMOVED;
         c.bbox = a->GetBoundingBox();
         c.refdes = itemRefdes( a );
@@ -420,6 +443,8 @@ std::vector<ITEM_CHANGE> PCB_DIFFER::diffFootprintChildren( const FOOTPRINT* aBe
 
     for( const KIID_PATH& idB : recon.bOnly )
     {
+        aSpan.Tick();
+
         auto it = afterMap.find( idB );
 
         if( it == afterMap.end() || !it->second )
@@ -433,6 +458,7 @@ std::vector<ITEM_CHANGE> PCB_DIFFER::diffFootprintChildren( const FOOTPRINT* aBe
         ITEM_CHANGE       c;
         c.id = idB;
         c.typeName = itemTypeName( b );
+        c.typeLabel = itemTypeLabel( b );
         c.kind = CHANGE_KIND::ADDED;
         c.bbox = b->GetBoundingBox();
         c.refdes = itemRefdes( b );
@@ -484,8 +510,12 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
     beforeDesc.reserve( beforeSet.size() );
     afterDesc.reserve( afterSet.size() );
 
+    PROGRESS_SPAN describing( m_options, 0.0, 0.1, beforeSet.size() + afterSet.size() );
+
     for( const BOARD_ITEM* item : beforeSet )
     {
+        describing.Step();
+
         if( !item )
             continue;
 
@@ -495,6 +525,8 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
 
     for( const BOARD_ITEM* item : afterSet )
     {
+        describing.Step();
+
         if( !item )
             continue;
 
@@ -503,13 +535,16 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
     }
 
     if( m_options.progress )
-        m_options.progress( 0.2 );
+        m_options.progress( 0.1 );
 
     IDENTITY_RECONCILER reconciler( m_options.identity );
-    RECONCILIATION      recon = reconciler.Reconcile( beforeDesc, afterDesc );
+    RECONCILIATION      recon = reconciler.Reconcile( beforeDesc, afterDesc, describing.Ticker() );
 
     if( m_options.progress )
-        m_options.progress( 0.5 );
+        m_options.progress( 0.15 );
+
+    // Nearly all of a large board's diff time is spent in the three item loops below
+    PROGRESS_SPAN comparing( m_options, 0.15, 1.0, recon.aToB.size() + recon.aOnly.size() + recon.bOnly.size() );
 
     // Duplicate-UUID records (within either side).
     for( const KIID_PATH& dup : recon.duplicatesA )
@@ -517,6 +552,7 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
         ITEM_CHANGE c;
         c.id = dup;
         c.typeName = wxS( "BOARD_ITEM" );
+        c.typeLabel = _( "Item" );
         c.kind = CHANGE_KIND::DUPLICATE_UUID;
         result.changes.push_back( std::move( c ) );
     }
@@ -536,6 +572,7 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
         ITEM_CHANGE c;
         c.id = dup;
         c.typeName = wxS( "BOARD_ITEM" );
+        c.typeLabel = _( "Item" );
         c.kind = CHANGE_KIND::DUPLICATE_UUID;
         result.changes.push_back( std::move( c ) );
     }
@@ -543,6 +580,8 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
     // Matched pairs.
     for( const auto& [idA, idB] : recon.aToB )
     {
+        comparing.Step();
+
         const KIID&       uuidA = idA.back();
         const KIID&       uuidB = idB.back();
         auto              itA = beforeMap.find( uuidA );
@@ -566,7 +605,7 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
         if( auto fpA = dynamic_cast<const FOOTPRINT*>( a ) )
         {
             if( auto fpB = dynamic_cast<const FOOTPRINT*>( b ) )
-                childChanges = diffFootprintChildren( fpA, fpB );
+                childChanges = diffFootprintChildren( fpA, fpB, comparing );
         }
 
         if( propDeltas.empty() && childChanges.empty() )
@@ -575,6 +614,7 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
         ITEM_CHANGE c;
         c.id = idA;
         c.typeName = itemTypeName( a );
+        c.typeLabel = itemTypeLabel( a );
         c.kind = CHANGE_KIND::MODIFIED;
         c.bbox = b->GetBoundingBox();
         c.refdes = itemRefdes( b );
@@ -605,6 +645,8 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
     // Items present only in ancestor: REMOVED.
     for( const KIID_PATH& idA : recon.aOnly )
     {
+        comparing.Step();
+
         auto it = beforeMap.find( idA.back() );
 
         if( it == beforeMap.end() || !it->second )
@@ -618,6 +660,7 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
         ITEM_CHANGE c;
         c.id = idA;
         c.typeName = itemTypeName( a );
+        c.typeLabel = itemTypeLabel( a );
         c.kind = CHANGE_KIND::REMOVED;
         c.bbox = a->GetBoundingBox();
         c.refdes = itemRefdes( a );
@@ -631,7 +674,7 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
             FOOTPRINT                empty( nullptr );
             // diffFootprintChildren needs two footprints; producing an empty
             // "after" gives us a REMOVED record per child.
-            c.children = diffFootprintChildren( fp, &empty );
+            c.children = diffFootprintChildren( fp, &empty, comparing );
         }
 
         result.changes.push_back( std::move( c ) );
@@ -640,6 +683,8 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
     // Items present only in after: ADDED.
     for( const KIID_PATH& idB : recon.bOnly )
     {
+        comparing.Step();
+
         auto it = afterMap.find( idB.back() );
 
         if( it == afterMap.end() || !it->second )
@@ -653,6 +698,7 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
         ITEM_CHANGE c;
         c.id = idB;
         c.typeName = itemTypeName( b );
+        c.typeLabel = itemTypeLabel( b );
         c.kind = CHANGE_KIND::ADDED;
         c.bbox = b->GetBoundingBox();
         c.refdes = itemRefdes( b );
@@ -661,7 +707,7 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
         if( auto fp = dynamic_cast<const FOOTPRINT*>( b ) )
         {
             FOOTPRINT empty( nullptr );
-            c.children = diffFootprintChildren( &empty, fp );
+            c.children = diffFootprintChildren( &empty, fp, comparing );
         }
 
         result.changes.push_back( std::move( c ) );
@@ -677,6 +723,7 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
     std::vector<PROPERTY_DELTA> docDeltas;
 
     AppendPaperDeltas( docDeltas, m_before->GetPageSettings(), m_after->GetPageSettings() );
+    AppendTitleBlockDeltas( docDeltas, m_before->GetTitleBlock(), m_after->GetTitleBlock() );
 
     const BOARD_DESIGN_SETTINGS& beforeDS = m_before->GetDesignSettings();
     const BOARD_DESIGN_SETTINGS& afterDS = m_after->GetDesignSettings();
@@ -692,6 +739,87 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
         d.after = DIFF_VALUE::FromInt( afterThickness );
         docDeltas.push_back( std::move( d ) );
     }
+
+    auto summarizePlotOptions = []( const PCB_PLOT_PARAMS& aParams ) -> std::string
+    {
+        STRING_FORMATTER formatter;
+        aParams.Format( &formatter );
+        return wxString::Format( wxS( "hash %zx" ), std::hash<std::string>{}( formatter.GetString() ) )
+                .ToStdString();
+    };
+
+    const std::string beforePlot = summarizePlotOptions( m_before->GetPlotOptions() );
+    const std::string afterPlot = summarizePlotOptions( m_after->GetPlotOptions() );
+
+    if( beforePlot != afterPlot )
+    {
+        PROPERTY_DELTA d;
+        d.name = DOC_PROP_PLOT_OPTIONS;
+        d.before = DIFF_VALUE::FromString( beforePlot );
+        d.after = DIFF_VALUE::FromString( afterPlot );
+        docDeltas.push_back( std::move( d ) );
+    }
+
+    if( m_before->LegacyTeardrops() != m_after->LegacyTeardrops() )
+    {
+        PROPERTY_DELTA d;
+        d.name = DOC_PROP_LEGACY_TEARDROPS;
+        d.before = DIFF_VALUE::FromBool( m_before->LegacyTeardrops() );
+        d.after = DIFF_VALUE::FromBool( m_after->LegacyTeardrops() );
+        docDeltas.push_back( std::move( d ) );
+    }
+
+    // Board properties and variants get one property each, so edits to different entries merge cleanly
+    auto appendKeyedDeltas =
+            [&]( const wxString& aPrefix, const std::map<wxString, wxString>& aBefore,
+                 const std::map<wxString, wxString>& aAfter )
+            {
+                std::set<wxString> names;
+
+                for( const auto& [name, value] : aBefore )
+                    names.insert( name );
+
+                for( const auto& [name, value] : aAfter )
+                    names.insert( name );
+
+                auto render = []( const std::map<wxString, wxString>& aMap, const wxString& aName )
+                {
+                    auto it = aMap.find( aName );
+
+                    if( it == aMap.end() )
+                        return wxString( wxS( "(none)" ) );
+
+                    return wxS( "\"" ) + it->second + wxS( "\"" );
+                };
+
+                for( const wxString& name : names )
+                {
+                    const wxString before = render( aBefore, name );
+                    const wxString after = render( aAfter, name );
+
+                    if( before != after )
+                    {
+                        PROPERTY_DELTA d;
+                        d.name = aPrefix + name;
+                        d.before = DIFF_VALUE::FromString( before );
+                        d.after = DIFF_VALUE::FromString( after );
+                        docDeltas.push_back( std::move( d ) );
+                    }
+                }
+            };
+
+    auto boardVariants = []( const BOARD* aBoard )
+    {
+        std::map<wxString, wxString> variants;
+
+        for( const wxString& name : aBoard->GetVariantNames() )
+            variants[name] = aBoard->GetVariantDescription( name );
+
+        return variants;
+    };
+
+    appendKeyedDeltas( DOC_PROP_BOARD_PROPERTY, m_before->GetProperties(), m_after->GetProperties() );
+    appendKeyedDeltas( DOC_PROP_VARIANT, boardVariants( m_before ), boardVariants( m_after ) );
 
     // Stackup is structural (layer count, dielectric materials, copper
     // weights) so a per-field walk would explode the change list. Detect
@@ -1010,11 +1138,52 @@ DOCUMENT_DIFF PCB_DIFFER::Diff()
         docDeltas.push_back( std::move( d ) );
     }
 
+    // One property per embedded file, so files added on different sides merge cleanly
+    const EMBEDDED_FILES* beforeFiles = m_before->GetEmbeddedFiles();
+    const EMBEDDED_FILES* afterFiles = m_after->GetEmbeddedFiles();
+    std::set<wxString>    fileNames;
+
+    for( const auto& [name, file] : beforeFiles->EmbeddedFileMap() )
+        fileNames.insert( name );
+
+    for( const auto& [name, file] : afterFiles->EmbeddedFileMap() )
+        fileNames.insert( name );
+
+    auto fileHash = []( const EMBEDDED_FILES::EMBEDDED_FILE* aFile ) -> wxString
+    {
+        return aFile ? wxString::FromUTF8( aFile->data_hash ) : wxString( wxS( "(none)" ) );
+    };
+
+    for( const wxString& name : fileNames )
+    {
+        const wxString beforeHash = fileHash( beforeFiles->GetEmbeddedFile( name ) );
+        const wxString afterHash = fileHash( afterFiles->GetEmbeddedFile( name ) );
+
+        if( beforeHash != afterHash )
+        {
+            PROPERTY_DELTA d;
+            d.name = DOC_PROP_EMBEDDED_FILE + name;
+            d.before = DIFF_VALUE::FromString( beforeHash );
+            d.after = DIFF_VALUE::FromString( afterHash );
+            docDeltas.push_back( std::move( d ) );
+        }
+    }
+
+    if( beforeFiles->GetAreFontsEmbedded() != afterFiles->GetAreFontsEmbedded() )
+    {
+        PROPERTY_DELTA d;
+        d.name = DOC_PROP_EMBED_FONTS;
+        d.before = DIFF_VALUE::FromBool( beforeFiles->GetAreFontsEmbedded() );
+        d.after = DIFF_VALUE::FromBool( afterFiles->GetAreFontsEmbedded() );
+        docDeltas.push_back( std::move( d ) );
+    }
+
     if( !docDeltas.empty() )
     {
         ITEM_CHANGE c;
         c.id = KIID_PATH(); // empty path = document-scope sentinel
         c.typeName = wxS( "BOARD" );
+        c.typeLabel = _( "Board" );
         c.kind = CHANGE_KIND::MODIFIED;
         c.bbox = BOX2I(); // document-scoped, no spatial location
         c.properties = std::move( docDeltas );

@@ -135,7 +135,8 @@ enum class SNAP_ID_KIND
     COPY_GAP_X,
     COPY_GAP_Y,
     GRID_X,
-    GRID_Y
+    GRID_Y,
+    ANGLE_GRID
 };
 
 
@@ -281,6 +282,11 @@ public:
     void SetFeasibilityCallback( FEASIBILITY_CALLBACK aCallback );
     void SetTraceCallback( TRACE_CALLBACK aCallback );
     void SetClock( CLOCK_CALLBACK aClock );
+
+    /**
+     * Set the time after which Resolve() stops trialling optional candidates and reports
+     * BUDGET_EXHAUSTED.  A grid candidate on each axis is still trialled after the deadline.
+     */
     void SetDeadline( CLOCK::duration aDeadline );
 
     SNAP_RESULT Resolve( const SNAP_SOURCE_CONTEXT& aContext ) const;

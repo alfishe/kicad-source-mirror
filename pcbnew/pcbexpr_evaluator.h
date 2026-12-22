@@ -71,15 +71,20 @@ public:
     virtual std::unique_ptr<LIBEVAL::VAR_REF> CreateVarRef( const wxString& aVar,
                                                             const wxString& aField ) override;
     virtual LIBEVAL::FUNC_CALL_REF CreateFuncCall( const wxString& aName ) override;
+    virtual std::optional<size_t>             GetFuncArgCount( const wxString& aName ) const override;
 
     bool HasGeometryDependentFunctions() const { return m_hasGeometryDependentFunctions; }
+    bool ReadsItemGeometry() const { return m_readsItemGeometry; }
     bool RequiresPairItems() const { return m_requiresPairItems; }
     bool ReferencesItemB() const { return m_referencesItemB; }
+    bool DependsOnlyOnNets() const { return !m_readsNonNetData; }
 
 private:
     bool m_hasGeometryDependentFunctions = false;
+    bool m_readsItemGeometry = false;
     bool m_requiresPairItems = false;
     bool m_referencesItemB = false;
+    bool m_readsNonNetData = false;
 };
 
 
@@ -260,12 +265,24 @@ public:
         return m_funcSigs;
     }
 
+    std::optional<size_t> GetArgCount( const wxString& aName ) const
+    {
+        auto it = m_funcArgCounts.find( aName );
+
+        if( it == m_funcArgCounts.end() )
+            return std::nullopt;
+
+        return it->second;
+    }
+
     void RegisterFunc( const wxString& funcSignature, LIBEVAL::FUNC_CALL_REF funcPtr,
                        bool aIsGeometryDependent = false )
     {
         wxString funcName = funcSignature.BeforeFirst( '(' );
         wxString lower = funcName.Lower();
+        wxString params = funcSignature.AfterFirst( '(' ).BeforeFirst( ')' );
         m_funcs[std::string( lower )] = std::move( funcPtr );
+        m_funcArgCounts[lower] = params.IsEmpty() ? 0 : 1 + params.Freq( ',' );
         m_funcSigs.Add( funcSignature );
 
         if( aIsGeometryDependent )
@@ -276,6 +293,7 @@ public:
 
 private:
     std::map<wxString, LIBEVAL::FUNC_CALL_REF> m_funcs;
+    std::map<wxString, size_t>                 m_funcArgCounts;
     std::set<wxString>                         m_geometryDependentFuncs;
 
     wxArrayString m_funcSigs;
@@ -285,12 +303,22 @@ private:
 class PCBEXPR_UNIT_RESOLVER : public LIBEVAL::UNIT_RESOLVER
 {
 public:
+    PCBEXPR_UNIT_RESOLVER( bool aImpliedDegrees = false ) :
+            m_impliedDegrees( aImpliedDegrees )
+    { }
+
     const std::vector<wxString>& GetSupportedUnits() const override;
     const std::vector<EDA_UNITS>& GetSupportedUnitsTypes() const override;
 
     wxString GetSupportedUnitsMessage() const override;
 
     double Convert( const wxString& aString, int unitId ) const override;
+
+private:
+    // This little hack is required because the first several versions which supported
+    // track angle constraints required their values to be specified with no units --
+    // though they were interpreted as degrees.
+    bool m_impliedDegrees;
 };
 
 
@@ -333,9 +361,9 @@ public:
     const LIBEVAL::ERROR_STATUS& GetError() const { return m_errorStatus; }
 
 private:
-    int  m_result;
-    double    m_resultAsDouble;
-    EDA_UNITS m_units;
+    int                   m_result;
+    double                m_resultAsDouble;
+    EDA_UNITS             m_units;
 
     PCBEXPR_COMPILER      m_compiler;
     PCBEXPR_UCODE         m_ucode;

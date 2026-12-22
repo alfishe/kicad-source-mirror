@@ -56,18 +56,20 @@ GRID_CELL_URL_EDITOR_CONTEXT MakeGridCellUrlEditorContext( const std::vector<EMB
 
     for( EMBEDDED_FILES* files : aEmbedTargets )
     {
-        if( !files || !filesSeen.insert( files ).second )
-            continue;
-
-        context.m_embedTargets.push_back( files );
-        context.m_filesStack.push_back( files );
+        if( files && filesSeen.insert( files ).second )
+            context.m_embedTargets.push_back( files );
     }
 
+    // A selected parent can also appear on a child's lookup stack. Keep it as
+    // an embed target and give the directly selected files lookup precedence.
     for( EMBEDDED_FILES* files : aAdditionalLookupFiles )
     {
         if( files && filesSeen.insert( files ).second )
             context.m_filesStack.push_back( files );
     }
+
+    context.m_filesStack.insert( context.m_filesStack.end(), context.m_embedTargets.begin(),
+                                 context.m_embedTargets.end() );
 
     return context;
 }
@@ -574,7 +576,7 @@ class TEXT_BUTTON_RUN_FUNCTION final : public wxComboCtrl
 {
 public:
     TEXT_BUTTON_RUN_FUNCTION( wxWindow* aParent, DIALOG_SHIM* aParentDlg, std::function<void( int, int )>& aFunction,
-                              int& aRow, int& aCol ) :
+                              int& aRow, int& aCol, BITMAPS aButtonBitmap ) :
             wxComboCtrl( aParent, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize( 0, 0 ),
                          wxTE_PROCESS_ENTER | wxBORDER_NONE ),
             m_dlg( aParentDlg ),
@@ -582,7 +584,7 @@ public:
             m_row( aRow ),
             m_col( aCol )
     {
-        SetButtonBitmaps( KiBitmapBundle( BITMAPS::small_refresh ) );
+        SetButtonBitmaps( KiBitmapBundle( aButtonBitmap ) );
 
         // win32 fix, avoids drawing the "native dropdown caret"
         Customize( wxCC_IFLAG_HAS_NONSTANDARD_BUTTON );
@@ -602,7 +604,7 @@ protected:
 
 void GRID_CELL_RUN_FUNCTION_EDITOR::Create( wxWindow* aParent, wxWindowID aId, wxEvtHandler* aEventHandler )
 {
-    m_control = new TEXT_BUTTON_RUN_FUNCTION( aParent, m_dlg, m_function, m_row, m_col );
+    m_control = new TEXT_BUTTON_RUN_FUNCTION( aParent, m_dlg, m_function, m_row, m_col, m_buttonBitmap );
     WX_GRID::CellEditorSetMargins( Combo() );
 
 #if wxUSE_VALIDATORS

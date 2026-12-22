@@ -26,6 +26,7 @@
 #include <numbers>
 
 #include <advanced_config.h>
+#include <eda_item.h>
 #include <trace_helpers.h>
 #include <wx/log.h>
 #include <gal/graphics_abstraction_layer.h>
@@ -112,6 +113,23 @@ GRID_HELPER::~GRID_HELPER()
 
     if( m_anchorDebug )
         view.Remove( m_anchorDebug.get() );
+}
+
+
+void GRID_HELPER::addAnchor( const VECTOR2I& aPos, int aFlags, std::vector<EDA_ITEM*> aItems, int aPointTypes )
+{
+    if( ( aFlags & m_maskTypes ) != aFlags )
+        return;
+
+    std::vector<SNAP_TARGET_ID> targets;
+
+    for( const EDA_ITEM* item : aItems )
+    {
+        if( item )
+            targets.push_back( SnapTargetId( item->m_Uuid ) );
+    }
+
+    addAnchor( aPos, aFlags, std::move( aItems ), std::move( targets ), aPointTypes );
 }
 
 
@@ -242,7 +260,8 @@ void GRID_HELPER::setLayoutReference( const VECTOR2I& aPoint, const std::optiona
 
 
 std::optional<VECTOR2I> GRID_HELPER::SnapToConstructionLines( const VECTOR2I& aPoint, const VECTOR2I& aNearestGrid,
-                                                              const VECTOR2D& aGrid, double aSnapRange ) const
+                                                              const VECTOR2D& aGrid, double aSnapRange,
+                                                              double aReleaseRange ) const
 {
     const SNAP_LINE_MANAGER& snapLineManager = m_snapManager.GetSnapLineManager();
     const OPT_VECTOR2I&      snapOrigin = snapLineManager.GetSnapLineOrigin();
@@ -298,7 +317,7 @@ std::optional<VECTOR2I> GRID_HELPER::SnapToConstructionLines( const VECTOR2I& aP
 
         if( activeDirection && *activeDirection == static_cast<int>( ii ) )
         {
-            snapThreshold *= 1.5;
+            snapThreshold = aReleaseRange;
             wxLogTrace( traceSnap, "    Direction %zu: ACTIVE, increased snapThreshold=%.1f", ii, snapThreshold );
         }
 
@@ -477,7 +496,7 @@ GRID_HELPER_GRIDS GRID_HELPER::GetSelectionGrid( const SELECTION& aSelection ) c
     {
         GRID_HELPER_GRIDS itemGrid = GetItemGrid( item );
 
-        if( GetGridSize( itemGrid ) > GetGridSize( grid ) )
+        if( GetGridSize( itemGrid ).SquaredEuclideanNorm() > GetGridSize( grid ).SquaredEuclideanNorm() )
             grid = itemGrid;
     }
 
@@ -598,12 +617,31 @@ GRID_HELPER::SNAP_RANGES GRID_HELPER::computeSnapRanges( bool aClampToVisibleGri
 }
 
 
+void GRID_HELPER::SetAngleRestriction( std::optional<VECTOR2I> aOrigin, double aStepDegrees )
+{
+    // A branch id counts steps around its origin, so it names a different ray after either changes
+    if( aOrigin != m_angleOrigin || aStepDegrees != m_angleStepDegrees )
+    {
+        m_retainedAngleBranch.reset();
+        std::erase_if( m_stickySnapIds,
+                       []( const SNAP_STABLE_ID& aId )
+                       {
+                           return aId.kind == SNAP_ID_KIND::ANGLE_BRANCH;
+                       } );
+    }
+
+    m_angleOrigin = aOrigin;
+    m_angleStepDegrees = aStepDegrees;
+}
+
+
 void GRID_HELPER::emitAngleBranchCandidates( std::vector<SNAP_CANDIDATE>& aCandidates, const VECTOR2I& aOrigin,
-                                             double aSnapScale ) const
+                                             double aSnapScale, std::optional<GRID_HELPER_GRIDS> aGrid ) const
 {
     if( !m_angleOrigin || m_angleStepDegrees <= 0.0 || aOrigin == *m_angleOrigin )
         return;
 
+    VECTOR2D branchOrigin( *m_angleOrigin );
     VECTOR2D delta( aOrigin - *m_angleOrigin );
     double   step = m_angleStepDegrees * std::numbers::pi / 180.0;
     double   rawAngle = std::atan2( delta.y, delta.x );
@@ -617,6 +655,40 @@ void GRID_HELPER::emitAngleBranchCandidates( std::vector<SNAP_CANDIDATE>& aCandi
         aCandidates.push_back( SNAP_CANDIDATE::Line( { SNAP_ID_KIND::ANGLE_BRANCH, {}, 0, branch },
                                                      SNAP_PRIORITY_TIER::ANGLE, SNAP_CANDIDATE_SUBTYPE::ANGLE_BRANCH,
                                                      *m_angleOrigin, direction, residual ) );
+
+        if( !aGrid )
+            continue;
+
+        // The cursor's own grid lines cross a diagonal branch away from the cursor, so grid its
+        // projection onto the branch instead
+        VECTOR2D projection = branchOrigin + direction * delta.Dot( direction );
+        VECTOR2I gridPoint = Align( KiROUND( projection ), *aGrid );
+        VECTOR2D crossing = projection;
+        double   bestDistance = std::numeric_limits<double>::infinity();
+
+        for( bool gridX : { true, false } )
+        {
+            double component = gridX ? direction.x : direction.y;
+
+            // A branch parallel to a grid line never crosses it
+            if( std::abs( component ) < 1e-9 )
+                continue;
+
+            double   gridOffset = gridX ? gridPoint.x - branchOrigin.x : gridPoint.y - branchOrigin.y;
+            VECTOR2D candidate = branchOrigin + direction * ( gridOffset / component );
+            double   distance = ( candidate - projection ).SquaredEuclideanNorm();
+
+            if( distance < bestDistance )
+            {
+                bestDistance = distance;
+                crossing = candidate;
+            }
+        }
+
+        double gridResidual = ( crossing - VECTOR2D( aOrigin ) ).EuclideanNorm() / aSnapScale;
+        aCandidates.push_back( SNAP_CANDIDATE::Point( { SNAP_ID_KIND::ANGLE_GRID, {}, 0, branch },
+                                                      SNAP_PRIORITY_TIER::GRID, SNAP_CANDIDATE_SUBTYPE::GRID_AXIS,
+                                                      KiROUND( crossing ), gridResidual ) );
     }
 }
 

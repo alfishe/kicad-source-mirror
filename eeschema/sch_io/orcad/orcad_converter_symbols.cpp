@@ -83,7 +83,7 @@ static std::string normalizedPath( std::string aPath )
 static LIB_ID libIdFor( const std::string& aLibName )
 {
     return LIB_ID( wxString::FromUTF8( ORCAD_CONVERTER::LIB_NICK ),
-                   LIB_ID::FixIllegalChars( FromOrcadString( aLibName ), false ).wx_str() );
+                   LIB_ID::FixIllegalLibItemChars( FromOrcadString( aLibName ) ).wx_str() );
 }
 
 
@@ -162,7 +162,8 @@ int OrcadDisplayFontId( const ORCAD_DISPLAY_PROP& aProp )
 }
 
 
-wxString OrcadPinNameMarkup( const wxString& aName )
+// Names opening with a backslash put the marker before each overbarred character
+static wxString orcadPrefixPinNameMarkup( const wxString& aName )
 {
     wxString result;
     wxString overbar;
@@ -198,6 +199,63 @@ wxString OrcadPinNameMarkup( const wxString& aName )
         marked = false;
     }
 
+    flushOverbar();
+    return result;
+}
+
+
+wxString OrcadPinNameMarkup( const wxString& aName )
+{
+    if( aName.StartsWith( wxS( "\\" ) ) )
+        return orcadPrefixPinNameMarkup( aName );
+
+    wxString result;
+    wxString overbar;
+    wxUniChar pending = 0;
+
+    auto flushOverbar = [&]()
+    {
+        if( !overbar.IsEmpty() )
+        {
+            result += wxS( "~{" ) + overbar + wxS( "}" );
+            overbar.clear();
+        }
+    };
+
+    auto commitPending = [&]()
+    {
+        if( pending )
+        {
+            flushOverbar();
+            result += pending;
+            pending = 0;
+        }
+    };
+
+    // Otherwise the marker follows each overbarred character
+    for( wxUniChar character : aName )
+    {
+        if( character == '\\' && pending )
+        {
+            overbar += pending;
+            pending = 0;
+            continue;
+        }
+
+        commitPending();
+
+        if( character == '\\' || character == ' ' || character == '\t' || character == '\r' || character == '\n' )
+        {
+            flushOverbar();
+            result += character;
+        }
+        else
+        {
+            pending = character;
+        }
+    }
+
+    commitPending();
     flushOverbar();
     return result;
 }
@@ -2047,9 +2105,8 @@ LIB_SYMBOL* ORCAD_CONVERTER::kicadSymbolFor( const std::string& aLibName )
     if( entry.kicadSymbol )
         return entry.kicadSymbol.get();
 
-    // OrCAD cache names can contain LIB_ID-illegal chars (e.g. backslashes from
-    // library path prefixes).
-    wxString name = LIB_ID::FixIllegalChars( FromOrcadString( entry.name ), false ).wx_str();
+    // OrCAD cache names can contain LIB_ID-illegal chars (e.g. backslashes from library path prefixes).
+    wxString name = LIB_ID::FixIllegalLibItemChars( FromOrcadString( entry.name ) ).wx_str();
 
     std::unique_ptr<LIB_SYMBOL> symbol = std::make_unique<LIB_SYMBOL>( name );
     symbol->SetLibId( libIdFor( entry.name ) );

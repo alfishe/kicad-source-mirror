@@ -31,7 +31,7 @@
 #include <lset.h>
 #include <api/common/types/base_types.pb.h>
 #include <api/common/types/embedded_files.pb.h>
-#include <api/common/commands/cross_probe_commands.pb.h>
+#include <api/internal/cross_probe_commands.pb.h>
 #include <api/board/board_types.pb.h>
 
 class BOARD;
@@ -42,6 +42,12 @@ class TEARDROP_PARAMETERS;
 std::unique_ptr<BOARD_ITEM> CreateItemForType( KICAD_T aType, BOARD_ITEM_CONTAINER* aContainer );
 
 std::unique_ptr<BOARD_ITEM> CreateGeneratorForType( const wxString& aGeneratorType, BOARD_ITEM_CONTAINER* aContainer );
+
+/**
+ * @return the concrete dimension type a Dimension message describes, or PCB_DIMENSION_T if it
+ *         sets no style.
+ */
+KICAD_T DimensionTypeFromProto( const kiapi::board::types::Dimension& aDimension );
 
 namespace kiapi::board
 {
@@ -77,7 +83,7 @@ bool UnpackEmbeddedFiles( EMBEDDED_FILES& aOutput, const kiapi::common::types::E
  */
 std::vector<BOARD_ITEM*> FindItemsFromSyncSelection(
         const BOARD* aBoard,
-        const google::protobuf::RepeatedPtrField<kiapi::common::commands::SelectionSpec>& aItems );
+        const google::protobuf::RepeatedPtrField<kiapi::internal::SelectionSpec>& aItems );
 
 }   // namespace kiapi::board
 

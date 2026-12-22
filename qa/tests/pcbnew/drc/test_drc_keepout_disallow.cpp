@@ -68,13 +68,12 @@ BOOST_FIXTURE_TEST_CASE( DRCKeepoutDisallowViasAndTracks, DRC_KEEPOUT_TEST_FIXTU
                     violations.push_back( *aItem );
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
     int trackViolations = 0;
     int viaViolations = 0;
 
-    std::map<KIID, EDA_ITEM*> itemMap;
-    m_board->FillItemMap( itemMap );
+    BOARD_RC_ITEM_RESOLVER resolver( *m_board );
 
     for( const DRC_ITEM& item : violations )
     {
@@ -83,12 +82,12 @@ BOOST_FIXTURE_TEST_CASE( DRCKeepoutDisallowViasAndTracks, DRC_KEEPOUT_TEST_FIXTU
         if( id == niluuid )
             continue;
 
-        auto it = itemMap.find( id );
+        const EDA_ITEM* resolved = resolver.ResolveItemById( id );
 
-        if( it == itemMap.end() )
+        if( !resolved )
             continue;
 
-        switch( it->second->Type() )
+        switch( resolved->Type() )
         {
         case PCB_VIA_T:   viaViolations++;   break;
         case PCB_TRACE_T: trackViolations++; break;
@@ -98,21 +97,19 @@ BOOST_FIXTURE_TEST_CASE( DRCKeepoutDisallowViasAndTracks, DRC_KEEPOUT_TEST_FIXTU
 
     // Expect exact counts so that duplicate-marker regressions are caught.
     BOOST_CHECK_MESSAGE( viaViolations == 2,
-                        "Expected exactly 2 via keepout violations, got "
-                                << viaViolations << " (total: " << violations.size() << ")" );
+                        "Expected exactly 2 via keepout violations, got " << viaViolations
+                        << " (total: " << violations.size() << ")" );
     BOOST_CHECK_MESSAGE( trackViolations == 1,
-                        "Expected exactly 1 track keepout violation, got "
-                                << trackViolations );
+                        "Expected exactly 1 track keepout violation, got " << trackViolations );
     BOOST_CHECK_MESSAGE( violations.size() == 3,
-                        "Expected exactly 3 DRCE_ALLOWED_ITEMS violations, got "
-                                << violations.size() );
+                        "Expected exactly 3 DRCE_ALLOWED_ITEMS violations, got " << violations.size() );
 
     if( viaViolations != 2 || trackViolations != 1 || violations.size() != 3 )
     {
         UNITS_PROVIDER unitsProvider( pcbIUScale, EDA_UNITS::MM );
 
         for( const DRC_ITEM& item : violations )
-            BOOST_TEST_MESSAGE( item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, itemMap ) );
+            BOOST_TEST_MESSAGE( item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, resolver ) );
     }
 }
 
@@ -127,8 +124,7 @@ BOOST_FIXTURE_TEST_CASE( DRCKeepoutFootprintExcludesItself, DRC_KEEPOUT_TEST_FIX
 {
     KI_TEST::LoadBoard( m_settingsManager, "issue24924/keepout_self_exclude", m_board );
 
-    std::map<KIID, EDA_ITEM*> itemMap;
-    m_board->FillItemMap( itemMap );
+    BOARD_RC_ITEM_RESOLVER resolver( *m_board );
 
     int                    footprintViolations = 0;
     BOARD_DESIGN_SETTINGS& bds = m_board->GetDesignSettings();
@@ -150,13 +146,13 @@ BOOST_FIXTURE_TEST_CASE( DRCKeepoutFootprintExcludesItself, DRC_KEEPOUT_TEST_FIX
                 if( aItem->GetErrorCode() != DRCE_ALLOWED_ITEMS )
                     return;
 
-                auto it = itemMap.find( aItem->GetMainItemID() );
+                const EDA_ITEM* resolved = resolver.ResolveItemById( aItem->GetMainItemID() );
 
-                if( it != itemMap.end() && it->second->Type() == PCB_FOOTPRINT_T )
+                if( resolved && resolved->Type() == PCB_FOOTPRINT_T )
                     footprintViolations++;
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
     BOOST_CHECK_MESSAGE( footprintViolations == 0,
                          "Footprint flagged by its own keepout, got "
@@ -200,16 +196,15 @@ BOOST_FIXTURE_TEST_CASE( DRCKeepoutNoClearanceInflation, DRC_KEEPOUT_TEST_FIXTUR
                     violations.push_back( *aItem );
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
     if( !violations.empty() )
     {
         UNITS_PROVIDER            unitsProvider( pcbIUScale, EDA_UNITS::MM );
-        std::map<KIID, EDA_ITEM*> itemMap;
-        m_board->FillItemMap( itemMap );
+        BOARD_RC_ITEM_RESOLVER    resolver( *m_board );
 
         for( const DRC_ITEM& item : violations )
-            BOOST_TEST_MESSAGE( item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, itemMap ) );
+            BOOST_TEST_MESSAGE( item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, resolver ) );
     }
 
     BOOST_CHECK_MESSAGE( violations.empty(),

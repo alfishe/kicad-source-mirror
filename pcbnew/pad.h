@@ -112,12 +112,12 @@ public:
 
     bool HasHole() const override
     {
-        return GetDrillSizeX() > 0 && GetDrillSizeY() > 0;
+        return GetDrillSize().x > 0 && GetDrillSize().y > 0;
     }
 
     bool HasDrilledHole() const override
     {
-        return HasHole() && GetDrillSizeX() == GetDrillSizeY();
+        return HasHole() && GetDrillSize().x == GetDrillSize().y;
     }
 
     bool IsLocked() const override;
@@ -276,6 +276,17 @@ public:
     void     SetSize( PCB_LAYER_ID aLayer, const VECTOR2I& aSize );
     VECTOR2I GetSize( PCB_LAYER_ID aLayer ) const;
 
+    /*
+     * @param aLayer is the layer on which the test should be performed.
+     * @return true if shape is CIRCLE, or if it is OVAL and X and Y are equal.
+     */
+    bool IsRound( PCB_LAYER_ID aLayer ) const;
+
+    /*
+     * @return true if the drill shape is CIRCLE, or if it is OBLONG but X and Y are equal.
+     */
+    bool IsRoundDrill() const;
+
     // Lib-frame setters used by the parser. These store the value as-is in the
     // padstack without inverse-scaling against the parent FP transform.
     void SetLibSize( PCB_LAYER_ID aLayer, const VECTOR2I& aSize );
@@ -292,11 +303,11 @@ public:
     // in the GUI when the padstack mode is set to anything other than NORMAL, but so that the code
     // compiles, these are set up to work with the front layer (in other words, assume the mode is
     // NORMAL, where F_Cu stores the whole padstack data)
-    void SetSizeX( int aX );
-    int  GetSizeX() const;
+    void SetSizeXProp( int aX );
+    int  GetSizeXProp() const;
 
-    void SetSizeY( int aY );
-    int  GetSizeY() const;
+    void SetSizeYProp( int aY );
+    int  GetSizeYProp() const;
 
     void SetDelta( PCB_LAYER_ID aLayer, const VECTOR2I& aSize )
     {
@@ -318,10 +329,10 @@ public:
 
     void     SetDrillSize( const VECTOR2I& aSize ) { SetPrimaryDrillSize( aSize ); }
     VECTOR2I GetDrillSize() const { return GetPrimaryDrillSize(); }
-    void     SetDrillSizeX( int aX );
-    int      GetDrillSizeX() const { return GetPrimaryDrillSizeX(); }
-    void     SetDrillSizeY( int aY );
-    int      GetDrillSizeY() const { return GetPrimaryDrillSizeY(); }
+    void     SetDrillSizeXProp( int aX );
+    int      GetDrillSizeXProp() const { return GetPrimaryDrillSizeX(); }
+    void     SetDrillSizeYProp( int aY );
+    int      GetDrillSizeYProp() const { return GetPrimaryDrillSizeY(); }
 
     void     SetOffset( PCB_LAYER_ID aLayer, const VECTOR2I& aOffset );
     VECTOR2I GetOffset( PCB_LAYER_ID aLayer ) const;
@@ -378,6 +389,10 @@ public:
     }
 
     void Flip( const VECTOR2I& VECTOR2I, FLIP_DIRECTION aFlipDirection ) override;
+
+    void Mirror( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection ) override;
+
+    void Mirror( const SEG& aAxis ) override;
 
     /**
      * Flip (mirror) the primitives left to right or top to bottom, around the anchor position
@@ -497,6 +512,24 @@ public:
      */
     int GetPostMachiningKnockout( PCB_LAYER_ID aLayer ) const;
 
+    /**
+     * @see PADSTACK::MachiningKnockout
+     *
+     * A result of zero is equivalent to IsBackdrilledOrPostMachined() returning false.
+     */
+    int GetBackdrillOrPostMachiningKnockout( PCB_LAYER_ID aLayer ) const;
+
+    /**
+     * Check whether backdrilling or post-machining left no copper at all on a layer.
+     *
+     * A narrower operation only hollows the barrel and leaves an annular ring, which still
+     * conducts and whose outer edge is unmoved, so this is stricter than
+     * IsBackdrilledOrPostMachined().
+     *
+     * @param aLayer the copper layer to check
+     */
+    bool HasCopperRemoved( PCB_LAYER_ID aLayer ) const;
+
     void SetPrimaryDrillFilled( const std::optional<bool>& aFilled );
     void SetPrimaryDrillFilledFlag( bool aFilled );
     std::optional<bool> GetPrimaryDrillFilled() const { return m_padStack.Drill().is_filled; }
@@ -607,10 +640,13 @@ public:
         m_padStack.SolderPasteMarginRatio( B_Paste ) = aRatio;
     }
 
-    void SetLocalZoneConnection( ZONE_CONNECTION aType ) { m_padStack.ZoneConnection() = aType; }
-    ZONE_CONNECTION GetLocalZoneConnection() const
+    void SetLocalZoneConnection( PCB_LAYER_ID aLayer, ZONE_CONNECTION aType )
     {
-        return m_padStack.ZoneConnection().value_or( ZONE_CONNECTION::INHERITED );
+        m_padStack.ZoneConnection( aLayer ) = aType;
+    }
+    ZONE_CONNECTION GetLocalZoneConnection( PCB_LAYER_ID aLayer ) const
+    {
+        return m_padStack.ZoneConnection( aLayer ).value_or( ZONE_CONNECTION::INHERITED );
     }
 
     /**
@@ -728,59 +764,48 @@ public:
     */
     VECTOR2I GetSolderPasteMargin( PCB_LAYER_ID aLayer ) const;
 
-    ZONE_CONNECTION GetZoneConnectionOverrides( wxString* aSource = nullptr ) const;
+    ZONE_CONNECTION GetZoneConnectionOverrides( PCB_LAYER_ID aLayer, wxString* aSource = nullptr ) const;
 
     /**
      * Set the width of the thermal spokes connecting the pad to a zone.  If != 0 this will
      * override similar settings in the parent footprint and zone.
      */
-    void SetLocalThermalSpokeWidthOverride( std::optional<int> aWidth )
+    void SetLocalThermalSpokeWidthOverride( PCB_LAYER_ID aLayer, std::optional<int> aWidth )
     {
-        m_padStack.ThermalSpokeWidth() = aWidth;
+        m_padStack.ThermalSpokeWidth( aLayer ) = aWidth;
     }
-    std::optional<int> GetLocalThermalSpokeWidthOverride() const
+    std::optional<int> GetLocalThermalSpokeWidthOverride( PCB_LAYER_ID aLayer ) const
     {
-        return m_padStack.ThermalSpokeWidth();
+        return m_padStack.ThermalSpokeWidth( aLayer );
     }
 
-    int GetLocalSpokeWidthOverride( wxString* aSource = nullptr ) const;
-
+    int GetLocalSpokeWidthOverride( PCB_LAYER_ID aLayer, wxString* aSource = nullptr ) const;
     /**
      * The orientation of the thermal spokes.  45° will produce an X (the default for circular
      * pads and circular-anchored custom shaped pads), while 90° will produce a + (the default
      * for all other shapes).
      */
-    void SetThermalSpokeAngle( const EDA_ANGLE& aAngle )
+    void SetThermalSpokeAngle( PCB_LAYER_ID aLayer, const EDA_ANGLE& aAngle )
     {
-        m_padStack.SetThermalSpokeAngle( aAngle );
+        m_padStack.SetThermalSpokeAngle( aAngle, aLayer );
     }
-    EDA_ANGLE GetThermalSpokeAngle() const
+    EDA_ANGLE GetThermalSpokeAngle( PCB_LAYER_ID aLayer ) const
     {
-        return m_padStack.ThermalSpokeAngle();
-    }
-
-    // For property system
-    void SetThermalSpokeAngleDegrees( double aAngle )
-    {
-        m_padStack.SetThermalSpokeAngle( EDA_ANGLE( aAngle, DEGREES_T ) );
-    }
-    double GetThermalSpokeAngleDegrees() const
-    {
-        return m_padStack.ThermalSpokeAngle().AsDegrees();
+        return m_padStack.ThermalSpokeAngle( aLayer );
     }
 
-    void SetThermalGap( int aGap ) { m_padStack.ThermalGap() = aGap; }
-    int GetThermalGap() const { return m_padStack.ThermalGap().value_or( 0 ); }
+    void SetThermalGap( PCB_LAYER_ID aLayer, int aGap ) { m_padStack.ThermalGap( aLayer ) = aGap; }
+    int GetThermalGap(PCB_LAYER_ID aLayer ) const { return m_padStack.ThermalGap( aLayer ).value_or( 0 ); }
 
-    int GetLocalThermalGapOverride( wxString* aSource ) const;
+    int GetLocalThermalGapOverride( PCB_LAYER_ID aLayer, wxString* aSource ) const;
 
-    std::optional<int> GetLocalThermalGapOverride() const
+    std::optional<int> GetLocalThermalGapOverride( PCB_LAYER_ID aLayer ) const
     {
-        return m_padStack.ThermalGap();
+        return m_padStack.ThermalGap( aLayer );
     }
-    void SetLocalThermalGapOverride( const std::optional<int>& aOverride )
+    void SetLocalThermalGapOverride(  PCB_LAYER_ID aLayer, const std::optional<int>& aOverride )
     {
-        m_padStack.ThermalGap() = aOverride;
+        m_padStack.ThermalGap( aLayer ) = aOverride;
     }
 
     void SetRoundRectCornerRadius( PCB_LAYER_ID aLayer, double aRadius );
@@ -798,8 +823,12 @@ public:
      * Using SetPosition() directly would swap anchor (hole) positions, which leaves each pad's
      * copper shape displaced by its own offset after the swap.  This helper computes the new
      * anchor for each pad so the visible shape centers (ShapePos) are exchanged.
+     *
+     * The downside is that swapping copper shape positions is ill-defined when there is more
+     * than one (ie: for complex padstackes).  In that case we swap based on the active layer's
+     * copper shape, following the principle of least surprise.
      */
-    static void SwapShapePositions( PAD* aLhs, PAD* aRhs );
+    static void SwapShapePositions( PAD* aLhs, PAD* aRhs, PCB_LAYER_ID aActiveLayer );
 
     /**
      * Has meaning only for rounded rectangle pads.
@@ -975,6 +1004,16 @@ public:
     */
     std::vector<PCB_SHAPE*> Recombine( bool aIsDryRun, int aMaxError );
 
+    /**
+     * Split the pad into an anchor and free graphical shapes, the inverse of Recombine().
+     *
+     * Bodies other than circles and rectangles are converted to a polygon shape so they can be edited.
+     *
+     * @param aMaxError the maximum error to allow for converting arcs to polygons
+     * @return the new shapes in board coordinates, parented to the footprint and owned by the caller
+     */
+    std::vector<PCB_SHAPE*> Explode( int aMaxError );
+
     wxString GetClass() const override
     {
         return wxT( "PAD" );
@@ -1058,9 +1097,6 @@ public:
 
     void SetZoneLayerOverride( PCB_LAYER_ID aLayer, ZONE_LAYER_OVERRIDE aOverride );
 
-    void CheckPad( UNITS_PROVIDER* aUnitsProvider, bool aForPadProperties,
-                   const std::function<void( int aErrorCode, const wxString& aMsg )>& aErrorHandler ) const;
-
     BACKDRILL_MODE GetBackdrillMode() const { return m_padStack.GetBackdrillMode(); }
     void SetBackdrillMode( BACKDRILL_MODE aMode ) { m_padStack.SetBackdrillMode( aMode ); }
 
@@ -1088,11 +1124,90 @@ public:
 protected:
     virtual void swapData( BOARD_ITEM* aImage ) override;
 
+protected:
+    friend struct PAD_DESC;
+
+    //
+    // These calls are for the property system ONLY.  The inspector doesn't currently support custom
+    // values per layer, so these methods all read from F_Cu/ALL_LAYERS, and write uniformly to the
+    // padstack's complete set of extant layers.
+    //
+
+    ZONE_CONNECTION getZoneConnectionProperty() const
+    {
+        // The KiCad GUI doesn't currently support custom spoke angles per layer.
+        return m_padStack.ZoneConnection( PADSTACK::TEMP_ALL_LAYERS ).value_or( ZONE_CONNECTION::INHERITED );
+    }
+    void setZoneConnectionProperty( ZONE_CONNECTION aType )
+    {
+        // The KiCad GUI doesn't currently support custom spoke angles per layer.  Make sure they're
+        // uniform.
+        m_padStack.ForEachUniqueLayer(
+                [&]( PCB_LAYER_ID layer )
+                {
+                    m_padStack.ZoneConnection( layer ) = aType;
+                } );
+    }
+
+    std::optional<int> getLocalThermalSpokeWidthProperty() const
+    {
+        // The KiCad GUI doesn't currently support custom spoke angles per layer.
+        return GetLocalSpokeWidthOverride( PADSTACK::TEMP_ALL_LAYERS );
+    }
+    void setLocalThermalSpokeWidthProperty( std::optional<int> aWidth )
+    {
+        // The KiCad GUI doesn't currently support custom spoke angles per layer.  Make sure they're
+        // uniform.
+        m_padStack.ForEachUniqueLayer(
+                [&]( PCB_LAYER_ID layer )
+                {
+                    m_padStack.ThermalSpokeWidth( layer ) = aWidth;
+                } );
+    }
+
+    double getThermalSpokeAngleProperty() const
+    {
+        // The KiCad GUI doesn't currently support custom spoke angles per layer.
+        return m_padStack.ThermalSpokeAngle( PADSTACK::TEMP_ALL_LAYERS ).AsDegrees();
+    }
+    void setThermalSpokeAngleProperty( double aAngle )
+    {
+        // The KiCad GUI doesn't currently support custom spoke angles per layer.  Make sure they're
+        // uniform.
+        m_padStack.ForEachUniqueLayer(
+                [&]( PCB_LAYER_ID layer )
+                {
+                    m_padStack.SetThermalSpokeAngle( EDA_ANGLE( aAngle, DEGREES_T ), layer );
+                } );
+    }
+
+    std::optional<int> getLocalThermalGapProperty() const
+    {
+        // The KiCad GUI doesn't currently support custom thermal gaps per layer.
+        return m_padStack.ThermalGap( PADSTACK::TEMP_ALL_LAYERS );
+    }
+    void setLocalThermalGapProperty(  const std::optional<int>& aOverride )
+    {
+        // The KiCad GUI doesn't currently support custom thermal gaps per layer.  Make sure they're
+        // uniform.
+        m_padStack.ForEachUniqueLayer(
+                [&]( PCB_LAYER_ID layer )
+                {
+                    m_padStack.ThermalGap( layer ) = aOverride;
+                } );
+    }
+
 private:
+    // Make the pad a custom pad on a circular anchor with its old body as a primitive.
+    void convertBodyToPrimitive( PCB_LAYER_ID aStorageLayer, int aMaxError );
+
     const SHAPE_COMPOUND& buildEffectiveShape( PCB_LAYER_ID aLayer ) const;
 
     // Scale a primitive's runtime geometry to the current footprint scale, in the pad frame.
     void rebakePrimitiveToFootprint( PCB_SHAPE* aPrimitive ) const;
+
+    // Move the chamfered-rectangle corner flags across for a mirror in the given direction.
+    void mirrorChamferPositions( FLIP_DIRECTION aFlipDirection );
 
     struct PAD_DRAW_CACHE_DATA
     {
@@ -1109,8 +1224,7 @@ private:
 
     PAD_DRAW_CACHE_DATA& getDrawCache() const;
 
-    void doCheckPad( PCB_LAYER_ID aLayer, UNITS_PROVIDER* aUnitsProvider, bool aForPadProperties,
-                     const std::function<void( int aErrorCode, const wxString& aMsg )>& aErrorHandler ) const;
+    std::shared_ptr<SHAPE_COMPOUND> getMaskShape( PCB_LAYER_ID aLayer, int aExpansion ) const;
 
 private:
     wxString          m_number;             // Pad name (pin number in schematic)
@@ -1126,6 +1240,10 @@ private:
     mutable std::mutex m_dataMutex;
 
     mutable std::unique_ptr<PAD_DRAW_CACHE_DATA> m_drawCache;
+
+    // Mask apertures, keyed by expansion because that comes from settings, not geometry
+    mutable std::mutex                                                              m_maskShapeMutex;
+    mutable std::map<PCB_LAYER_ID, std::pair<int, std::shared_ptr<SHAPE_COMPOUND>>> m_maskShapes;
 
     mutable int       m_effectiveBoundingRadius;
 

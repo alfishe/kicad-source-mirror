@@ -135,6 +135,9 @@ int GERBVIEW_CONTROL::ExportToPcbnew( const TOOL_EVENT& aEvent )
 
     wxFileName fileName = EnsureFileExtension( filedlg.GetPath(), FILEEXT::KiCadPcbFileExtension );
 
+    if( !ConfirmAddedExtensionOverwrite( m_frame, filedlg.GetPath(), fileName.GetFullPath() ) )
+        return 0;
+
     DIALOG_MAP_GERBER_LAYERS_TO_PCB layerdlg( m_frame );
 
     if( layerdlg.ShowModal() != wxID_OK )
@@ -163,9 +166,14 @@ int GERBVIEW_CONTROL::HighlightControl( const TOOL_EVENT& aEvent )
 
     if( aEvent.IsAction( &GERBVIEW_ACTIONS::highlightClear ) )
     {
-        m_frame->m_SelComponentBox->SetSelection( 0 );
-        m_frame->m_SelNetnameBox->SetSelection( 0 );
-        m_frame->m_SelAperAttributesBox->SetSelection( 0 );
+        if( m_frame->m_SelComponentBox )
+            m_frame->m_SelComponentBox->SetSelection( 0 );
+
+        if( m_frame->m_SelNetnameBox )
+            m_frame->m_SelNetnameBox->SetSelection( 0 );
+
+        if( m_frame->m_SelAperAttributesBox )
+            m_frame->m_SelAperAttributesBox->SetSelection( 0 );
 
         settings->ClearHighlightSelections();
 
@@ -178,13 +186,17 @@ int GERBVIEW_CONTROL::HighlightControl( const TOOL_EVENT& aEvent )
     {
         wxString net_name = item->GetNetAttributes().m_Netname;
         settings->m_netHighlightString = net_name;
-        m_frame->m_SelNetnameBox->SetStringSelection( UnescapeString( net_name ) );
+
+        if( m_frame->m_SelNetnameBox )
+            m_frame->m_SelNetnameBox->SetStringSelection( UnescapeString( net_name ) );
     }
     else if( item && aEvent.IsAction( &GERBVIEW_ACTIONS::highlightComponent ) )
     {
         wxString net_attr = item->GetNetAttributes().m_Cmpref;
         settings->m_componentHighlightString = net_attr;
-        m_frame->m_SelComponentBox->SetStringSelection( net_attr );
+
+        if( m_frame->m_SelComponentBox )
+            m_frame->m_SelComponentBox->SetStringSelection( net_attr );
     }
     else if( item && aEvent.IsAction( &GERBVIEW_ACTIONS::highlightAttribute ) )
     {
@@ -194,7 +206,9 @@ int GERBVIEW_CONTROL::HighlightControl( const TOOL_EVENT& aEvent )
         {
             wxString ap_name = apertDescr->m_AperFunction;
             settings->m_attributeHighlightString = ap_name;
-            m_frame->m_SelAperAttributesBox->SetStringSelection( ap_name );
+
+            if( m_frame->m_SelAperAttributesBox )
+                m_frame->m_SelAperAttributesBox->SetStringSelection( ap_name );
         }
     }
     else if( item && aEvent.IsAction( &GERBVIEW_ACTIONS::highlightDCode ) )

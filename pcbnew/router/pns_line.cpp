@@ -330,7 +330,7 @@ bool LINE::Walkaround( const SHAPE_LINE_CHAIN& aObstacle, SHAPE_LINE_CHAIN& aPat
         bool visited = false;
     };
 
-    SHAPE_LINE_CHAIN::INTERSECTIONS ips;
+    std::vector<SHAPE_LINE_CHAIN::INTERSECTION> ips;
 
     HullIntersection( aObstacle, line, ips );
 
@@ -485,9 +485,9 @@ bool LINE::Walkaround( const SHAPE_LINE_CHAIN& aObstacle, SHAPE_LINE_CHAIN& aPat
     // In the case that the initial path ends *inside* the current obstacle (i.e. the mouse cursor
     // is somewhere inside the hull for the current obstacle) we want to end the walkaround at the
     // point closest to the cursor
-    bool inLast  = aObstacle.PointInside( CLastPoint() ) && !aObstacle.PointOnEdge( CLastPoint() );
-    bool appendV = true;
-    int  lastDst = INT_MAX;
+    bool        inLast  = aObstacle.PointInside( CLastPoint() ) && !aObstacle.PointOnEdge( CLastPoint() );
+    bool        appendV = true;
+    SEG::ecoord lastDst = VECTOR2I::ECOORD_MAX;
 
 #ifdef TOM_EXTRA_DEBUG
     int i = 0;
@@ -637,7 +637,7 @@ bool LINE::Walkaround( const SHAPE_LINE_CHAIN& aObstacle, SHAPE_LINE_CHAIN& aPat
                 // just project the normal of the endpoint onto this next segment and call it quits.
                 if( inLast && v_next )
                 {
-                    int d = ( v_next->pos - CLastPoint() ).SquaredEuclideanNorm();
+                    SEG::ecoord d = v_next->pos.SquaredDistance( CLastPoint() );
 
                     if( d < lastDst )
                     {
@@ -1513,17 +1513,14 @@ void LINE::ClipVertexRange( int aStart, int aEnd )
 
     if( IsLinked() )
     {
+        auto oldLinks( m_links );
         wxASSERT( m_links.size() < INT_MAX );
         wxASSERT( static_cast<int>( m_links.size() ) >= ( lastLink - firstLink ) );
 
-        // Note: The range includes aEnd, but we have n-1 segments.
-        std::rotate(
-            m_links.begin(),
-            m_links.begin() + firstLink,
-            m_links.begin() + lastLink
-        );
 
-        m_links.resize( lastLink - firstLink + 1 );
+        m_links.clear();
+        for( int i = firstLink; i <= lastLink; i++ )
+            m_links.push_back( oldLinks[i] );
     }
 }
 

@@ -27,7 +27,7 @@
 #include <fmt/format.h>
 
 #include <api/api_utils.h>
-#include <api/common/commands/cross_probe_commands.pb.h>
+#include <api/internal/cross_probe_commands.pb.h>
 
 #include "../common_ogl/ogl_utils.h"
 #include "eda_3d_canvas.h"
@@ -211,7 +211,7 @@ void EDA_3D_CANVAS::releaseOpenGL()
     if( m_glRC )
     {
         GL_CONTEXT_MANAGER* gl_mgr = Pgm().GetGLContextManager();
-        wxASSERT( gl_mgr );
+        wxCHECK2( gl_mgr, return );
 
         if( gl_mgr )
         {
@@ -323,11 +323,7 @@ bool  EDA_3D_CANVAS::initializeOpenGL()
         }
     }
 
-#if wxCHECK_VERSION( 3, 3, 3 )
-    wxGLCanvas::SetSwapInterval( -1 );
-#else
     GL_UTILS::SetSwapInterval( this, -1 );
-#endif
 
     m_is_opengl_initialized = true;
 
@@ -360,6 +356,11 @@ void EDA_3D_CANVAS::ReloadRequest( BOARD* aBoard , S3D_CACHE* aCachePointer )
         m_boardAdapter.SetBoard( aBoard );
 
     m_boardAdapter.ReloadColorSettings();
+
+    m_currentRollOverItem = nullptr;
+
+    if( m_3d_render_opengl )
+        m_3d_render_opengl->SetCurrentRollOverItem( nullptr );
 
     if( m_3d_render )
         m_3d_render->ReloadRequest();
@@ -459,11 +460,7 @@ void EDA_3D_CANVAS::SetVsync( bool aOn )
     if( !gl_mgr->LockCtx( m_glRC, this ) )
         return;
 
-#if wxCHECK_VERSION( 3, 3, 3 )
-    wxGLCanvas::SetSwapInterval( aOn ? -1 : 0 );
-#else
     GL_UTILS::SetSwapInterval( this, aOn ? -1 : 0 );
-#endif
 
     gl_mgr->UnlockCtx( m_glRC );
 }
@@ -499,8 +496,8 @@ void EDA_3D_CANVAS::DoRePaint()
 
     if( !m_activityReporterSync || !m_warningReporterSync )
     {
-        m_statusBarReporter =
-                std::make_unique<STATUSBAR_REPORTER>( m_parentStatusBar, EDA_3D_VIEWER_STATUSBAR::ACTIVITY );
+        m_statusBarReporter = std::make_unique<STATUSBAR_REPORTER>( m_parentStatusBar,
+                                                                    EDA_3D_VIEWER_STATUSBAR::ACTIVITY );
         m_infoBarReporter = std::make_unique<INFOBAR_REPORTER>( m_parentInfoBar );
 
         m_activityReporterSync = std::make_shared<SYNC_REPORTER>( *m_statusBarReporter );
@@ -565,8 +562,8 @@ void EDA_3D_CANVAS::DoRePaint()
 
         if( !m_is_opengl_version_supported )
         {
-            m_warningReporterSync->Report( _( "Your OpenGL version is not supported. Minimum required "
-                                       "is 1.5." ), RPT_SEVERITY_ERROR );
+            m_warningReporterSync->Report( _( "Your OpenGL version is not supported. Minimum required is 1.5." ),
+                                           RPT_SEVERITY_ERROR );
 
             m_warningReporterSync->Finalize();
         }
@@ -590,18 +587,19 @@ void EDA_3D_CANVAS::DoRePaint()
     {
         m_3d_render = m_3d_render_opengl.get();
         m_render_raytracing_was_requested = false;
-        m_boardAdapter.m_Cfg->m_Render.engine = RENDER_ENGINE::OPENGL;
+
+        if( m_boardAdapter.m_Cfg )
+            m_boardAdapter.m_Cfg->m_Render.engine = RENDER_ENGINE::OPENGL;
     }
 
     // Check if a raytracing was requested and need to switch to raytracing mode
-    if( m_boardAdapter.m_Cfg->m_Render.engine == RENDER_ENGINE::OPENGL )
+    if( !m_boardAdapter.m_Cfg || m_boardAdapter.m_Cfg->m_Render.engine == RENDER_ENGINE::OPENGL )
     {
         const bool was_camera_changed = m_camera.ParametersChanged();
 
         // It reverts back to OpenGL mode if it was requested a raytracing
         // render of the current scene. AND the mouse / camera is moving
-        if( ( m_mouse_is_moving || m_camera_is_moving || was_camera_changed
-            || windows_size_changed )
+        if( ( m_mouse_is_moving || m_camera_is_moving || was_camera_changed || windows_size_changed )
           && m_render_raytracing_was_requested )
         {
             m_render_raytracing_was_requested = false;
@@ -613,10 +611,9 @@ void EDA_3D_CANVAS::DoRePaint()
 
     if( m_camera_is_moving )
     {
-    const int64_t curtime_delta = GetRunningMicroSecs() - m_strtime_camera_movement;
-    // Convert microseconds to seconds as float and apply speed multiplier
-    curtime_delta_s = static_cast<float>( static_cast<double>( curtime_delta ) / 1e6 )
-              * m_camera_moving_speed;
+        const int64_t curtime_delta = GetRunningMicroSecs() - m_strtime_camera_movement;
+        // Convert microseconds to seconds as float and apply speed multiplier
+        curtime_delta_s = static_cast<float>( static_cast<double>( curtime_delta ) / 1e6 ) * m_camera_moving_speed;
         m_camera.Interpolate( curtime_delta_s );
 
         if( curtime_delta_s > 1.0f )
@@ -1002,18 +999,18 @@ void EDA_3D_CANVAS::RenderToFrameBuffer( unsigned char* buffer, int width, int h
     glFramebufferRenderbuffer( GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
                                depthStencilBuffer );
 
-    auto resetState = std::unique_ptr<void, std::function<void(void*)>>(
-        reinterpret_cast<void*>(1),
-        [&](void*) {
-            glBindFramebuffer( GL_FRAMEBUFFER, oldFramebuffer );
-            glViewport( oldViewport[0], oldViewport[1], oldViewport[2], oldViewport[3] );
-            glDeleteFramebuffers( 1, &framebuffer );
-            glDeleteTextures( 1, &colorTexture );
-            glDeleteRenderbuffers( 1, &depthStencilBuffer );
-            gl_mgr->UnlockCtx( m_glRC );
-            m_is_currently_painting.clear();
-        }
-    );
+    auto resetState =
+            std::unique_ptr<void, std::function<void(void*)>>( reinterpret_cast<void*>(1),
+            [&](void*)
+            {
+                glBindFramebuffer( GL_FRAMEBUFFER, oldFramebuffer );
+                glViewport( oldViewport[0], oldViewport[1], oldViewport[2], oldViewport[3] );
+                glDeleteFramebuffers( 1, &framebuffer );
+                glDeleteTextures( 1, &colorTexture );
+                glDeleteRenderbuffers( 1, &depthStencilBuffer );
+                gl_mgr->UnlockCtx( m_glRC );
+                m_is_currently_painting.clear();
+            } );
 
     // Check framebuffer completeness
     GLenum framebufferStatus = glCheckFramebufferStatus( GL_FRAMEBUFFER );
@@ -1303,7 +1300,8 @@ void EDA_3D_CANVAS::OnMouseMove( wxMouseEvent& event )
         auto printNetInfo =
                 []( BOARD_CONNECTED_ITEM* aItem )
                 {
-                    return wxString::Format( _( "Net %s\tNet class %s" ), aItem->GetNet()->GetNetname(),
+                    return wxString::Format( _( "Net %s\tNet class %s" ),
+                                             aItem->GetNet()->GetNetname(),
                                              aItem->GetNet()->GetNetClass()->GetHumanReadableName() );
                 };
 
@@ -1492,19 +1490,21 @@ void EDA_3D_CANVAS::OnLeftUp( wxMouseEvent& event )
         // kind of frame has ExpressMail stuff
         if( EDA_3D_VIEWER_FRAME* frame = dynamic_cast<EDA_3D_VIEWER_FRAME*>( wxGetTopLevelParent( this ) ) )
         {
-            kiapi::common::commands::SyncSelection sync;
+            kiapi::internal::SyncSelection sync;
 
             if( footprint )
                 sync.add_items()->mutable_footprint()->set_reference( footprint->GetReference().ToUTF8() );
 
-            sync.set_mode( kiapi::common::commands::SyncSelectionMode::SSM_ITEMS_ONLY );
-            sync.set_context( kiapi::common::commands::SyncSelectionContext::SSC_IMPLICIT );
+            sync.set_mode( kiapi::internal::SyncSelectionMode::SSM_ITEMS_ONLY );
+            sync.set_context( kiapi::internal::SyncSelectionContext::SSC_IMPLICIT );
 
             std::string payload;
-            kiapi::common::PackKiwayApiMessage( sync, payload );
 
-            frame->Kiway().ExpressMail( FRAME_PCB_EDITOR, MAIL_SELECTION, payload, frame );
-            frame->Kiway().ExpressMail( FRAME_SCH, MAIL_SELECTION, payload, frame );
+            if( kiapi::common::PackKiwayApiMessage( sync, payload ) )
+            {
+                frame->Kiway().ExpressMail( FRAME_PCB_EDITOR, MAIL_SELECTION, payload, frame );
+                frame->Kiway().ExpressMail( FRAME_SCH, MAIL_SELECTION, payload, frame );
+            }
         }
     }
 

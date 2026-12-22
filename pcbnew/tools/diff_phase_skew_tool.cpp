@@ -79,6 +79,8 @@ void DIFF_PHASE_SKEW_TOOL::Reset( const RESET_REASON aReason )
     delete m_router;
     delete m_iface; // Delete after m_router because PNS::NODE dtor needs m_ruleResolver
 
+    m_viewOverlay.reset();
+
     if( aReason == RESET_REASON::SHUTDOWN )
     {
         m_router = nullptr;
@@ -1575,7 +1577,7 @@ void DIFF_PHASE_SKEW_TOOL::reversePath( PNS::ITEM_SET& aPath, PNS::SOLID** aStar
         if( ( *itr )->Kind() == PNS::ITEM::LINE_T )
         {
             PNS::LINE* l = dyn_cast<PNS::LINE*>( *itr );
-            wxASSERT( l != nullptr );
+            wxCHECK2( l != nullptr, continue );
 
             if( l != nullptr )
                 l->Reverse();
@@ -1665,7 +1667,10 @@ std::pair<std::size_t, bool> DIFF_PHASE_SKEW_TOOL::getNearestDiffSegments( const
 
 void DIFF_PHASE_SKEW_TOOL::updateNetHighlights( bool aRefresh ) const
 {
-    RENDER_SETTINGS* renderSettings = m_frame->GetCanvas()->GetView()->GetPainter()->GetSettings();
+    RENDER_SETTINGS*    renderSettings = m_frame->GetCanvas()->GetView()->GetPainter()->GetSettings();
+    const bool          wasEnabled = renderSettings->IsHighlightEnabled();
+    const std::set<int> wasNetcodes = renderSettings->GetHighlightNetCodes();
+
     renderSettings->SetHighlight( false );
 
     if( m_pickerItemFirst )
@@ -1679,7 +1684,7 @@ void DIFF_PHASE_SKEW_TOOL::updateNetHighlights( bool aRefresh ) const
     if( m_pickerItemSecond )
         renderSettings->SetHighlight( true, m_netcodeN, true );
 
-    m_frame->GetCanvas()->GetView()->UpdateAllLayersColor();
+    m_frame->GetCanvas()->GetView()->UpdateNetHighlightColors( wasEnabled, wasNetcodes );
 
     if( aRefresh )
         m_frame->GetCanvas()->Refresh();

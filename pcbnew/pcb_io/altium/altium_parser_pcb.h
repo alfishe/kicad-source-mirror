@@ -229,6 +229,20 @@ enum class ALTIUM_BARCODE_TYPE
     CODE128 = 1
 };
 
+/**
+ * The kind of 3D body an Altium ComponentBody6 record holds.
+ *
+ * A GENERIC body references a model in the Models directory; the others carry their shape in the
+ * record itself.
+ */
+enum class ALTIUM_MODEL_TYPE
+{
+    EXTRUDED = 0,
+    GENERIC = 1,
+    CYLINDER = 2,
+    SPHERE = 3
+};
+
 struct ALTIUM_VERTICE
 {
     const bool    isRound;
@@ -551,6 +565,7 @@ struct ACOMPONENT6
     bool         locked;
     bool         nameon;
     bool         commenton;
+    int          height;
     wxString     sourceUniqueID;
     wxString     sourceHierachicalPath;
     wxString     sourcedesignator;
@@ -763,7 +778,10 @@ struct ACOMPONENTBODY6
     int                  standoff_height  = 0;
     int                  overall_height   = 0;
     int                  body_projection  = 0;
-    int                  body_color_3d    = 0;
+    /// Packed colour, or -1 when the record carries none
+    int body_color_3d = -1;
+    /// False when Altium says the body does not override the default colour
+    bool                 body_color_override = true;
     double               body_opacity_3d  = 0.0;
     wxString             identifier;
     wxString             texture;
@@ -777,13 +795,25 @@ struct ACOMPONENTBODY6
     wxString             modelChecksum;
     bool                 modelIsEmbedded = false;
     wxString             modelName;
-    int                  modelType       = 0;
+    ALTIUM_MODEL_TYPE    modelType = ALTIUM_MODEL_TYPE::GENERIC;
     int                  modelSource     = 0;
     int                  modelSnapCount  = 0;
+
+    /// Shape of a body that carries its own, in KiCad units. The two Z values are measured
+    /// from the board, and a cylinder stands on its base at the body position.
+    int modelExtrudedMinZ = 0;
+    int modelExtrudedMaxZ = 0;
+    int modelCylinderRadius = 0;
+    int modelCylinderHeight = 0;
+    int modelSphereRadius = 0;
 
     VECTOR3D             modelPosition;
     VECTOR3D             modelRotation;
     double               rotation = 0.0;
+
+    /// Outline of an extruded body in board coordinates. Other body kinds hold their bounding
+    /// box here.
+    std::vector<VECTOR2I> modelOutline;
 
     explicit ACOMPONENTBODY6( ALTIUM_BINARY_PARSER& aReader );
 };
@@ -857,6 +887,7 @@ struct AVIA6
     bool is_test_fab_bottom = false;
 
     uint16_t net = 0;
+    uint16_t component = ALTIUM_COMPONENT_NONE;
 
     VECTOR2I position;
     uint32_t pos_tolerance = 2147483640; // 2147483640 is N/A

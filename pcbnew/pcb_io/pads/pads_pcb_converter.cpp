@@ -27,6 +27,7 @@
 #include <wx/file.h>
 #include <wx/filefn.h>
 #include <wx/filename.h>
+#include <wx/log.h>
 
 #include <advanced_config.h>
 #include <board.h>
@@ -669,6 +670,13 @@ void PADS_PCB_CONVERTER::LoadDimensions( const std::vector<PADS_IO::DIMENSION>& 
 }
 
 
+void PADS_PCB_CONVERTER::InheritZoneClearance( ZONE* aZone )
+{
+    // The board default zone clearance is not a PADS value and would override the imported netclass rules
+    aZone->SetLocalClearance( std::optional<int>() );
+}
+
+
 void PADS_PCB_CONVERTER::ApplyPourSettings( ZONE* aZone, const PADS_IO::POUR& aPour, int aMaxPriority,
                                             const PADS_IO::PARAMETERS& aParams )
 {
@@ -690,6 +698,8 @@ void PADS_PCB_CONVERTER::ApplyPourSettings( ZONE* aZone, const PADS_IO::POUR& aP
 
     if( net )
         aZone->SetNet( net );
+
+    InheritZoneClearance( aZone );
 
     // PADS fills the lowest priority number on top, KiCad the highest.
     aZone->SetAssignedPriority( aMaxPriority - aPour.priority + 1 );
@@ -793,7 +803,13 @@ void PADS_PCB_CONVERTER::WriteDiffPairRules( const wxString& aFileName,
 
     // An import must not destroy rules the user already has. Creating exclusively both refuses an
     // existing file and closes the race a FileExists test would leave open
-    wxFile rulesFile( fn.GetFullPath(), wxFile::write_excl );
+    wxFile rulesFile;
+
+    {
+        // Refusal is expected and reported below, so keep wx from raising its own error
+        wxLogNull noLog;
+        rulesFile.Open( fn.GetFullPath(), wxFile::write_excl );
+    }
 
     if( !rulesFile.IsOpened() )
     {

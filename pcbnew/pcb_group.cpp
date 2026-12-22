@@ -75,7 +75,9 @@ void PCB_GROUP::Serialize( google::protobuf::Any &aContainer ) const
         kiapi::common::PackLibId( group.mutable_lib_id(), GetDesignBlockLibId() );
 
     kiapi::common::PackCustomProperties( group.mutable_custom_properties(), *this );
-    aContainer.PackFrom( group );
+
+    if( !aContainer.PackFrom( group ) )
+        wxFAIL_MSG( wxT( "Failed to pack PCB_GROUP" ) );
 }
 
 
@@ -145,17 +147,17 @@ std::unordered_set<BOARD_ITEM*> PCB_GROUP::GetBoardItems() const
  * @return if not in the footprint editor and aItem is in a footprint, returns the
  * footprint's parent group. Otherwise, returns the aItem's parent group.
  */
-EDA_GROUP* getClosestGroup( BOARD_ITEM* aItem, bool isFootprintEditor )
+static EDA_GROUP* getClosestGroup( const BOARD_ITEM& aItem, bool isFootprintEditor )
 {
-    if( !isFootprintEditor && aItem->GetParent() && aItem->GetParent()->Type() == PCB_FOOTPRINT_T )
-        return aItem->GetParent()->GetParentGroup();
+    if( !isFootprintEditor && aItem.GetParent() && aItem.GetParent()->Type() == PCB_FOOTPRINT_T )
+        return aItem.GetParent()->GetParentGroup();
     else
-        return aItem->GetParentGroup();
+        return aItem.GetParentGroup();
 }
 
 
 /// Returns the top level group inside the aScope group, or nullptr
-EDA_GROUP* getNestedGroup( BOARD_ITEM* aItem, EDA_GROUP* aScope, bool isFootprintEditor )
+static EDA_GROUP* getNestedGroup( const BOARD_ITEM& aItem, const EDA_GROUP* aScope, bool isFootprintEditor )
 {
     EDA_GROUP* group = getClosestGroup( aItem, isFootprintEditor );
 
@@ -169,13 +171,13 @@ EDA_GROUP* getNestedGroup( BOARD_ITEM* aItem, EDA_GROUP* aScope, bool isFootprin
 }
 
 
-EDA_GROUP* PCB_GROUP::TopLevelGroup( BOARD_ITEM* aItem, EDA_GROUP* aScope, bool isFootprintEditor )
+EDA_GROUP* PCB_GROUP::TopLevelGroup( const BOARD_ITEM& aItem, const EDA_GROUP* aScope, bool isFootprintEditor )
 {
     return getNestedGroup( aItem, aScope, isFootprintEditor );
 }
 
 
-bool PCB_GROUP::WithinScope( BOARD_ITEM* aItem, PCB_GROUP* aScope, bool isFootprintEditor )
+bool PCB_GROUP::WithinScope( const BOARD_ITEM& aItem, const PCB_GROUP* aScope, bool isFootprintEditor )
 {
     EDA_GROUP* group = getClosestGroup( aItem, isFootprintEditor );
 
@@ -242,9 +244,30 @@ PCB_GROUP* PCB_GROUP::DeepClone() const
 }
 
 
+static bool hasDuplicableMember( const PCB_GROUP& aGroup )
+{
+    for( EDA_ITEM* member : aGroup.GetItems() )
+    {
+        if( member->Type() == PCB_DRILL_MAP_T )
+            continue;
+
+        if( member->Type() == PCB_GROUP_T && !hasDuplicableMember( *static_cast<PCB_GROUP*>( member ) ) )
+            continue;
+
+        return true;
+    }
+
+    return false;
+}
+
+
 PCB_GROUP* PCB_GROUP::DeepDuplicate( bool addToParentGroup, BOARD_COMMIT* aCommit,
                                     std::map<KIID, KIID>* aKIIDMap ) const
 {
+    // Nested empty groups are saved as dangling member references
+    if( Type() == PCB_GROUP_T && !hasDuplicableMember( *this ) )
+        return nullptr;
+
     PCB_GROUP* newGroup = static_cast<PCB_GROUP*>( Duplicate( addToParentGroup, aCommit ) );
     newGroup->m_items.clear();
 
@@ -253,12 +276,19 @@ PCB_GROUP* PCB_GROUP::DeepDuplicate( bool addToParentGroup, BOARD_COMMIT* aCommi
 
     for( EDA_ITEM* member : m_items )
     {
+        // The copy would land on a layer the original map already occupies
+        if( member->Type() == PCB_DRILL_MAP_T )
+            continue;
+
         // A PCB_GENERATOR owns member items that are not in this group's m_items, so a shallow
         // copy would leave the duplicate referencing the original's members.
         if( member->Type() == PCB_GROUP_T || member->Type() == PCB_GENERATOR_T )
         {
-            newGroup->AddItem( static_cast<PCB_GROUP*>( member )->DeepDuplicate( IGNORE_PARENT_GROUP,
-                                                                                nullptr, aKIIDMap ) );
+            if( PCB_GROUP* memberDupe = static_cast<PCB_GROUP*>( member )->DeepDuplicate( IGNORE_PARENT_GROUP,
+                                                                                         nullptr, aKIIDMap ) )
+            {
+                newGroup->AddItem( memberDupe );
+            }
         }
         else
         {
@@ -467,25 +497,41 @@ void PCB_GROUP::Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
 }
 
 
+static bool groupHasFootprint( const PCB_GROUP* aGroup )
+{
+    bool found = false;
+
+    aGroup->RunOnChildren(
+            [&]( BOARD_ITEM* aChild )
+            {
+                if( aChild->Type() == PCB_FOOTPRINT_T )
+                    found = true;
+            },
+            RECURSE_MODE::RECURSE );
+
+    return found;
+}
+
+
 void PCB_GROUP::Mirror( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
 {
     // Footprints have no mirror, only flip. If the group holds one, leave the whole group alone
     // rather than mirror the rest and tear it apart.
-    bool hasFootprint = false;
-
-    RunOnChildren(
-            [&]( BOARD_ITEM* aChild )
-            {
-                if( aChild->Type() == PCB_FOOTPRINT_T )
-                    hasFootprint = true;
-            },
-            RECURSE_MODE::RECURSE );
-
-    if( hasFootprint )
+    if( groupHasFootprint( this ) )
         return;
 
     for( EDA_ITEM* item : m_items )
         static_cast<BOARD_ITEM*>( item )->Mirror( aCentre, aFlipDirection );
+}
+
+
+void PCB_GROUP::Mirror( const SEG& aAxis )
+{
+    if( groupHasFootprint( this ) )
+        return;
+
+    for( EDA_ITEM* item : m_items )
+        static_cast<BOARD_ITEM*>( item )->Mirror( aAxis );
 }
 
 

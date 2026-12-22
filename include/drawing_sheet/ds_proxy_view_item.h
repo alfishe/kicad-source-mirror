@@ -165,10 +165,6 @@ protected:
 protected:
     const EDA_IU_SCALE& m_iuScale;
 
-    /// Made on the first draw and kept: building its render settings (colour tables of every
-    /// layer) cost more than drawing the sheet
-    mutable std::shared_ptr<KIGFX::DS_PAINTER> m_painter;
-
     std::string         m_fileName;
     std::string         m_sheetName;
     std::string         m_sheetPath;
@@ -191,6 +187,10 @@ protected:
 
     /// Layer that is used for page border color
     int                 m_pageBorderColorLayer;
+
+    /// Painter kept between draws because building its settings is costly, rebuilt if the GAL changes
+    mutable std::unique_ptr<KIGFX::DS_PAINTER> m_painter;
+    mutable KIGFX::GAL*                        m_painterGal = nullptr;
 
     /// Tracker this proxy is currently registered with (null if detached).
     /// Used by the destructor to unregister cleanly.

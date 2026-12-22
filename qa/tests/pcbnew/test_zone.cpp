@@ -17,7 +17,10 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <filesystem>
+
 #include <qa_utils/wx_utils/unit_test_utils.h>
+#include <pcbnew_utils/board_file_utils.h>
 #include <pcbnew_utils/board_test_utils.h>
 
 #include <board.h>
@@ -31,6 +34,10 @@
 #include <padstack.h>
 #include <pcb_painter.h>
 #include <pcb_track.h>
+#include <reporter.h>
+#include <tool/tool_manager.h>
+#include <tools/zone_create_helper.h>
+#include <view/view.h>
 #include <zone.h>
 #include <zone_utils.h>
 
@@ -87,6 +94,19 @@ static FOOTPRINT* MakeFootprintWithRuleArea( BOARD& aBoard, const std::vector<BO
 
     fp->Add( zone );
     return fp;
+}
+
+
+static void AddRuleArea( FOOTPRINT* aFootprint, const LSET& aLayers, bool aNoZoneFills )
+{
+    ZONE* zone = new ZONE( aFootprint );
+    zone->SetIsRuleArea( true );
+    zone->SetLayerSet( aLayers );
+    zone->SetDoNotAllowZoneFills( aNoZoneFills );
+    zone->Outline()->AddOutline( KIGEOM::BoxToLineChain(
+            BOX2I( VECTOR2I( 0, 0 ), VECTOR2I( pcbIUScale.mmToIU( 1 ), pcbIUScale.mmToIU( 1 ) ) ) ) );
+
+    aFootprint->Add( zone );
 }
 
 
@@ -687,6 +707,204 @@ BOOST_AUTO_TEST_CASE( LibraryParityDetectsCutoutCountChange )
 
     BOOST_CHECK_MESSAGE( twoCutouts->FootprintNeedsUpdate( oneCutout, BOARD_ITEM::COMPARE_FLAGS::DRC ),
                          "A changed cutout count with equal total vertices must report a mismatch" );
+}
+
+
+// Board rule areas must pair with their own library zones however expansion or display edits sort them
+BOOST_AUTO_TEST_CASE( LibraryParityMatchesRuleAreas )
+{
+    const std::filesystem::path libFile = std::filesystem::path( KI_TEST::GetPcbnewTestDataDir() )
+                                          / "library_parity_zones.pretty" / "Abracon_PRO-OB-471.kicad_mod";
+    std::unique_ptr<FOOTPRINT> libFp = KI_TEST::ReadFootprintFromFile( libFile, wxT( "Abracon_PRO-OB-471" ) );
+
+    BOOST_REQUIRE( libFp );
+
+    m_board.SetCopperLayerCount( 4 );
+
+    FOOTPRINT* placed = static_cast<FOOTPRINT*>( libFp->Clone() );
+    m_board.Add( placed );
+
+    BOOST_REQUIRE( !placed->FootprintNeedsUpdate( libFp.get(), BOARD_ITEM::COMPARE_FLAGS::DRC ) );
+
+    const KIID hatchedId( "4632116b-41fb-4005-878c-ee97eabb0c16" );
+
+    for( ZONE* zone : placed->Zones() )
+    {
+        if( zone->m_Uuid == hatchedId )
+            zone->SetHatchStyle( ZONE_BORDER_DISPLAY_STYLE::NO_HATCH );
+    }
+
+    WX_STRING_REPORTER hatchReporter;
+
+    BOOST_CHECK_MESSAGE( !placed->FootprintNeedsUpdate( libFp.get(), BOARD_ITEM::COMPARE_FLAGS::DRC, &hatchReporter ),
+                         "Board border hatch edit reported " << hatchReporter.GetMessages() );
+
+    std::swap( libFp->Zones()[0], libFp->Zones()[1] );
+
+    for( ZONE* zone : libFp->Zones() )
+    {
+        if( zone->GetLayerSet().Contains( In2_Cu ) )
+        {
+            zone->SetLayerSet( ( zone->GetLayerSet() & ~LSET::InternalCuMask() ) | LSET{ In1_Cu } );
+            break;
+        }
+    }
+
+    WX_STRING_REPORTER narrowReporter;
+
+    BOOST_CHECK_MESSAGE( !placed->FootprintNeedsUpdate( libFp.get(), BOARD_ITEM::COMPARE_FLAGS::DRC,
+                                                        &narrowReporter ),
+                         "Rule area narrowed to In1.Cu reported " << narrowReporter.GetMessages() );
+
+    const KIID placementId( "33929906-beb5-4b1a-bfac-5c7e2f6e8f1c" );
+
+    ZONE* placementZone = nullptr;
+
+    for( ZONE* zone : placed->Zones() )
+    {
+        if( zone->m_Uuid == placementId )
+            placementZone = zone;
+    }
+
+    BOOST_REQUIRE( placementZone );
+
+    placementZone->SetPlacementAreaEnabled( true );
+    BOOST_CHECK( placed->FootprintNeedsUpdate( libFp.get(), BOARD_ITEM::COMPARE_FLAGS::DRC ) );
+    placementZone->SetPlacementAreaEnabled( false );
+
+    ZONE* removed = libFp->Zones().back();
+    libFp->Remove( removed );
+    delete removed;
+
+    BOOST_CHECK( placed->FootprintNeedsUpdate( libFp.get(), BOARD_ITEM::COMPARE_FLAGS::DRC ) );
+}
+
+
+/**
+ * A board holds rule areas on its own layers, so the library's wider sets must still pair up.
+ */
+BOOST_AUTO_TEST_CASE( LibraryParityPairsRuleAreasAcrossLayerCounts )
+{
+    m_board.SetCopperLayerCount( 2 );
+
+    FOOTPRINT* libFp = new FOOTPRINT( &m_board );
+    m_board.Add( libFp );
+
+    // These two sort the other way round by layer set than they do by keepout setting
+    AddRuleArea( libFp, LSET::AllCuMask(), false );
+    AddRuleArea( libFp, LSET( { F_Cu, B_Cu, In1_Cu } ), true );
+
+    FOOTPRINT* boardFp = static_cast<FOOTPRINT*>( libFp->Clone() );
+    m_board.Add( boardFp );
+
+    // An update from the library leaves the board copy on the library's layers
+    BOOST_CHECK_MESSAGE( !boardFp->FootprintNeedsUpdate( libFp, BOARD_ITEM::COMPARE_FLAGS::DRC ),
+                         "Rule areas on the library's layers must not report a mismatch" );
+
+    // A save trims them to the board
+    for( ZONE* zone : boardFp->Zones() )
+        zone->SetLayerSet( zone->GetLayerSet() & m_board.GetEnabledLayers() );
+
+    BOOST_CHECK_MESSAGE( !boardFp->FootprintNeedsUpdate( libFp, BOARD_ITEM::COMPARE_FLAGS::DRC ),
+                         "Rule areas trimmed to the board's layers must not report a mismatch" );
+}
+
+
+/**
+ * Add a Similar Zone must not copy the source zone's name as is (AIR 945).
+ */
+BOOST_AUTO_TEST_CASE( SimilarZoneGetsUniqueName )
+{
+    KIGFX::VIEW   view;
+    TOOL_MANAGER  toolMgr;
+    DRAWING_TOOL* drawingTool = new DRAWING_TOOL();
+
+    toolMgr.SetEnvironment( &m_board, &view, nullptr, nullptr, nullptr );
+    toolMgr.RegisterTool( drawingTool );
+
+    const VECTOR2I size( pcbIUScale.mmToIU( 10 ), pcbIUScale.mmToIU( 10 ) );
+
+    ZONE* named = CreateSquareZone( m_board, F_Cu, VECTOR2I( 0, 0 ), size ).release();
+    named->SetZoneName( wxS( "GND_POUR" ) );
+    m_board.Add( named );
+
+    ZONE* unnamed = CreateSquareZone( m_board, F_Cu, VECTOR2I( 0, 0 ), size ).release();
+    m_board.Add( unnamed );
+
+    ZONE_CREATE_HELPER::PARAMS params{ false, false, F_Cu, ZONE_MODE::SIMILAR, named, LEADER_MODE::DIRECT };
+    ZONE_CREATE_HELPER         helper( *drawingTool, params );
+
+    BOOST_CHECK_EQUAL( helper.createZoneFromExisting( *named )->GetZoneName(), wxS( "GND_POUR_1" ) );
+    BOOST_CHECK( helper.createZoneFromExisting( *unnamed )->GetZoneName().IsEmpty() );
+}
+
+
+BOOST_AUTO_TEST_CASE( UniqueZoneNamesAcrossABatch )
+{
+    std::set<wxString> taken = { wxS( "A" ), wxS( "A_1" ) };
+
+    auto inUse = [&]( const wxString& aName ) { return taken.contains( aName ); };
+
+    // A copy has to see the name its sibling was just given, or both land on A_2.
+    wxString first = BOARD::MakeUniqueZoneName( wxS( "A" ), inUse );
+    taken.insert( first );
+
+    wxString second = BOARD::MakeUniqueZoneName( wxS( "A_1" ), inUse );
+
+    BOOST_CHECK_EQUAL( first, wxS( "A_2" ) );
+    BOOST_CHECK_EQUAL( second, wxS( "A_3" ) );
+}
+
+
+// The save order sorts zones into sets, so a copy on the same layers held in a longer bit set must not collide
+BOOST_AUTO_TEST_CASE( SaveOrderKeepsCopyWithLongerLayerSet )
+{
+    std::unique_ptr<BOARD> board = KI_TEST::RequireBoardFromPcbnewQAData( "api_kitchen_sink.kicad_pcb" );
+
+    std::set<ZONE*, ZONE::cmp_zones>           zones( board->Zones().begin(), board->Zones().end() );
+    std::set<BOARD_ITEM*, BOARD_ITEM::ptr_cmp> items( board->Zones().begin(), board->Zones().end() );
+    std::vector<std::unique_ptr<BOARD_ITEM>>   copies;
+
+    BOOST_REQUIRE_GT( zones.size(), 0 );
+
+    for( ZONE* zone : board->Zones() )
+    {
+        BASE_SET longer( PCB_LAYER_ID_COUNT + 64 );
+
+        for( PCB_LAYER_ID layer : zone->GetLayerSet() )
+            longer.set( layer );
+
+        ZONE* copy = static_cast<ZONE*>( zone->Duplicate( false ) );
+        copies.emplace_back( copy );
+        copy->SetLayerSet( LSET( longer ) );
+
+        zones.insert( copy );
+        items.insert( copy );
+    }
+
+    BOOST_CHECK_EQUAL( zones.size(), 2 * board->Zones().size() );
+    BOOST_CHECK_EQUAL( items.size(), 2 * board->Zones().size() );
+
+    const std::vector<PAD*>             boardPads = board->GetPads();
+    std::set<PAD*, FOOTPRINT::cmp_pads> pads( boardPads.begin(), boardPads.end() );
+
+    BOOST_REQUIRE_EQUAL( pads.size(), boardPads.size() );
+
+    for( PAD* pad : boardPads )
+    {
+        BASE_SET longer( PCB_LAYER_ID_COUNT + 64 );
+
+        for( PCB_LAYER_ID layer : pad->GetLayerSet() )
+            longer.set( layer );
+
+        PAD* copy = static_cast<PAD*>( pad->Duplicate( false ) );
+        copies.emplace_back( copy );
+        copy->SetLayerSet( LSET( longer ) );
+
+        pads.insert( copy );
+    }
+
+    BOOST_CHECK_EQUAL( pads.size(), 2 * boardPads.size() );
 }
 
 

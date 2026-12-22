@@ -1633,6 +1633,43 @@ BOOST_AUTO_TEST_CASE( HierarchicalSheetLoadIsRefused )
 }
 
 
+BOOST_AUTO_TEST_CASE( Issue25502InterfaceSignalPinsKeepOccurrenceTreeAligned )
+{
+    std::string dsn = KI_TEST::GetEeschemaTestDataDir() + "/plugins/orcad/issue25502/RR_MR3610_TRANSMITTER.DSN";
+
+    m_plugin.LoadSchematicFile( dsn, m_schematic.get() );
+    m_schematic->RefreshHierarchy();
+
+    int sheets = 0;
+
+    for( const SCH_SHEET_PATH& path : m_schematic->Hierarchy() )
+    {
+        for( SCH_ITEM* item : path.LastScreen()->Items().OfType( SCH_SHEET_T ) )
+        {
+            SCH_SHEET* sheet = static_cast<SCH_SHEET*>( item );
+            size_t     labels = 0;
+
+            for( SCH_ITEM* label : sheet->GetScreen()->Items().OfType( SCH_HIER_LABEL_T ) )
+            {
+                wxUnusedVar( label );
+                labels++;
+            }
+
+            BOOST_CHECK_EQUAL( sheet->GetPins().size(), labels );
+            sheets++;
+        }
+    }
+
+    BOOST_CHECK_EQUAL( sheets, 19 );
+
+    // Root pages that no block references stay as top-level sheets
+    std::vector<SCH_SHEET*> top = m_schematic->GetTopLevelSheets();
+    BOOST_REQUIRE_EQUAL( top.size(), 3 );
+    BOOST_CHECK_EQUAL( top[0]->GetName(), wxString( "g_Block Diagram" ) );
+    BOOST_CHECK( top[0]->GetScreen()->Items().size() > 100 );
+}
+
+
 BOOST_AUTO_TEST_CASE( PowerSymbolAttachesAtPlacedVariantPin )
 {
     const char* corpusEnv = std::getenv( "KICAD_ORCAD_CORPUS" );
@@ -4798,7 +4835,30 @@ BOOST_AUTO_TEST_CASE( LogicalPowerPinNameDoesNotOverrideConnectedWire )
 
 BOOST_AUTO_TEST_CASE( PinNameOverbarsUseKiCadMarkup )
 {
+    wxFileName dsn( KI_TEST::GetEeschemaTestDataDir(), wxS( "SIGGEN.DSN" ) );
+    dsn.AppendDir( wxS( "issue25466" ) );
+
+    m_plugin.LoadSchematicFile( dsn.GetFullPath(), m_schematic.get() );
+
+    std::set<wxString> names;
+
+    SCH_SCREENS screens( m_schematic->Root() );
+
+    for( SCH_SCREEN* screen = screens.GetFirst(); screen; screen = screens.GetNext() )
+    {
+        for( const auto& [name, libSymbol] : screen->GetLibSymbols() )
+        {
+            for( SCH_PIN* pin : libSymbol->GetGraphicalPins() )
+                names.insert( pin->GetName() );
+        }
+    }
+
+    BOOST_CHECK( names.count( wxS( "~{LE}/HYST" ) ) );
+    BOOST_CHECK( names.count( wxS( "~{SHDN}" ) ) );
+    BOOST_CHECK( !names.count( wxS( "L~{E/}HYST" ) ) );
+
     BOOST_CHECK_EQUAL( OrcadPinNameMarkup( wxS( "\\\\C\\S\\ ADD1" ) ), wxS( "~{CS} ADD1" ) );
+    BOOST_CHECK_EQUAL( OrcadPinNameMarkup( wxS( "\\M\\C\\L\\R/Vpp" ) ), wxS( "~{MCLR}/Vpp" ) );
     BOOST_CHECK_EQUAL( OrcadPinNameMarkup( wxS( "\\\\I\\N\\T\\" ) ), wxS( "~{INT}" ) );
     BOOST_CHECK_EQUAL( OrcadPinNameMarkup( wxS( "READY" ) ), wxS( "READY" ) );
 }
@@ -7067,6 +7127,20 @@ BOOST_AUTO_TEST_CASE( WireFreePinJunctionsRetainVisibleLocalConnections )
 
     for( const wxString& reference : { wxString( "COUT1" ), wxString( "COUT2" ), wxString( "COUT3" ) } )
         BOOST_CHECK_EQUAL( terminalNetName( schematic, reference, wxS( "3" ) ), wxString( "Agnd" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( BlockInSeparateDesignWarns )
+{
+    wxFileName dsn( KI_TEST::GetEeschemaTestDataDir(), wxS( "CLAYR6.DSN" ) );
+    dsn.AppendDir( wxS( "issue26003" ) );
+
+    WX_STRING_REPORTER reporter;
+    m_plugin.SetReporter( &reporter );
+    m_plugin.LoadSchematicFile( dsn.GetFullPath(), m_schematic.get() );
+
+    BOOST_CHECK( reporter.GetMessages().Contains( wxS( "'IMU'" ) ) );
+    BOOST_CHECK( reporter.GetMessages().Contains( wxS( "'SOFT_PWR_SW'" ) ) );
 }
 
 

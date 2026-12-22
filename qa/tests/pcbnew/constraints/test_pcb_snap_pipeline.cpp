@@ -23,6 +23,7 @@
 #include <thread>
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
+#include <pcbnew_utils/board_file_utils.h>
 
 #include <board.h>
 #include <footprint.h>
@@ -42,6 +43,7 @@
 namespace
 {
 const int MM = pcbIUScale.mmToIU( 1.0 );
+const char* CTRL_BOARD = "../common/git/mdw_ctrl_board/ctrl-board.kicad_pcb";
 
 
 class HEADLESS_GAL : public KIGFX::GAL
@@ -179,10 +181,146 @@ struct PCB_SNAP_FIXTURE
         return pads;
     }
 };
+
+
+/// The board's top outline edge, moved from ctrl-board into the fixture board, with its extensions active
+struct PCB_OUTLINE_SNAP_FIXTURE : PCB_SNAP_FIXTURE
+{
+    PCB_SHAPE*     edge = nullptr;
+    const VECTOR2I cursor{ pcbIUScale.mmToIU( 180 ), pcbIUScale.mmToIU( 40.69 ) };
+
+    PCB_OUTLINE_SNAP_FIXTURE()
+    {
+        std::unique_ptr<BOARD> loaded = KI_TEST::RequireBoardFromPcbnewQAData( CTRL_BOARD );
+        const VECTOR2I         start( pcbIUScale.mmToIU( 73.66 ), pcbIUScale.mmToIU( 40.64 ) );
+        const VECTOR2I         end( pcbIUScale.mmToIU( 173.99 ), pcbIUScale.mmToIU( 40.64 ) );
+
+        for( BOARD_ITEM* item : loaded->Drawings() )
+        {
+            PCB_SHAPE* shape = dynamic_cast<PCB_SHAPE*>( item );
+
+            if( shape && shape->GetShape() == SHAPE_T::SEGMENT && shape->GetStart() == start && shape->GetEnd() == end )
+                edge = shape;
+        }
+
+        BOOST_REQUIRE( edge );
+        loaded->Remove( edge );
+        board.Add( edge );
+
+        view.SetCenter( VECTOR2D( cursor ) );
+        helper->SetUseGrid( false );
+        helper->AddConstructionItems( { edge }, true, true );
+        BOOST_REQUIRE_EQUAL( helper->ResolveSnap( cursor, LSET::AllLayersMask() ).position.y, end.y );
+    }
+
+    ~PCB_OUTLINE_SNAP_FIXTURE() { delete edge; }
+};
 } // namespace
 
 
 BOOST_AUTO_TEST_SUITE( PcbSnapPipeline )
+
+
+BOOST_FIXTURE_TEST_CASE( RemovedItemTakesItsExtensions, PCB_OUTLINE_SNAP_FIXTURE )
+{
+    board.Remove( edge );
+
+    BOOST_CHECK_EQUAL( helper->ResolveSnap( cursor, LSET::AllLayersMask() ).position, cursor );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( CommittedRemovalTakesItsExtensions, PCB_OUTLINE_SNAP_FIXTURE )
+{
+    std::vector<BOARD_ITEM*> added;
+    std::vector<BOARD_ITEM*> removed{ edge };
+    std::vector<BOARD_ITEM*> changed;
+
+    board.Remove( edge, REMOVE_MODE::BULK );
+    board.OnItemsCompositeUpdate( added, removed, changed );
+
+    BOOST_CHECK_EQUAL( helper->ResolveSnap( cursor, LSET::AllLayersMask() ).position, cursor );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( RemovedFootprintChildTakesItsExtensions, PCB_SNAP_FIXTURE )
+{
+    std::unique_ptr<BOARD> loaded = KI_TEST::RequireBoardFromPcbnewQAData( CTRL_BOARD );
+    FOOTPRINT*             footprint = nullptr;
+    PCB_SHAPE*             child = nullptr;
+
+    for( FOOTPRINT* candidate : loaded->Footprints() )
+    {
+        for( BOARD_ITEM* item : candidate->GraphicalItems() )
+        {
+            PCB_SHAPE* shape = dynamic_cast<PCB_SHAPE*>( item );
+
+            if( !child && shape && shape->GetShape() == SHAPE_T::SEGMENT && shape->GetLength() > 0 )
+            {
+                footprint = candidate;
+                child = shape;
+            }
+        }
+    }
+
+    BOOST_REQUIRE( child );
+    loaded->Remove( footprint );
+    board.Add( footprint );
+
+    // Just off the child's extension, so only that extension can pull the cursor
+    const VECTOR2D direction = VECTOR2D( child->GetEnd() - child->GetStart() ).Resize( 5 * MM );
+    const VECTOR2I cursor =
+            child->GetEnd() + VECTOR2I( direction ) + VECTOR2I( direction.Perpendicular().Resize( 50000 ) );
+
+    view.SetCenter( VECTOR2D( cursor ) );
+    helper->SetUseGrid( false );
+    helper->AddConstructionItems( { child }, true, true );
+    BOOST_REQUIRE_NE( helper->ResolveSnap( cursor, LSET::AllLayersMask() ).position, cursor );
+
+    std::vector<BOARD_ITEM*> added;
+    std::vector<BOARD_ITEM*> removed;
+    std::vector<BOARD_ITEM*> changed{ footprint };
+
+    footprint->Remove( child );
+    board.OnItemsCompositeUpdate( added, removed, changed );
+
+    BOOST_CHECK_EQUAL( helper->ResolveSnap( cursor, LSET::AllLayersMask() ).position, cursor );
+    delete child;
+}
+
+
+BOOST_FIXTURE_TEST_CASE( RemovedFootprintChildIsNotRetained, PCB_SNAP_FIXTURE )
+{
+    std::unique_ptr<BOARD> loaded = KI_TEST::RequireBoardFromPcbnewQAData( CTRL_BOARD );
+    FOOTPRINT*             footprint = nullptr;
+
+    for( FOOTPRINT* candidate : loaded->Footprints() )
+    {
+        if( !footprint && !candidate->Pads().empty() )
+            footprint = candidate;
+    }
+
+    BOOST_REQUIRE( footprint );
+    loaded->Remove( footprint );
+    board.Add( footprint );
+    view.Add( footprint );
+
+    const VECTOR2I position = footprint->Pads().front()->GetPosition();
+    view.SetCenter( VECTOR2D( position ) );
+    helper->ResolveSnap( position, LSET::AllLayersMask() );
+
+    BOARD_ITEM* pad = helper->GetSnapped();
+    BOOST_REQUIRE( pad && pad->GetParentFootprint() == footprint );
+
+    std::vector<BOARD_ITEM*> added;
+    std::vector<BOARD_ITEM*> removed;
+    std::vector<BOARD_ITEM*> changed{ footprint };
+
+    footprint->Remove( pad );
+    board.OnItemsCompositeUpdate( added, removed, changed );
+
+    BOOST_CHECK_NE( helper->GetSnapped(), pad );
+    delete pad;
+}
 
 
 BOOST_FIXTURE_TEST_CASE( DisabledSnapUsesGridWhenEnabled, PCB_SNAP_FIXTURE )
@@ -207,6 +345,25 @@ BOOST_FIXTURE_TEST_CASE( DisabledSnapUsesCursorWhenGridDisabled, PCB_SNAP_FIXTUR
 
     BOOST_CHECK_EQUAL( result.position, cursor );
     BOOST_CHECK_EQUAL( helper->GetSnapped(), nullptr );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( DiagonalAngleBranchGridsTheProjectedPoint, PCB_SNAP_FIXTURE )
+{
+    // Shift in the point editor drops object snaps, which leaves the angle branch and the grid
+    helper->SetSnap( false );
+    helper->SetUseGrid( true );
+    helper->SetAngleRestriction( VECTOR2I( 0, 0 ), 45.0 );
+
+    SNAP_RESULT result = helper->ResolveSnap( { 7 * MM, 3 * MM }, LSET::AllLayersMask() );
+
+    BOOST_CHECK_EQUAL( result.position, VECTOR2I( 5 * MM, 5 * MM ) );
+
+    // Grid snapping Never leaves the helper's grid flag set
+    options.m_gridSnapping = KIGFX::GRID_SNAPPING::NEVER;
+    result = helper->ResolveSnap( { 7 * MM, 3200000 }, LSET::AllLayersMask() );
+
+    BOOST_CHECK_EQUAL( result.position, VECTOR2I( 5100000, 5100000 ) );
 }
 
 
@@ -240,6 +397,18 @@ BOOST_FIXTURE_TEST_CASE( IntrinsicAnchorWinsOverConstructionLine, PCB_SNAP_FIXTU
     SNAP_RESULT result = helper->ResolveSnap( cursor, LSET( { F_Cu } ) );
     BOOST_CHECK_EQUAL( result.position, track->GetStart() );
     BOOST_CHECK_EQUAL( helper->GetSnapped(), track );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( DiagonalSnapLineIgnoresGridWhenGridDisabled, PCB_SNAP_FIXTURE )
+{
+    helper->SetUseGrid( false );
+    helper->SetSnapLineDirections( { { 1, 1 } } );
+    helper->SetSnapLineOrigin( { 0, 0 } );
+
+    SNAP_RESULT result = helper->ResolveSnap( { 1400000, 1410000 }, LSET( { F_Cu } ) );
+
+    BOOST_CHECK_EQUAL( result.position, VECTOR2I( 1405000, 1405000 ) );
 }
 
 
@@ -670,6 +839,48 @@ BOOST_FIXTURE_TEST_CASE( RectangleInteriorDoesNotCaptureCursor, PCB_SNAP_FIXTURE
     SNAP_RESULT result = helper->ResolveSnap( cursor, LSET( { F_SilkS } ) );
 
     BOOST_CHECK_EQUAL( result.position, cursor );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( ChainedSegmentReleasesGuideAtSnapOut, PCB_SNAP_FIXTURE )
+{
+    // The second segment of a chained line, dragged away from the first segment's horizontal guide
+    const VECTOR2I start( pcbIUScale.mmToIU( 152 ), pcbIUScale.mmToIU( 102 ) );
+    PCB_SHAPE*     previous = AddSegment( { pcbIUScale.mmToIU( 140 ), start.y }, start );
+    view.SetCenter( start );
+    helper->SetUseGrid( false );
+
+    helper->ResolveSnap( start, LSET( { F_SilkS } ) );
+    BOOST_REQUIRE_EQUAL( helper->GetSnapped(), previous );
+    helper->SetSkipPoint( start );
+
+    const VECTOR2I end = start + VECTOR2I( helper->SnapRange() * 3, helper->SnapOut() + helper->SnapRange() / 10 );
+    SNAP_RESULT    result;
+
+    for( int step = 1; step <= 12; ++step )
+        result = helper->ResolveSnap( start + ( end - start ) * step / 12, LSET( { F_SilkS } ) );
+
+    BOOST_CHECK_EQUAL( result.position, end );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( AngleBranchRetentionEndsWithItsOrigin, PCB_SNAP_FIXTURE )
+{
+    // A 90 degree corner drag that ends vertical, then a drag of another corner leaning horizontal
+    // by less than the ranking hysteresis
+    const int      px = KiROUND( view.ToWorld( 1.0 ) );
+    const VECTOR2I first( 2 * MM, 2 * MM );
+    const VECTOR2I second = first + VECTOR2I( 0, -27 * px );
+    helper->SetUseGrid( false );
+
+    helper->SetAngleRestriction( first, 90.0 );
+    BOOST_REQUIRE_EQUAL( helper->ResolveSnap( first + VECTOR2I( 2 * px, -27 * px ), LSET( { F_SilkS } ) ).position.x,
+                         first.x );
+
+    helper->SetAngleRestriction( second, 90.0 );
+    SNAP_RESULT result = helper->ResolveSnap( second + VECTOR2I( 6 * px, -3 * px ), LSET( { F_SilkS } ) );
+
+    BOOST_CHECK_EQUAL( result.position.y, second.y );
 }
 
 

@@ -22,6 +22,9 @@ include_directories(
 # Get the GAL Target
 add_subdirectory( gal )
 
+# Get the RHI (Rendering Hardware Interface) library
+add_subdirectory( rhi )
+
 # Get the netlist reader library
 add_subdirectory( netlist_reader )
 
@@ -56,8 +59,9 @@ add_custom_target(
 add_custom_target(
     banned_functions ALL
     COMMAND ${CMAKE_COMMAND}
-        -DBANNED_DIRS="${PROJECT_SOURCE_DIR}/common/io;${PROJECT_SOURCE_DIR}/pcbnew/pcb_io;${PROJECT_SOURCE_DIR}/eeschema/sch_io"
-        -P ${KICAD_CMAKE_MODULE_PATH}/CheckBannedFunctions.cmake
+        "-DBANNED_DIRS=${PROJECT_SOURCE_DIR}/common/io;${PROJECT_SOURCE_DIR}/pcbnew/pcb_io;${PROJECT_SOURCE_DIR}/eeschema/sch_io"
+        -P "${KICAD_CMAKE_MODULE_PATH}/CheckBannedFunctions.cmake"
+    VERBATIM
 )
 
 if( NOT (${CMAKE_CURRENT_SOURCE_DIR} STREQUAL ${CMAKE_CURRENT_BINARY_DIR} ) )
@@ -101,30 +105,19 @@ set( KICOMMON_SRCS
     kicad_gl/gl_context_mgr.cpp
 
     # Git
-    git/git_add_to_index_handler.cpp
     git/git_branch_handler.cpp
     git/git_clone_handler.cpp
-    git/git_commit_handler.cpp
     git/git_config_handler.cpp
     git/git_compare_handler.cpp
     git/kigit_driver_registry.cpp
     git/kigit_merge_blob_utils.cpp
+    git/kigit_platform_install.cpp
     git/git_init_handler.cpp
-    git/project_git_utils.cpp
-    git/git_pull_handler.cpp
-    git/git_push_handler.cpp
-    git/git_remove_from_index_handler.cpp
+    git/project_git_hash.cpp
     git/git_remove_vcs_handler.cpp
-    git/git_resolve_conflict_handler.cpp
-    git/git_revert_handler.cpp
-    git/git_status_handler.cpp
     git/git_switch_branch_handler.cpp
-    git/git_sync_handler.cpp
-    git/kicad_git_common.cpp
-    git/kicad_git_errors.cpp
-    git/git_backend.cpp
-    git/kigit_orphan_registry.cpp
-    git/libgit_backend.cpp
+    git/git_library_members.cpp
+    git/text_diff.cpp
 
     # Diff/merge engine
     diff_merge/auto_resolution.cpp
@@ -148,6 +141,7 @@ set( KICOMMON_SRCS
     jobs/job.cpp
     jobs/job_dispatcher.cpp
     jobs/job_registry.cpp
+    jobs/jobs_output.cpp
     jobs/jobs_output_archive.cpp
     jobs/jobs_output_folder.cpp
     jobs/job_export_bom.cpp
@@ -156,6 +150,7 @@ set( KICOMMON_SRCS
     jobs/job_export_pcb_gerber.cpp
     jobs/job_export_pcb_gerbers.cpp
     jobs/job_export_pcb_hpgl.cpp
+    jobs/job_export_pcb_hyperlynx.cpp
     jobs/job_export_pcb_ipc2581.cpp
     jobs/job_export_pcb_fab.cpp
     jobs/job_export_pcb_ipcd356.cpp
@@ -170,6 +165,7 @@ set( KICOMMON_SRCS
     jobs/job_export_pcb_ps.cpp
     jobs/job_export_pcb_svg.cpp
     jobs/job_export_pcb_gencad.cpp
+    jobs/job_export_pcb_specctra_dsn.cpp
     jobs/job_export_pcb_3d.cpp
     jobs/job_export_sch_netlist.cpp
     jobs/job_export_sch_plot.cpp
@@ -181,12 +177,14 @@ set( KICOMMON_SRCS
     jobs/jobset.cpp
     jobs/job_fp_export_svg.cpp
     jobs/job_fp_upgrade.cpp
+    jobs/job_fp_downgrade.cpp
     jobs/job_gerber_diff.cpp
     jobs/job_gerber_export_png.cpp
     jobs/job_gerber_info.cpp
     jobs/job_import_utils.cpp
     jobs/job_pcb_import.cpp
     jobs/job_sch_import.cpp
+    jobs/job_sch_link_footprints.cpp
     jobs/job_pcb_render.cpp
     jobs/job_pcb_drc.cpp
     jobs/job_diff_base.cpp
@@ -198,8 +196,11 @@ set( KICOMMON_SRCS
     jobs/job_sch_erc.cpp
     jobs/job_sym_export_svg.cpp
     jobs/job_sym_upgrade.cpp
+    jobs/job_sym_downgrade.cpp
     jobs/job_pcb_upgrade.cpp
+    jobs/job_pcb_downgrade.cpp
     jobs/job_sch_upgrade.cpp
+    jobs/job_sch_downgrade.cpp
 
     local_history.cpp
     history_lock.cpp
@@ -233,6 +234,7 @@ set( KICOMMON_SRCS
     project/net_settings.cpp
     project/project_archiver.cpp
     project/project_file.cpp
+    project/project_file_downgrade.cpp
     project/project_local_settings.cpp
     project/tuning_profiles.cpp
 
@@ -254,6 +256,14 @@ set( KICOMMON_SRCS
     dialogs/dialog_rc_job_base.cpp
     dialogs/dialog_restore_local_history.cpp
     dialogs/dialog_HTML_reporter_base.cpp
+    dialogs/git/workspace_item_files.cpp
+    dialogs/git/workspace_listing.cpp
+    dialogs/dialog_mdw_release.cpp
+    dialogs/dialog_mdw_release_base.cpp
+    dialogs/mdw_library_checkin_rows.cpp
+    dialogs/git/workspace_search_query.cpp
+    dialogs/git/workspace_detail.cpp
+    dialogs/git/workspace_tree.cpp
     dialogs/panel_startwizard_libraries_base.cpp
     dialogs/panel_startwizard_privacy_base.cpp
     dialogs/panel_startwizard_settings_base.cpp
@@ -261,6 +271,8 @@ set( KICOMMON_SRCS
     grid_tricks.cpp
     widgets/aui_json_serializer.cpp
     widgets/bitmap_button.cpp
+    widgets/field_warning_icon.cpp
+    widgets/file_checklist_ctrl.cpp
     widgets/grid_combobox.cpp
     widgets/grid_icon_text_helpers.cpp
     widgets/grid_text_button_helpers.cpp
@@ -268,19 +280,27 @@ set( KICOMMON_SRCS
     widgets/html_window.cpp
     widgets/indicator_icon.cpp
     widgets/kistatusbar.cpp
+    widgets/kistatusbar_popup.cpp
+    widgets/mdw_change_orders.cpp
     widgets/number_badge.cpp
     widgets/progress_reporter_base.cpp
     widgets/report_severity.cpp
     widgets/std_bitmap_button.cpp
+    widgets/text_ctrl_eval.cpp
     widgets/ui_common.cpp
     widgets/up_down_tree.cpp
     widgets/wx_collapsible_pane.cpp
+    widgets/wx_dataviewctrl.cpp
+    widgets/wx_dirpickerctrl.cpp
+    widgets/wx_filepickerctrl.cpp
     widgets/wx_grid.cpp
     widgets/wx_data_view_hyperlink_renderer.cpp
     widgets/wx_html_report_panel.cpp
     widgets/wx_html_report_panel_base.cpp
     widgets/wx_html_report_box.cpp
 
+    database/access_fast_exit.cpp
+    database/database_autofill.cpp
     database/database_lib_settings.cpp
 
     design_block.cpp
@@ -306,6 +326,7 @@ set( KICOMMON_SRCS
     dpi_scaling.cpp
     dpi_scaling_common.cpp
     dsnlexer.cpp
+    eda_cursor_broadcaster.cpp
     eda_doc.cpp
     eda_pattern_match.cpp
     eda_units.cpp
@@ -375,16 +396,77 @@ set( KICOMMON_SRCS
     api/api_plugin.cpp
     api/api_plugin_manager.cpp
     api/api_server.cpp
+    api/api_task_scheduler.cpp
     api/api_utils.cpp
     api/cross_probe_client.cpp
     api/python_manager.cpp
     api/serializable.cpp
+
+    mdw/client/mdw_baseline.cpp
+    mdw/client/mdw_baseline_design.cpp
+    mdw/client/mdw_bom.cpp
+    mdw/client/mdw_client.cpp
+    mdw/client/mdw_compare_doc.cpp
+    mdw/client/mdw_overwritten_parts.cpp
+    mdw/client/mdw_paged_read.cpp
+    mdw/client/mdw_pending_changes.cpp
+    mdw/client/mdw_project_follower.cpp
+    mdw/client/mdw_eco.cpp
+    mdw/client/mdw_event_notice.cpp
+    mdw/client/mdw_file_lock.cpp
+    mdw/client/mdw_library.cpp
+    mdw/client/mdw_lifecycle.cpp
+    mdw/client/mdw_library_sources.cpp
+    mdw/client/mdw_op.cpp
+    mdw/client/mdw_part.cpp
+    mdw/client/mdw_part_catalog.cpp
+    mdw/client/mdw_item.cpp
+    mdw/client/mdw_item_locator.cpp
+    mdw/client/mdw_project_file.cpp
+    mdw/client/mdw_project_ref.cpp
+    mdw/client/mdw_release_readiness.cpp
+    mdw/client/mdw_review.cpp
+    mdw/client/mdw_revision_copy.cpp
+    mdw/client/mdw_search.cpp
+    mdw/client/mdw_source.cpp
+    mdw/mdw_backend.cpp
+    mdw/mdw_backend_registry.cpp
+    mdw/mdw_backend_supervisor.cpp
+    mdw/mdw_claim_text.cpp
+    mdw/mdw_credentials.cpp
+    mdw/mdw_dirty_tracker.cpp
+    mdw/mdw_event_bus.cpp
+    mdw/mdw_event_ingress.cpp
+    mdw/mdw_framework.cpp
+    mdw/mdw_lock_tracker.cpp
+    mdw/mdw_setup.cpp
+    mdw/mdw_session.cpp
+    mdw/mdw_serial_worker.cpp
+    mdw/mdw_types.cpp
+    mdw/mdw_workspace_service.cpp
+    widgets/mdw_document_tracker.cpp
+    widgets/mdw_editing.cpp
+    widgets/mdw_status_pill.cpp
+    widgets/mdw_member_index.cpp
+    widgets/mdw_part_controller.cpp
+    widgets/mdw_part_state.cpp
+    mdw_part_link.cpp
 
     startwizard/startwizard.cpp
     startwizard/startwizard_provider_libraries.cpp
     startwizard/startwizard_provider_privacy.cpp
     startwizard/startwizard_provider_settings.cpp
     )
+
+if( APPLE )
+    list( APPEND KICOMMON_SRCS rhi/rhi_metal_view.mm )
+    set_source_files_properties( rhi/rhi_metal_view.mm
+        PROPERTIES
+            LANGUAGE OBJCXX
+            COMPILE_FLAGS "-fobjc-arc"
+            SKIP_PRECOMPILE_HEADERS ON
+    )
+endif()
 
 if( UNIX AND NOT APPLE )
     list( APPEND KICOMMON_SRCS
@@ -458,6 +540,61 @@ else()
     list( APPEND KICOMMON_SRCS ${CMAKE_SOURCE_DIR}/kicadopenapi/recording/video_encoder_none.cpp )
 endif()
 
+# Git plumbing the Version Control pane shares with the kicad-mdw-git backend. It links neither
+# kicommon nor KIPLATFORM::SECRETS, so the backend can link it without reaching the vault. kicommon
+# compiles the same sources rather than linking the archive, so its exports stay its own
+set( KIGIT_SRCS
+    git/git_backend.cpp
+    git/git_commit_handler.cpp
+    git/git_pull_handler.cpp
+    git/git_push_handler.cpp
+    git/git_repo_mixin.cpp
+    git/git_status_handler.cpp
+    git/git_transfer_busy.cpp
+    git/kicad_git_common.cpp
+    git/kicad_git_errors.cpp
+    git/kigit_author.cpp
+    git/kigit_failure.cpp
+    git/kigit_ignore.cpp
+    git/kigit_known_hosts.cpp
+    git/kigit_lock_retry.cpp
+    git/kigit_orphan_registry.cpp
+    git/kigit_platform.cpp
+    git/kigit_remote_url.cpp
+    git/kigit_ssh_keys.cpp
+    git/kigit_symbol_split.cpp
+    git/kigit_transport.cpp
+    git/libgit_backend.cpp
+    git/libgit_backend_history.cpp
+    git/libgit_backend_refs.cpp
+    git/project_git_utils.cpp
+    )
+
+list( APPEND KICOMMON_SRCS ${KIGIT_SRCS} )
+
+# The git core reports transfers through UTIL::OBSERVABLE, whose core library would bring wx's GUI libraries along
+add_library( kigit STATIC
+    ${KIGIT_SRCS}
+    ${CMAKE_SOURCE_DIR}/libs/core/observable.cpp
+    )
+
+# It needs wxBase alone, which each executable that links it finds for itself
+target_link_libraries( kigit
+    PUBLIC
+        ${LIBGIT2_LIBRARIES}
+        Boost::headers
+    PRIVATE
+        nlohmann_json
+        picosha2
+    )
+
+target_include_directories( kigit
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/libs/core/include
+    )
+
 add_library( kicommon SHARED
     ${KICOMMON_SRCS}
     )
@@ -489,6 +626,8 @@ set_target_properties(kicommon PROPERTIES CXX_VISIBILITY_PRESET hidden)
 target_link_libraries( kicommon
     core
     kiapi
+    kimdwproto
+    mdw_runtime
     kimath
     kinng
     kiplatform
@@ -515,6 +654,19 @@ target_link_libraries( kicommon
    	${HarfBuzz_LIBRARIES}
 	${Fontconfig_LIBRARIES}
     )
+
+if( APPLE )
+    target_link_libraries( kicommon
+        "-framework Metal"
+        "-framework QuartzCore"
+        "-framework AppKit"
+    )
+endif()
+
+if( WIN32 )
+    # access_fast_exit.cpp flushes the OLE clipboard
+    target_link_libraries( kicommon ole32 )
+endif()
 
 
 if( KICAD_USE_SENTRY )
@@ -580,6 +732,7 @@ target_include_directories( kicommon
     PUBLIC
         .
         ${CMAKE_BINARY_DIR}
+        ${CMAKE_SOURCE_DIR}/mdw/runtime/include
         $<TARGET_PROPERTY:dynamic_bitset,INTERFACE_INCLUDE_DIRECTORIES>
         $<TARGET_PROPERTY:magic_enum,INTERFACE_INCLUDE_DIRECTORIES>
         $<TARGET_PROPERTY:pegtl,INTERFACE_INCLUDE_DIRECTORIES>
@@ -606,14 +759,59 @@ set( COMMON_ABOUT_DLG_SRCS
     )
 
 set( COMMON_GIT_DLG_SRCS
-    dialogs/git/dialog_git_commit.cpp
     dialogs/git/dialog_git_switch.cpp
+    dialogs/git/dialog_mdw_design_release.cpp
+    dialogs/git/dialog_mdw_design_release_base.cpp
+    dialogs/git/dialog_mdw_record_exception_base.cpp
+    dialogs/git/mdw_design_parts.cpp
+    dialogs/git/dialog_mdw_change_orders.cpp
+    dialogs/git/dialog_mdw_change_orders_base.cpp
     dialogs/git/dialog_git_credentials.cpp
+    dialogs/git/git_credentials_prompt.cpp
     dialogs/git/dialog_git_credentials_base.cpp
     dialogs/git/dialog_git_repository.cpp
     dialogs/git/dialog_git_repository_base.cpp
+    dialogs/git/dialog_text_diff.cpp
+    dialogs/git/dialog_text_diff_base.cpp
+    dialogs/git/dialog_git_identity.cpp
+    dialogs/git/dialog_git_identity_base.cpp
+    dialogs/git/dialog_git_new_tag.cpp
+    dialogs/git/dialog_git_new_tag_base.cpp
+    dialogs/git/dialog_git_remote.cpp
+    dialogs/git/dialog_git_remote_base.cpp
+    dialogs/git/dialog_git_advanced_base.cpp
+    dialogs/git/git_advanced_dialog.cpp
+    dialogs/git/git_commit_pane.cpp
+    dialogs/git/git_commit_pane_base.cpp
+    dialogs/git/git_file_diff_area.cpp
+    dialogs/git/git_status_entries.cpp
+    dialogs/git/git_transfer.cpp
+    dialogs/git/git_ui_utils.cpp
+    dialogs/git/merge_conflict_prompt.cpp
+    dialogs/git/panel_git_branches.cpp
+    dialogs/git/panel_git_branches_base.cpp
+    dialogs/git/panel_git_history.cpp
+    dialogs/git/panel_git_history_base.cpp
+    dialogs/git/panel_git_remotes.cpp
+    dialogs/git/panel_git_remotes_base.cpp
+    dialogs/git/panel_git_repository.cpp
+    dialogs/git/panel_git_repository_base.cpp
+    dialogs/git/panel_git_stashes.cpp
+    dialogs/git/panel_git_stashes_base.cpp
+    dialogs/git/panel_git_tags.cpp
+    dialogs/git/panel_git_tags_base.cpp
+    dialogs/git/dialog_design_workspace.cpp
+    dialogs/git/panel_git_workspace.cpp
+    dialogs/git/dialog_mdw_part_history.cpp
+    dialogs/git/dialog_mdw_part_history_base.cpp
+    dialogs/git/panel_mdw_versions.cpp
+    dialogs/git/panel_mdw_versions_base.cpp
+    dialogs/git/panel_git_workspace_base.cpp
+    dialogs/git/workspace_tree_model.cpp
     dialogs/git/panel_git_repos.cpp
     dialogs/git/panel_git_repos_base.cpp
+    dialogs/git/mdw_connection_prompt.cpp
+    dialogs/git/dialog_mdw_sign_in_base.cpp
 
     )
 
@@ -631,6 +829,7 @@ set( COMMON_DLG_SRCS
     dialogs/dialog_kicad_diff_base.cpp
     dialogs/dialog_kicad_merge_3way.cpp
     dialogs/dialog_kicad_merge_3way_base.cpp
+    dialogs/dialog_convert_image_to_outlines.cpp
     dialogs/dialog_color_picker.cpp
     dialogs/dialog_color_picker_base.cpp
     dialogs/dialog_configure_paths.cpp
@@ -648,6 +847,8 @@ set( COMMON_DLG_SRCS
     dialogs/dialog_hotkey_list.cpp
     dialogs/dialog_import_choose_project.cpp
     dialogs/dialog_import_choose_project_base.cpp
+    dialogs/dialog_import_gfx.cpp
+    dialogs/dialog_import_gfx_base.cpp
     dialogs/dialog_multi_unit_entry.cpp
     dialogs/dialog_page_settings_base.cpp
     dialogs/dialog_paste_special.cpp
@@ -655,6 +856,10 @@ set( COMMON_DLG_SRCS
     dialogs/dialog_plugin_options.cpp
     dialogs/dialog_plugin_options_base.cpp
     dialogs/dialog_text_entry_base.cpp
+    dialogs/dialog_downgrade_report.cpp
+    dialogs/dialog_downgrade_report_base.cpp
+    dialogs/dialog_export_older_version.cpp
+    dialogs/dialog_export_older_version_base.cpp
     dialogs/dialog_page_settings.cpp
     dialogs/dialog_print_generic.cpp
     dialogs/dialog_print_generic_base.cpp
@@ -672,6 +877,17 @@ set( COMMON_DLG_SRCS
     dialogs/panel_color_settings.cpp
     dialogs/panel_common_settings.cpp
     dialogs/panel_common_settings_base.cpp
+    dialogs/dialog_library_source_setup.cpp
+    dialogs/dialog_library_source_setup_base.cpp
+    dialogs/dialog_mdw_library_checkin.cpp
+    dialogs/dialog_mdw_library_checkin_base.cpp
+    dialogs/dialog_workspace_config.cpp
+    dialogs/dialog_workspace_config_base.cpp
+    widgets/mdw_library_notice.cpp
+    widgets/mdw_part_actions.cpp
+    widgets/mdw_workspace_strip.cpp
+    dialogs/panel_workspace_settings.cpp
+    dialogs/panel_workspace_settings_base.cpp
     dialogs/panel_design_block_lib_table_base.cpp
     dialogs/panel_design_block_lib_table.cpp
     dialogs/panel_embedded_files.cpp
@@ -708,8 +924,6 @@ set( COMMON_DLG_SRCS
     dialogs/panel_toolbar_customization.cpp
     dialogs/panel_toolbar_customization_base.cpp
 
-    dialogs/rule_editor_dialog_base.cpp
-
     libraries/lib_table_grid_data_model.cpp
     )
 
@@ -740,6 +954,7 @@ set( COMMON_WIDGET_SRCS
     widgets/grid_checkbox.cpp
     widgets/grid_color_swatch_helpers.cpp
     widgets/wx_infobar.cpp
+    widgets/mdw_save_prompt.cpp
     widgets/editor_tabs_panel.cpp
     widgets/kicad_tab_art.cpp
     widgets/layer_box_selector.cpp
@@ -756,7 +971,6 @@ set( COMMON_WIDGET_SRCS
     widgets/search_pane_tab.cpp
     widgets/split_button.cpp
     widgets/stepped_slider.cpp
-    widgets/text_ctrl_eval.cpp
     widgets/margin_offset_binder.cpp
     widgets/unit_binder.cpp
     widgets/widget_save_restore.cpp
@@ -765,7 +979,6 @@ set( COMMON_WIDGET_SRCS
     widgets/wx_aui_utils.cpp
     widgets/wx_busy_indicator.cpp
     widgets/wx_combobox.cpp
-    widgets/wx_dataviewctrl.cpp
     widgets/wx_debounced_action.cpp
     widgets/wx_ellipsized_static_text.cpp
     widgets/wx_listbox.cpp
@@ -819,6 +1032,7 @@ set( PLOTTERS_CONTROL_SRCS
     plotters/PDF_plotter.cpp
     plotters/pdf_stroke_font.cpp
     plotters/pdf_outline_font.cpp
+    plotters/pdf_unicode.cpp
     plotters/PNG_plotter.cpp
     plotters/PS_plotter.cpp
     plotters/SVG_plotter.cpp
@@ -871,6 +1085,10 @@ set( COMMON_IO_SRCS
     io/easypc/easypc_file.cpp
     io/easypc/easypc_text_metrics.cpp
 
+    # TARGET 3001!
+    io/target3001/target3001_fonts.cpp
+    io/target3001/target3001_parser.cpp
+
     # P-CAD
     io/pcad/s_expr_loader.cpp
 
@@ -900,6 +1118,7 @@ set ( COMMON_TRANSLINE_CALCULATION_SRCS
     )
 
 set( COMMON_IMPORT_GFX_SRCS
+    import_gfx/bitmap_import_plugin.cpp
     import_gfx/graphics_import_mgr.cpp
     import_gfx/graphics_importer.cpp
     import_gfx/graphics_importer_buffer.cpp
@@ -922,9 +1141,11 @@ set( COMMON_SRCS
     ${COMMON_TRANSLINE_CALCULATION_SRCS}
     track_width_calculations.cpp
     pth_hole_size.cpp
+    r_divider_solver.cpp
     base_screen.cpp
     bin_mod.cpp
     bitmap_base.cpp
+    bitmap_tracing.cpp
     board_printout.cpp
     clipboard.cpp
     column_formatter.cpp
@@ -969,6 +1190,7 @@ set( COMMON_SRCS
     render_settings.cpp
     render_utils.cpp
     status_popup.cpp
+    symbol_library_query.cpp
     line_ending.cpp
     stroke_params.cpp
     table_io.cpp
@@ -985,6 +1207,7 @@ set( COMMON_SRCS
     diff_merge/diff_renderer_gal.cpp
     diff_merge/diff_renderer_plotter.cpp
     diff_merge/diff_job_output.cpp
+    diff_merge/lib_element_diff.cpp
 
     origin_viewitem.cpp
 
@@ -1037,7 +1260,14 @@ set( COMMON_SRCS
     properties/property_mgr.cpp
     properties/std_optional_variants.cpp
 
+    database/access_engine_mutex.cpp
+    database/database_backend.cpp
     database/database_connection.cpp
+    database/db_backend_support.cpp
+    database/db_worker_thread.cpp
+    database/odbc_backend.cpp
+    database/sqlite_backend.cpp
+    database/database_value.cpp
 
     http_lib/http_lib_connection.cpp
     http_lib/http_lib_settings.cpp
@@ -1049,6 +1279,12 @@ set( COMMON_SRCS
 if( UNIX AND NOT APPLE )
     list( APPEND COMMON_SRCS
         spacenav/spnav_2d_plugin.cpp
+    )
+endif()
+
+if( WIN32 )
+    list( APPEND COMMON_SRCS
+        database/ace_backend.cpp
     )
 endif()
 
@@ -1101,12 +1337,14 @@ target_link_libraries( common
     gal
     nanosvg
     dxflib_qcad
+    potrace
     tinyspline_lib
     nlohmann_json
     compoundfilereader
     Boost::headers
     # Database support needs these two
     nanodbc # for now; maybe hoist out of common
+    ${KICAD_SQLITE3_TARGET}
     Boost::locale
     ${wxWidgets_LIBRARIES}
     ${EXTRA_LIBS}
@@ -1119,6 +1357,11 @@ target_link_libraries( common
 if( KICAD_USE_SENTRY )
     target_link_libraries( common
         sentry )
+endif()
+
+if( WIN32 )
+    # The Access backend talks ADO through COM and maps drive letters to UNC names
+    target_link_libraries( common ole32 oleaut32 mpr )
 endif()
 
 target_include_directories( common
@@ -1155,6 +1398,7 @@ set( PCB_COMMON_SRCS
     ${CMAKE_SOURCE_DIR}/pcbnew/router/pns_meander.cpp               #needed by board_design_settings.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/board_tables/generated_table_refresh.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/board_tables/generated_table_schema.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/board_tables/stackup_table_model.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/drill/drill_enumerator.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/exporters/fab_model/fab_pin.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/exporters/fab_model/fab_drill.cpp
@@ -1171,6 +1415,7 @@ set( PCB_COMMON_SRCS
     ${CMAKE_SOURCE_DIR}/pcbnew/drill/drill_chart_template.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/drill/drill_symbol_assigner.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/board.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/board_item_index.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/board_exchange_footprint.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/board_text_var_adapter.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/component_classes/component_class.cpp
@@ -1182,6 +1427,7 @@ set( PCB_COMMON_SRCS
     ${CMAKE_SOURCE_DIR}/pcbnew/pcb_dimension.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/pcb_shape.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/pcb_group.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/pcb_3d_body.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/constraints/constraint_builder.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/constraints/constraint_copy.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/constraints/pcb_constraint.cpp
@@ -1203,6 +1449,7 @@ set( PCB_COMMON_SRCS
     ${CMAKE_SOURCE_DIR}/pcbnew/pcb_reference_image.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/pcb_field.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/pcb_drill_chart.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/pcb_stackup_table.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/pcb_generated_table.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/pcb_drill_map.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/pcb_table.cpp
@@ -1215,6 +1462,7 @@ set( PCB_COMMON_SRCS
     ${CMAKE_SOURCE_DIR}/pcbnew/pcb_track.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/pcb_generator.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/zone.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/zone_filler.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/zone_utils.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/collectors.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/connectivity/connectivity_algo.cpp
@@ -1229,7 +1477,7 @@ set( PCB_COMMON_SRCS
     ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_rule.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_rule_condition.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_rule_parser.cpp
-    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_provider.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/footprint_editor_settings.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/generators_mgr.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/kicad_clipboard.cpp

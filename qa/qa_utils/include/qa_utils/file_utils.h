@@ -21,8 +21,12 @@
 
 #include <filesystem>
 
+#include <boost/test/detail/global_typedef.hpp>
+#include <boost/test/tools/assertion_result.hpp>
+
 #include <wx/string.h>
 
+#include <gestfich.h>
 #include <wx_filename.h>
 
 
@@ -38,7 +42,8 @@ class SCOPED_TEMP_DIR
 {
 public:
     /**
-     * Create a temporary directory with a unique name based on the given prefix.
+     * Create a temporary directory with a unique name based on the given prefix and
+     * optional suffix.
      *
      * The directory is removed on destruction unless the environment variable
      * KICAD_QA_KEEP_TEMP, when interpreted as a comma-separated list of
@@ -46,8 +51,9 @@ public:
      * temporary directories created by this class.
      *
      * @param aPrefix Prefix for the temporary directory name
+     * @param aSuffix Suffix for the temporary directory name (optional)
      */
-    SCOPED_TEMP_DIR( const wxString& aPrefix );
+    SCOPED_TEMP_DIR( const wxString& aPrefix, const wxString& aSuffix = wxEmptyString );
 
     ~SCOPED_TEMP_DIR();
 
@@ -59,7 +65,7 @@ public:
     const std::filesystem::path& Path() const { return m_path; }
 
     /// Get the path to the temporary directory as a wxString.
-    wxString PathStr() const { return wxString::FromUTF8( m_path.string() ); }
+    wxString PathStr() const { return FromFsPath( m_path ); }
 
     /**
      * Get the path to a direct child of the temporary directory as a wxString,
@@ -80,6 +86,8 @@ public:
     /**
      * Create and return the path to a direct child directory.
      *
+     * @param aName Name of the child directory, must be a single path component
+     * @throws std::invalid_argument if aName is not a single path component
      * @throws std::runtime_error if the directory cannot be created
      */
     std::filesystem::path CreateChildDir( const wxString& aName ) const;
@@ -87,6 +95,8 @@ public:
     /**
      * Create and return the path to a direct child directory as a wxString.
      *
+     * @param aName Name of the child directory, must be a single path component
+     * @throws std::invalid_argument if aName is not a single path component
      * @throws std::runtime_error if the directory cannot be created
      */
     wxString CreateChildDirStr( const wxString& aName ) const;
@@ -94,6 +104,8 @@ public:
     /**
      * Create and return the path to a direct child file.
      *
+     * @param aName Name of the child file, must be a single path component
+     * @throws std::invalid_argument if aName is not a single path component
      * @throws std::runtime_error if the file cannot be created
      */
     std::filesystem::path CreateChildFile( const wxString& aName ) const;
@@ -101,6 +113,8 @@ public:
     /**
      * Create and return the path to a direct child file as a wxString.
      *
+     * @param aName Name of the child file, must be a single path component
+     * @throws std::invalid_argument if aName is not a single path component
      * @throws std::runtime_error if the file cannot be created
      */
     wxString CreateChildFileStr( const wxString& aName ) const;
@@ -188,5 +202,10 @@ public:
 private:
     SCOPED_TEMP_DIR m_dir;
 };
+
+/**
+ * A Boost precondition for a test that makes a save fail by clearing a file's write bits, which the superuser ignores.
+ */
+boost::test_tools::assertion_result WriteBitsBind( boost::unit_test::test_unit_id );
 
 } // namespace KI_TEST

@@ -43,6 +43,7 @@
 #include <widgets/grid_text_button_helpers.h>
 #include <widgets/grid_text_helpers.h>
 #include <widgets/std_bitmap_button.h>
+#include <widgets/wx_filepickerctrl.h>
 #include <widgets/ui_common.h>
 #include <wx/ffile.h>
 #include <wx/filedlg.h>
@@ -56,6 +57,15 @@
 #else
 #define COLUMN_MARGIN 15
 #endif
+
+
+static constexpr int MAX_COL_WIDTH = 100000;
+
+
+static bool isValidColumnWidth( int aWidth )
+{
+    return aWidth > 0 && aWidth <= MAX_COL_WIDTH;
+}
 
 
 namespace
@@ -233,7 +243,7 @@ void FIELDS_TABLE_GRID_TRICKS::doPopupSelection( wxCommandEvent& aEvent )
         else
             m_dialog->ClearModify();
 
-        m_grid->ForceRefresh();
+        m_dialog->refreshAfterCellEdit();
     }
     else if( aEvent.GetId() == MYID_CLEAR_CELL )
     {
@@ -245,7 +255,7 @@ void FIELDS_TABLE_GRID_TRICKS::doPopupSelection( wxCommandEvent& aEvent )
         else
             m_dialog->ClearModify();
 
-        m_grid->ForceRefresh();
+        m_dialog->refreshAfterCellEdit();
     }
     else
     {
@@ -277,7 +287,6 @@ DIALOG_FIELDS_TABLE::DIALOG_FIELDS_TABLE( wxWindow* aParent, FIELDS_TABLE_SETTIN
     m_bRefresh->SetBitmap( KiBitmapBundle( BITMAPS::small_refresh ) );
     m_bMenu->SetBitmap( KiBitmapBundle( BITMAPS::config ) );
     m_bRefreshPreview->SetBitmap( KiBitmapBundle( BITMAPS::small_refresh ) );
-    m_browseButton->SetBitmap( KiBitmapBundle( BITMAPS::small_folder ) );
 
     m_addFieldButton->SetBitmap( KiBitmapBundle( BITMAPS::small_plus ) );
     m_removeFieldButton->SetBitmap( KiBitmapBundle( BITMAPS::small_trash ) );
@@ -290,6 +299,23 @@ DIALOG_FIELDS_TABLE::DIALOG_FIELDS_TABLE( wxWindow* aParent, FIELDS_TABLE_SETTIN
     m_editVariantDescButton->SetBitmap( KiBitmapBundle( BITMAPS::text ) );
 
     m_sidebarButton->SetBitmap( KiBitmapBundle( BITMAPS::left ) );
+
+    OptOut( m_outputFileName );     // Don't use stored state for output path
+
+    m_outputFileName->SetupPathHandlers(
+            [this]( const wxString& aRawPath )
+            {
+                std::function<bool( wxString* )> textResolver =
+                        [&]( wxString* token ) -> bool
+                        {
+                            return resolveTextVar( token );
+                        };
+
+                return ExpandPathVariables( aRawPath, &Prj(), &textResolver );
+            },
+            Prj().GetProjectPath() );
+
+    m_outputFileName->SetWildcard( FILEEXT::CsvFileWildcard() );
 
     // Don't save scope, we don't want users opening up the table for the first
     // on program launch stuck with Selection scope and seeing a blank table
@@ -464,7 +490,7 @@ void DIALOG_FIELDS_TABLE::loadJobBomFmtPreset( const JOB_EXPORT_BOM& aJob, BOM_F
 
 void DIALOG_FIELDS_TABLE::saveJobSettings( JOB_EXPORT_BOM& aJob )
 {
-    aJob.SetConfiguredOutputPath( m_outputFileName->GetValue() );
+    aJob.SetConfiguredOutputPath( m_outputFileName->GetPath() );
     aJob.m_bomFmtPresetName = wxEmptyString;
     aJob.m_bomPresetName = wxEmptyString;
 
@@ -506,13 +532,23 @@ void DIALOG_FIELDS_TABLE::saveJobSettings( JOB_EXPORT_BOM& aJob )
 }
 
 
+void DIALOG_FIELDS_TABLE::rememberLoadedPresets()
+{
+    m_loadedSettings.m_BomPresets = GetUserBomPresets();
+    m_loadedSettings.m_BomSettings = getDataModel()->GetBomSettings();
+    m_loadedSettings.m_BomFmtPresets = GetUserBomFmtPresets();
+    m_loadedSettings.m_BomFmtSettings = GetCurrentBomFmtSettings();
+}
+
+
 bool DIALOG_FIELDS_TABLE::savePresets( bool aSaveCurrentSettings )
 {
     bool modified = false;
 
+    // Compare with the presets as loaded, so a stored preset the load merely normalized stays untouched
     std::vector<BOM_PRESET> presets = GetUserBomPresets();
 
-    if( m_cfgBomSettings.m_BomPresets != presets )
+    if( m_loadedSettings.m_BomPresets != presets )
     {
         modified = true;
         m_cfgBomSettings.m_BomPresets = presets;
@@ -520,7 +556,7 @@ bool DIALOG_FIELDS_TABLE::savePresets( bool aSaveCurrentSettings )
 
     BOM_PRESET bomSettings = getDataModel()->GetBomSettings();
 
-    if( aSaveCurrentSettings && m_cfgBomSettings.m_BomSettings != bomSettings )
+    if( aSaveCurrentSettings && m_loadedSettings.m_BomSettings != bomSettings )
     {
         modified = true;
         m_cfgBomSettings.m_BomSettings = bomSettings;
@@ -528,7 +564,7 @@ bool DIALOG_FIELDS_TABLE::savePresets( bool aSaveCurrentSettings )
 
     std::vector<BOM_FMT_PRESET> fmts = GetUserBomFmtPresets();
 
-    if( m_cfgBomSettings.m_BomFmtPresets != fmts )
+    if( m_loadedSettings.m_BomFmtPresets != fmts )
     {
         modified = true;
         m_cfgBomSettings.m_BomFmtPresets = fmts;
@@ -536,7 +572,7 @@ bool DIALOG_FIELDS_TABLE::savePresets( bool aSaveCurrentSettings )
 
     BOM_FMT_PRESET fmtSettings = GetCurrentBomFmtSettings();
 
-    if( aSaveCurrentSettings && m_cfgBomSettings.m_BomFmtSettings != fmtSettings )
+    if( aSaveCurrentSettings && m_loadedSettings.m_BomFmtSettings != fmtSettings )
     {
         modified = true;
         m_cfgBomSettings.m_BomFmtSettings = fmtSettings;
@@ -604,44 +640,63 @@ std::set<int> DIALOG_FIELDS_TABLE::GetSelectedGridRows() const
 }
 
 
-std::set<KIID_PATH> DIALOG_FIELDS_TABLE::SaveGridSelection()
+DIALOG_FIELDS_TABLE::GRID_STATE DIALOG_FIELDS_TABLE::SaveGridState()
 {
-    std::set<KIID_PATH> selectedItemKeys;
+    GRID_STATE state;
 
     for( int row : GetSelectedGridRows() )
     {
         for( const KIID_PATH& key : getDataModel()->GetRowItemKeys( row ) )
-            selectedItemKeys.insert( key );
+            state.selectedItems.insert( key );
     }
 
-    return selectedItemKeys;
+    for( int row = 0; row < getDataModel()->GetNumberRows(); ++row )
+    {
+        if( IsRowExpanded( getDataModel()->GetRowState( row ) ) )
+        {
+            for( const KIID_PATH& key : getDataModel()->GetRowItemKeys( row ) )
+                state.expandedItems.insert( key );
+        }
+    }
+
+    return state;
 }
 
 
-void DIALOG_FIELDS_TABLE::RestoreGridSelection( const std::set<KIID_PATH>& aItemKeys )
+void DIALOG_FIELDS_TABLE::RestoreGridState( const GRID_STATE& aState )
 {
-    if( aItemKeys.empty() )
+    if( aState.selectedItems.empty() && aState.expandedItems.empty() )
         return;
 
     m_grid->ClearSelection();
 
     bool firstSelection = true;
+    auto isSelected = [&]( const KIID_PATH& aKey ) { return aState.selectedItems.contains( aKey ); };
+    auto wasExpanded = [&]( const KIID_PATH& aKey ) { return aState.expandedItems.contains( aKey ); };
 
     for( int row = 0; row < getDataModel()->GetNumberRows(); ++row )
     {
-        for( const KIID_PATH& key : getDataModel()->GetRowItemKeys( row ) )
+        const std::vector<KIID_PATH> keys = getDataModel()->GetRowItemKeys( row );
+
+        // Keep the children visible even when an edit moves one into a different group.
+        if( IsRowCollapsed( getDataModel()->GetRowState( row ) ) && std::ranges::any_of( keys, wasExpanded ) )
         {
-            if( aItemKeys.count( key ) )
+            getDataModel()->ExpandCollapseRow( row );
+        }
+
+        // A selected child shouldn't also select its expanded group and all its siblings.
+        bool selectRow = getDataModel()->GetRowState( row ) == ROW_STATE::GROUP_EXPANDED
+                                 ? std::ranges::all_of( keys, isSelected )
+                                 : std::ranges::any_of( keys, isSelected );
+
+        if( selectRow )
+        {
+            m_grid->SelectRow( row, true );
+
+            if( firstSelection )
             {
-                m_grid->SelectRow( row, true );
-
-                if( firstSelection )
-                {
-                    m_grid->SetGridCursor( row, m_grid->GetGridCursorCol() );
-                    firstSelection = false;
-                }
-
-                break;
+                m_grid->SetGridCursor( row, m_grid->GetGridCursorCol() );
+                firstSelection = false;
             }
         }
     }
@@ -680,14 +735,30 @@ void DIALOG_FIELDS_TABLE::SavePanelLayout()
 }
 
 
+int DIALOG_FIELDS_TABLE::getStoredColumnWidth( const std::string& aFieldName ) const
+{
+    auto it = m_cfgDialogSettings.field_widths.find( aFieldName );
+
+    if( it == m_cfgDialogSettings.field_widths.end() || !isValidColumnWidth( it->second ) )
+        return 0;
+
+    return m_grid->FromDIP( it->second );
+}
+
+
 void DIALOG_FIELDS_TABLE::SaveColumnWidths()
 {
     for( int i = 0; i < m_grid->GetNumberCols(); i++ )
     {
         if( m_grid->IsColShown( i ) )
         {
+            int width = m_grid->ToDIP( m_grid->GetColSize( i ) );
+
+            if( !isValidColumnWidth( width ) )
+                continue;
+
             std::string fieldName( getDataModel()->GetColFieldName( i ).ToUTF8() );
-            m_cfgDialogSettings.field_widths[fieldName] = m_grid->GetColSize( i );
+            m_cfgDialogSettings.field_widths[fieldName] = width;
         }
     }
 }
@@ -823,9 +894,9 @@ void DIALOG_FIELDS_TABLE::SetupAllColumnProperties()
 
             std::string key( getDataModel()->GetColFieldName( col ).ToUTF8() );
 
-            if( m_cfgDialogSettings.field_widths.count( key ) && ( m_cfgDialogSettings.field_widths.at( key ) > 0 ) )
+            if( int storedWidth = getStoredColumnWidth( key ); storedWidth > 0 )
             {
-                m_grid->SetColSize( col, m_cfgDialogSettings.field_widths.at( key ) );
+                m_grid->SetColSize( col, storedWidth );
             }
             else
             {
@@ -890,6 +961,28 @@ void DIALOG_FIELDS_TABLE::OnSidebarToggle( wxCommandEvent& event )
 
 void DIALOG_FIELDS_TABLE::OnTableValueChanged( wxGridEvent& aEvent )
 {
+    refreshAfterCellEdit();
+}
+
+
+void DIALOG_FIELDS_TABLE::refreshAfterCellEdit()
+{
+    if( !m_filterRefreshPending && !getDataModel()->GetFilter().IsEmpty()
+        && getDataModel()->GetFilterScope() != BOM_FILTER_SCOPE::REFERENCE )
+    {
+        // Clipboard and grouped edits can change several cells by row number in one event.
+        // Keep those rows stable until the entire edit has completed.
+        m_filterRefreshPending = true;
+        CallAfter(
+                [this]()
+                {
+                    GRID_STATE gridState = SaveGridState();
+                    getDataModel()->RebuildRows();
+                    RestoreGridState( gridState );
+                    m_filterRefreshPending = false;
+                } );
+    }
+
     m_grid->ForceRefresh();
 }
 
@@ -1141,6 +1234,13 @@ void DIALOG_FIELDS_TABLE::OnRemoveField( wxCommandEvent& aEvent )
                     getDataModel()->RemoveColumn( col );
 
                 m_viewControlsDataModel->DeleteRow( row );
+
+                for( auto& [name, preset] : m_bomPresets )
+                    std::erase_if( preset.fieldsOrdered,
+                                   [&]( BOM_FIELD const& f )
+                                   {
+                                       return f.name == fieldName;
+                                   } );
 
                 syncBomPresetSelection();
                 OnModify();
@@ -1399,40 +1499,6 @@ void DIALOG_FIELDS_TABLE::OnPreviewRefresh( wxCommandEvent& aEvent )
 }
 
 
-void DIALOG_FIELDS_TABLE::OnOutputFileBrowseClicked( wxCommandEvent& aEvent )
-{
-    // Build the absolute path of current output directory to preselect it in the file browser.
-    wxString path = ExpandEnvVarSubstitutions( m_outputFileName->GetValue(), &Prj() );
-    path = Prj().AbsolutePath( path );
-
-    // Calculate the export filename
-    wxFileName fn( Prj().AbsolutePath( m_parentFrame->GetCurrentFileName() ) );
-    fn.SetExt( FILEEXT::CsvFileExtension );
-
-    wxFileDialog saveDlg( this, _( "Bill of Materials Output File" ), path, fn.GetFullName(),
-                          FILEEXT::CsvFileWildcard(), wxFD_SAVE | wxFD_OVERWRITE_PROMPT );
-
-    KIPLATFORM::UI::AllowNetworkFileSystems( &saveDlg );
-
-    if( saveDlg.ShowModal() == wxID_CANCEL )
-        return;
-
-    wxFileName file = wxFileName( saveDlg.GetPath() );
-    wxString   defaultPath = fn.GetPathWithSep();
-
-    if( IsOK( this, wxString::Format( _( "Do you want to use a path relative to\n'%s'?" ), defaultPath ) ) )
-    {
-        if( !file.MakeRelativeTo( defaultPath ) )
-        {
-            DisplayErrorMessage( this, _( "Cannot make path relative (target volume different from file "
-                                          "volume)!" ) );
-        }
-    }
-
-    m_outputFileName->SetValue( file.GetFullPath() );
-}
-
-
 void DIALOG_FIELDS_TABLE::OnExport( wxCommandEvent& aEvent )
 {
     if( getDataModel()->IsEdited() )
@@ -1446,23 +1512,11 @@ void DIALOG_FIELDS_TABLE::OnExport( wxCommandEvent& aEvent )
         }
     }
 
-    // Create output directory if it does not exist (also transform it in absolute form).
-    // Bail if it fails.
-
-    std::function<bool( wxString* )> textResolver =
-            [&]( wxString* token ) -> bool
-            {
-                return resolveTextVar( token );
-            };
-
-    wxString sourceFileName = m_parentFrame->GetCurrentFileName();
-    wxString path = m_outputFileName->GetValue();
-
-    if( path.IsEmpty() )
+    // Match the behaviour of other exporters and default to the source filename with a CSV
+    // extension in the project directory when the user leaves the field blank.
+    if( m_outputFileName->GetPath().IsEmpty() )
     {
-        // Match the behaviour of other exporters and default to the source filename with a CSV
-        // extension in the project directory when the user leaves the field blank.
-        path = GetDefaultBomFileName( sourceFileName );
+        wxString path = GetDefaultBomFileName( m_parentFrame->GetCurrentFileName() );
 
         if( path.IsEmpty() )
         {
@@ -1470,11 +1524,13 @@ void DIALOG_FIELDS_TABLE::OnExport( wxCommandEvent& aEvent )
             return;
         }
 
-        m_outputFileName->SetValue( path );
+        m_outputFileName->SetPath( path );
     }
 
-    path = ExpandTextVars( NormalizeFilePathForTextVars( path ), &textResolver, INTERNAL );
-    path = ExpandEnvVarSubstitutions( path, &Prj() );
+    // Create output directory if it does not exist (also transform it in absolute form).
+    // Bail if it fails.
+    wxString sourceFileName = m_parentFrame->GetCurrentFileName();
+    wxString path = m_outputFileName->GetResolvedPath();
 
     wxFileName outputFile = wxFileName::FileName( path );
     wxString   msg;
@@ -1507,9 +1563,9 @@ void DIALOG_FIELDS_TABLE::OnExport( wxCommandEvent& aEvent )
     // close the file before we tell the user it's done with the info modal :workflow meme:
     out.Close();
 
-    if( m_cfgBomSettings.m_BomExportFileName != m_outputFileName->GetValue() )
+    if( m_cfgBomSettings.m_BomExportFileName != m_outputFileName->GetPath() )
     {
-        m_cfgBomSettings.m_BomExportFileName = m_outputFileName->GetValue();
+        m_cfgBomSettings.m_BomExportFileName = m_outputFileName->GetPath();
         onBomSettingsChanged();
     }
 
@@ -1672,8 +1728,8 @@ void DIALOG_FIELDS_TABLE::doApplyBomPreset( const BOM_PRESET& aPreset )
         m_viewControlsDataModel->SetValue( i, LABEL_COLUMN, label );
         m_grid->SetColLabelValue( col, label );
 
-        if( m_cfgDialogSettings.field_widths.count( fieldNameStr ) )
-            m_grid->SetColSize( col, m_cfgDialogSettings.field_widths.at( fieldNameStr ) );
+        if( int storedWidth = getStoredColumnWidth( fieldNameStr ); storedWidth > 0 )
+            m_grid->SetColSize( col, storedWidth );
 
         // Set shown columns
         bool show = getDataModel()->GetShowColumn( col );
@@ -1758,8 +1814,16 @@ void DIALOG_FIELDS_TABLE::rebuildBomPresetsWidget()
     // At least the built-in presets should always be present
     wxASSERT( !m_bomPresets.empty() );
 
-    m_cbBomPresets->SetSelection( default_idx );
-    m_currentBomPreset = static_cast<BOM_PRESET*>( m_cbBomPresets->GetClientData( default_idx ) );
+    if( static_cast<unsigned int>( default_idx ) < m_cbBomPresets->GetCount() )
+    {
+        m_cbBomPresets->SetSelection( default_idx );
+        m_currentBomPreset = static_cast<BOM_PRESET*>( m_cbBomPresets->GetClientData( default_idx ) );
+    }
+    else if( !m_cbBomPresets->IsEmpty() )
+    {
+        m_cbBomPresets->SetSelection( 0 );
+        m_currentBomPreset = static_cast<BOM_PRESET*>( m_cbBomPresets->GetClientData( 0 ) );
+    }
 }
 
 
@@ -2017,10 +2081,17 @@ BOM_FMT_PRESET DIALOG_FIELDS_TABLE::GetCurrentBomFmtSettings()
 
     if( selection != wxNOT_FOUND )
     {
-        if( auto* preset = static_cast<BOM_FMT_PRESET*>( m_cbBomFmtPresets->GetClientData( selection ) ) )
-            current.name = preset->name;
+        if( m_cbBomFmtPresets->HasClientData() )
+        {
+            if( auto* preset = static_cast<BOM_FMT_PRESET*>( m_cbBomFmtPresets->GetClientData( selection ) ) )
+                current.name = preset->name;
+            else
+                current.name = m_cbBomFmtPresets->GetString( selection );
+        }
         else
+        {
             current.name = m_cbBomFmtPresets->GetString( selection );
+        }
     }
 
     current.fieldDelimiter = m_textFieldDelimiter->GetValue();
@@ -2154,8 +2225,16 @@ void DIALOG_FIELDS_TABLE::rebuildBomFmtPresetsWidget()
     // At least the built-in presets should always be present
     wxASSERT( !m_bomFmtPresets.empty() );
 
-    m_cbBomFmtPresets->SetSelection( default_idx );
-    m_currentBomFmtPreset = static_cast<BOM_FMT_PRESET*>( m_cbBomFmtPresets->GetClientData( default_idx ) );
+    if( static_cast<unsigned int>( default_idx ) < m_cbBomFmtPresets->GetCount() )
+    {
+        m_cbBomFmtPresets->SetSelection( default_idx );
+        m_currentBomFmtPreset = static_cast<BOM_FMT_PRESET*>( m_cbBomFmtPresets->GetClientData( default_idx ) );
+    }
+    else if( !m_cbBomPresets->IsEmpty() )
+    {
+        m_cbBomFmtPresets->SetSelection( 0 );
+        m_currentBomFmtPreset = static_cast<BOM_FMT_PRESET*>( m_cbBomFmtPresets->GetClientData( 0 ) );
+    }
 }
 
 

@@ -207,7 +207,9 @@ void PCB_BARCODE::Serialize( google::protobuf::Any& aContainer ) const
                                    : kiapi::common::types::LockedState::LS_UNLOCKED );
 
     kiapi::common::PackCustomProperties( barcode.mutable_custom_properties(), *this );
-    aContainer.PackFrom( barcode );
+
+    if( !aContainer.PackFrom( barcode ) )
+        wxFAIL_MSG( wxT( "Failed to pack PCB_BARCODE" ) );
 }
 
 
@@ -336,36 +338,17 @@ void PCB_BARCODE::Rotate( const VECTOR2I& aRotCentre, const EDA_ANGLE& aAngle )
 
 void PCB_BARCODE::Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
 {
-    if( const FOOTPRINT* fp = GetParentFootprint() )
-    {
-        const VECTOR2I libAxis = fp->GetTransform().InverseApply( aCentre );
+    // The position mirrors in the library or board frame depending on if this in a FP.
+    const FOOTPRINT* fp = GetParentFootprint();
+    const VECTOR2I   libCentre = fp ? fp->GetTransform().InverseApply( aCentre ) : aCentre;
+    const EDA_ANGLE  axis = MIRROR_AXIS( aFlipDirection );
 
-        if( aFlipDirection == FLIP_DIRECTION::LEFT_RIGHT )
-            m_libPos.x = 2 * libAxis.x - m_libPos.x;
-        else
-            m_libPos.y = 2 * libAxis.y - m_libPos.y;
+    MIRROR( m_libPos, libCentre, aFlipDirection );
 
-        // Reflect the library-frame angle (rotation-independent).
-        if( aFlipDirection == FLIP_DIRECTION::TOP_BOTTOM )
-            m_libAngle = ANGLE_180 - m_libAngle;
-        else
-            m_libAngle = -m_libAngle;
+    // A flip changes the side, so that's a half turn on top of the reflection.
+    m_libAngle = m_libAngle.Reflect( axis ) + ANGLE_180;
 
-        SetLayer( GetBoard()->FlipLayer( GetLayer() ) );
-        AssembleBarcode();
-        return;
-    }
-
-    VECTOR2I boardPos = GetPosition();
-    MIRROR( boardPos, aCentre, aFlipDirection );
-    m_libPos = boardPos;
-
-    if( aFlipDirection == FLIP_DIRECTION::TOP_BOTTOM )
-        m_libAngle = ANGLE_180 - m_libAngle;
-    else
-        m_libAngle = -m_libAngle;
-
-    SetLayer( GetBoard()->FlipLayer( GetLayer() ) );
+    SetLayer( GetFlippedLayer( GetLayer() ) );
     AssembleBarcode();
 }
 
@@ -422,7 +405,7 @@ void PCB_BARCODE::AssembleBarcode() const
 
     m_cache->poly.Fracture();
 
-    if( IsKnockout() )
+    if( IsKnockout() && m_cache->poly.OutlineCount() > 0 )
     {
         // Enforce minimum margin: at least 10% of the smallest side of the barcode, rounded up
         // to the nearest 0.1 mm. Use this as a lower bound for both axes.
@@ -561,7 +544,10 @@ void PCB_BARCODE::ComputeBarcode() const
     unsigned char* dataPtr = reinterpret_cast<unsigned char*>( utf8Text.data() );
 
     if( text.empty() )
+    {
+        m_cache->lastError = _( "The barcode text is empty. Enter the text to encode." );
         return;
+    }
 
     if( ( m_kind == BARCODE_T::QR_CODE || m_kind == BARCODE_T::DATA_MATRIX ) && !text.IsAscii() )
     {
@@ -758,6 +744,20 @@ double PCB_BARCODE::ViewGetLOD( int aLayer, const KIGFX::VIEW* aView ) const
     // Hide the locked shadow when the barcode's own layer is not shown
     if( aLayer == LAYER_LOCKED_ITEM_SHADOW && !aView->IsLayerVisibleCached( m_layer ) )
         return LOD_HIDE;
+
+    if( FOOTPRINT* parent = GetParentFootprint() )
+    {
+        PCB_LAYER_ID checkLayer = m_layer;
+
+        if( !IsFrontLayer( checkLayer ) && !IsBackLayer( checkLayer ) )
+            checkLayer = parent->GetLayer();
+
+        if( IsFrontLayer( checkLayer ) && !aView->IsLayerVisibleCached( LAYER_FOOTPRINTS_FR ) )
+            return LOD_HIDE;
+
+        if( IsBackLayer( checkLayer ) && !aView->IsLayerVisibleCached( LAYER_FOOTPRINTS_BK ) )
+            return LOD_HIDE;
+    }
 
     return LOD_SHOW;
 }
@@ -1056,7 +1056,8 @@ static struct PCB_BARCODE_DESC
 
         propMgr.AddProperty( new PROPERTY<PCB_BARCODE, bool>( _HKI( "Show Text" ),
                     &PCB_BARCODE::SetShowText, &PCB_BARCODE::GetShowText ),
-                    groupBarcode ).SetIsCopyable();
+                    groupBarcode )
+                .SetIsCopyable();
 
         propMgr.AddProperty( new PROPERTY<PCB_BARCODE, int>( _HKI( "Text Size" ),
                     &PCB_BARCODE::SetTextSize, &PCB_BARCODE::GetTextSize, PROPERTY_DISPLAY::PT_COORD ),
@@ -1064,11 +1065,13 @@ static struct PCB_BARCODE_DESC
 
         propMgr.AddProperty( new PROPERTY<PCB_BARCODE, int>( _HKI( "Width" ),
                     &PCB_BARCODE::SetBarcodeWidth, &PCB_BARCODE::GetWidth, PROPERTY_DISPLAY::PT_COORD ),
-                    groupBarcode ).SetIsCopyable();
+                    groupBarcode )
+                .SetIsCopyable();
 
         propMgr.AddProperty( new PROPERTY<PCB_BARCODE, int>( _HKI( "Height" ),
                     &PCB_BARCODE::SetBarcodeHeight, &PCB_BARCODE::GetHeight, PROPERTY_DISPLAY::PT_COORD ),
-                    groupBarcode ).SetIsCopyable();
+                    groupBarcode )
+                .SetIsCopyable();
 
         propMgr.AddProperty( new PROPERTY<PCB_BARCODE, double>( _HKI( "Orientation" ),
                     &PCB_BARCODE::SetOrientation, &PCB_BARCODE::GetOrientation ),
@@ -1109,7 +1112,8 @@ static struct PCB_BARCODE_DESC
 
         propMgr.AddProperty( new PROPERTY<PCB_BARCODE, bool>( _HKI( "Knockout" ),
                     &PCB_BARCODE::SetIsKnockout, &PCB_BARCODE::IsKnockout ),
-                    groupBarcode ).SetIsCopyable();
+                    groupBarcode )
+                .SetIsCopyable();
 
         propMgr.AddProperty( new PROPERTY<PCB_BARCODE, int>( _HKI( "Margin X" ),
                     &PCB_BARCODE::SetMarginX, &PCB_BARCODE::GetMarginX, PROPERTY_DISPLAY::PT_COORD ),

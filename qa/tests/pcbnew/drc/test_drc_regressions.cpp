@@ -17,7 +17,9 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <tuple>
 #include <qa_utils/wx_utils/unit_test_utils.h>
+#include <qa_utils/file_utils.h>
 #include <pcbnew_utils/board_test_utils.h>
 #include <board.h>
 #include <board_design_settings.h>
@@ -26,12 +28,21 @@
 #include <pcb_track.h>
 #include <pcb_marker.h>
 #include <footprint.h>
+#include <zone.h>
 #include <drc/drc_engine.h>
 #include <drc/drc_item.h>
+#include <drc/drc_rule_parser.h>
 #include <settings/settings_manager.h>
 #include <widgets/report_severity.h>
+#include <qa_utils/file_utils.h>
+#include <drc/rule_editor/drc_re_vias_under_smd_constraint_data.h>
+#include <wx/ffile.h>
+
+#include <fstream>
 
 
+namespace
+{
 struct DRC_REGRESSION_TEST_FIXTURE
 {
     DRC_REGRESSION_TEST_FIXTURE()
@@ -40,6 +51,7 @@ struct DRC_REGRESSION_TEST_FIXTURE
     SETTINGS_MANAGER       m_settingsManager;
     std::unique_ptr<BOARD> m_board;
 };
+} // namespace
 
 
 BOOST_FIXTURE_TEST_CASE( DRCFalsePositiveRegressions, DRC_REGRESSION_TEST_FIXTURE )
@@ -63,8 +75,10 @@ BOOST_FIXTURE_TEST_CASE( DRCFalsePositiveRegressions, DRC_REGRESSION_TEST_FIXTUR
         "issue17967/issue17967", // Arc dp coupling
         "issue18203",            // DRC error due to colliding arc and circle
         "issue18839",            // False positive board edge clearance between concentric arcs
+        "issue26293",            // False clearance between a free pad and a same-net track
         "unconnected-netnames/unconnected-netnames", // Raised false schematic partity error
         "net_tie_drc",                               // Net tie bridging soldermask DRC test
+        "net_tie_hole_clearance",                    // Net-tie hole clearance with layer-changing copper
         "issue24974",                    // Net-tie graphic copper on last pad, UUID-order-independent exemption
         "diff_pair_uncoupled_tuning_drc" // Tuning pattern length wrongly counted as uncoupled
     };
@@ -95,7 +109,7 @@ BOOST_FIXTURE_TEST_CASE( DRCFalsePositiveRegressions, DRC_REGRESSION_TEST_FIXTUR
                         violations.push_back( *aItem );
                 } );
 
-        bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+        bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
         if( violations.empty() )
         {
@@ -107,11 +121,10 @@ BOOST_FIXTURE_TEST_CASE( DRCFalsePositiveRegressions, DRC_REGRESSION_TEST_FIXTUR
             UNITS_PROVIDER unitsProvider( pcbIUScale, EDA_UNITS::INCH );
 
             wxString report;
-            std::map<KIID, EDA_ITEM*> itemMap;
-            m_board->FillItemMap( itemMap );
+            BOARD_RC_ITEM_RESOLVER resolver( *m_board );
 
             for( const DRC_ITEM& item : violations )
-                report += item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, itemMap );
+                report += item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, resolver );
 
             BOOST_ERROR( wxString::Format( "DRC regression: %s\n"
                                            "%d violations found (expected 0)\n"
@@ -133,6 +146,7 @@ BOOST_FIXTURE_TEST_CASE( DRCFalseNegativeRegressions, DRC_REGRESSION_TEST_FIXTUR
     issue22102_ignore[DRCE_UNCONNECTED_ITEMS] = SEVERITY::RPT_SEVERITY_IGNORE;
     issue22102_ignore[DRCE_DANGLING_TRACK] = SEVERITY::RPT_SEVERITY_IGNORE;
     issue18142_ignore[DRCE_MICROVIA_CROSSES_CORE] = SEVERITY::RPT_SEVERITY_IGNORE;
+    issue18142_ignore[DRCE_MICROVIA_SPANS_DIELECTRICS] = SEVERITY::RPT_SEVERITY_IGNORE;
 
     std::vector<std::tuple<wxString, int, decltype( BOARD_DESIGN_SETTINGS::m_DRCSeverities )>> tests = {
         { "issue1358", 2, {} },
@@ -143,7 +157,7 @@ BOOST_FIXTURE_TEST_CASE( DRCFalseNegativeRegressions, DRC_REGRESSION_TEST_FIXTUR
         { "issue6879", 6, {} },
         { "issue6945", 2, {} },
         { "issue7241", 1, {} },
-        { "issue7267", 5, {} },
+        { "issue7267", 6, {} },                            // One track sits wholly inside a footprint slot
         { "issue7325", 2, {} },
         { "issue8003", 2, {} },
         { "issue9081", 2, {} },
@@ -191,7 +205,7 @@ BOOST_FIXTURE_TEST_CASE( DRCFalseNegativeRegressions, DRC_REGRESSION_TEST_FIXTUR
                     }
                 } );
 
-        bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+        bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
         if( violations.size() == expectedErrors )
         {
@@ -203,11 +217,10 @@ BOOST_FIXTURE_TEST_CASE( DRCFalseNegativeRegressions, DRC_REGRESSION_TEST_FIXTUR
             UNITS_PROVIDER unitsProvider( pcbIUScale, EDA_UNITS::INCH );
 
             wxString report;
-            std::map<KIID, EDA_ITEM*> itemMap;
-            m_board->FillItemMap( itemMap );
+            BOARD_RC_ITEM_RESOLVER resolver( *m_board );
 
             for( const DRC_ITEM& item : violations )
-                report += item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, itemMap );
+                report += item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, resolver );
 
             BOOST_ERROR( wxString::Format( "DRC regression: %s\n"
                                            "%d violations found (expected %d)\n"
@@ -258,7 +271,7 @@ BOOST_FIXTURE_TEST_CASE( DRCZoneFalsePositiveRegressions, DRC_REGRESSION_TEST_FI
                         violations.push_back( *aItem );
                 } );
 
-        bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+        bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
         if( violations.empty() )
         {
@@ -270,11 +283,10 @@ BOOST_FIXTURE_TEST_CASE( DRCZoneFalsePositiveRegressions, DRC_REGRESSION_TEST_FI
             UNITS_PROVIDER unitsProvider( pcbIUScale, EDA_UNITS::INCH );
 
             wxString report;
-            std::map<KIID, EDA_ITEM*> itemMap;
-            m_board->FillItemMap( itemMap );
+            BOARD_RC_ITEM_RESOLVER resolver( *m_board );
 
             for( const DRC_ITEM& item : violations )
-                report += item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, itemMap );
+                report += item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, resolver );
 
             BOOST_ERROR( wxString::Format( "DRC zone regression: %s\n"
                                            "%d violations found (expected 0)\n"
@@ -317,19 +329,18 @@ BOOST_FIXTURE_TEST_CASE( DRCTeardropOverCopperField, DRC_REGRESSION_TEST_FIXTURE
                 violations.push_back( *aItem );
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
-    std::map<KIID, EDA_ITEM*> itemMap;
-    m_board->FillItemMap( itemMap );
+    BOARD_RC_ITEM_RESOLVER resolver( *m_board );
 
     auto involvesCopperField =
             [&]( const DRC_ITEM& aItem )
             {
                 for( const KIID& id : { aItem.GetMainItemID(), aItem.GetAuxItemID() } )
                 {
-                    auto it = itemMap.find( id );
+                    const EDA_ITEM* resolved = resolver.ResolveItemById( id );
 
-                    if( it != itemMap.end() && it->second->Type() == PCB_FIELD_T )
+                    if( resolved && resolved->Type() == PCB_FIELD_T )
                         return true;
                 }
 
@@ -349,7 +360,7 @@ BOOST_FIXTURE_TEST_CASE( DRCTeardropOverCopperField, DRC_REGRESSION_TEST_FIXTURE
         UNITS_PROVIDER unitsProvider( pcbIUScale, EDA_UNITS::MM );
 
         for( const DRC_ITEM& item : violations )
-            BOOST_TEST_MESSAGE( item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, itemMap ) );
+            BOOST_TEST_MESSAGE( item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, resolver ) );
     }
 
     // Exactly one short: the visible field bridges the two nets; the hidden field does not.
@@ -384,7 +395,7 @@ BOOST_FIXTURE_TEST_CASE( DRCHoleToHoleReportsRuleValue, DRC_REGRESSION_TEST_FIXT
                     violations.push_back( *aItem );
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
     BOOST_REQUIRE_MESSAGE( !violations.empty(), "Expected at least one hole-to-hole violation" );
 
@@ -408,4 +419,415 @@ BOOST_FIXTURE_TEST_CASE( DRCHoleToHoleReportsRuleValue, DRC_REGRESSION_TEST_FIXT
                              wxString::Format( "Reported the epsilon-relaxed minimum '%s': %s",
                                                relaxedValue, msg ) );
     }
+}
+
+
+BOOST_FIXTURE_TEST_CASE( DRCAssertionHonorsRuleLayer, DRC_REGRESSION_TEST_FIXTURE )
+{
+    NULL_REPORTER devnull;
+
+    // An assertion rule limited to F.Cu must not test tracks on other layers
+
+    KI_TEST::LoadBoard( m_settingsManager, "issue17967/issue17967", m_board );
+
+    std::vector<std::shared_ptr<DRC_RULE>> rules;
+    DRC_RULES_PARSER parser( wxT( "(version 1) (rule fcu_only (layer F.Cu) (condition \"A.Type == 'Track'\") "
+                                  "(constraint assertion \"A.Width > 100mm\"))" ),
+                             wxT( "assertion layer" ) );
+
+    parser.Parse( rules, nullptr );
+    BOOST_REQUIRE_EQUAL( rules.size(), 1 );
+
+    std::shared_ptr<DRC_ENGINE> engine = m_board->GetDesignSettings().m_DRCEngine;
+    engine->InitEngine( rules[0] );
+
+    int frontFailures = 0;
+    int otherFailures = 0;
+
+    for( PCB_TRACK* track : m_board->Tracks() )
+    {
+        engine->ProcessAssertions( track,
+                [&]( const DRC_CONSTRAINT*, PCB_LAYER_ID )
+                {
+                    if( track->GetLayer() == F_Cu )
+                        frontFailures++;
+                    else
+                        otherFailures++;
+                },
+                &devnull );
+    }
+
+    BOOST_CHECK_GT( frontFailures, 0 );
+    BOOST_CHECK_EQUAL( otherFailures, 0 );
+}
+
+
+BOOST_AUTO_TEST_CASE( PadViaClearanceDeDuplication )
+{
+    for( bool noNets : { false/*, true*/ } )
+    {
+        SETTINGS_MANAGER       settings;
+        std::unique_ptr<BOARD> board;
+
+        KI_TEST::LoadBoard( settings, "padvia", board );
+
+        if( noNets )
+        {
+            for( FOOTPRINT* fp : board->Footprints() )
+            {
+                for( PAD* pad : fp->Pads() )
+                    pad->SetNetCode( 0 );
+            }
+
+            for( PCB_TRACK* track : board->Tracks() )
+                track->SetNetCode( 0 );
+
+            board->BuildConnectivity();
+        }
+
+        int                         clearanceViolations = 0;
+        int                         holeClearanceViolations = 0;
+        std::shared_ptr<DRC_ENGINE> drcEngine = board->GetDesignSettings().m_DRCEngine;
+
+        drcEngine->SetViolationHandler(
+                [&]( const std::shared_ptr<DRC_ITEM>& item, const VECTOR2I&, int layer,
+                     const std::function<void( PCB_MARKER* )>& )
+                {
+                    if( item->GetErrorCode() == DRCE_CLEARANCE )
+                    {
+                        ++clearanceViolations;
+                    }
+                    else if( item->GetErrorCode() == DRCE_HOLE_CLEARANCE )
+                    {
+                        ++holeClearanceViolations;
+                    }
+                    else if( item->GetErrorCode() == DRCE_EDGE_CLEARANCE )
+                    {
+                        BOOST_ERROR( "Board has no silk layers; it shouldn't be generating silk:edge collisions" );
+                    }
+                } );
+
+        drcEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
+
+        BOOST_CHECK_EQUAL( clearanceViolations, noNets ? 0 : 1 );
+        BOOST_CHECK_EQUAL( holeClearanceViolations, 2 );
+    }
+}
+
+
+BOOST_FIXTURE_TEST_CASE( DRCZoneFillNestedInOtherNetFill, DRC_REGRESSION_TEST_FIXTURE )
+{
+    // +3V3 pour dragged into solid GND copper after the last fill, every boundary beyond clearance
+    KI_TEST::LoadBoard( m_settingsManager, "issue16182", m_board );
+
+    ZONE* power = nullptr;
+    ZONE* ground = nullptr;
+
+    for( ZONE* zone : m_board->Zones() )
+    {
+        if( zone->GetNetname() == wxT( "+3V3" ) )
+            power = zone;
+        else if( zone->GetZoneName() == wxT( "outer_pour" ) )
+            ground = zone;
+    }
+
+    BOOST_REQUIRE( power && ground );
+    power->Move( VECTOR2I( pcbIUScale.mmToIU( 6.94 ), pcbIUScale.mmToIU( 24.45 ) ) );
+
+    BOARD_DESIGN_SETTINGS& bds = m_board->GetDesignSettings();
+    bool                   shorted = false;
+
+    bds.m_DRCEngine->SetViolationHandler(
+            [&]( const std::shared_ptr<DRC_ITEM>& aItem, const VECTOR2I&, int,
+                 const std::function<void( PCB_MARKER* )>& )
+            {
+                std::set<KIID> ids = { aItem->GetMainItemID(), aItem->GetAuxItemID() };
+
+                if( aItem->GetErrorCode() == DRCE_CLEARANCE && ids == std::set<KIID>{ power->m_Uuid, ground->m_Uuid } )
+                    shorted = true;
+            } );
+
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false, nullptr );
+
+    BOOST_CHECK( shorted );
+}
+
+
+// The rule is taken from the page itself, so the page and the engine cannot drift apart
+BOOST_AUTO_TEST_CASE( ViasUnderSMDPadsRuleFires )
+{
+    std::unique_ptr<BOARD> board = std::make_unique<BOARD>();
+
+    FOOTPRINT* footprint = new FOOTPRINT( board.get() );
+    board->Add( footprint );
+
+    auto addPad = [&]( PAD_ATTRIB aAttribute, const VECTOR2I& aPos )
+    {
+        PAD* pad = new PAD( footprint );
+        pad->SetPosition( aPos );
+        pad->SetAttribute( aAttribute );
+        pad->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( pcbIUScale.mmToIU( 2 ), pcbIUScale.mmToIU( 2 ) ) );
+
+        if( aAttribute == PAD_ATTRIB::SMD )
+        {
+            pad->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::RECTANGLE );
+            pad->SetLayerSet( LSET( { F_Cu, F_Mask, F_Paste } ) );
+        }
+        else
+        {
+            pad->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::CIRCLE );
+            pad->SetDrillSize( VECTOR2I( pcbIUScale.mmToIU( 0.8 ), pcbIUScale.mmToIU( 0.8 ) ) );
+            pad->SetLayerSet( LSET::AllCuMask() | LSET( { F_Mask, B_Mask } ) );
+        }
+
+        footprint->Add( pad );
+    };
+
+    auto addVia = [&]( const VECTOR2I& aPos )
+    {
+        PCB_VIA* via = new PCB_VIA( board.get() );
+        via->SetPosition( aPos );
+        via->SetLayerPair( F_Cu, B_Cu );
+        via->SetDrill( pcbIUScale.mmToIU( 0.3 ) );
+        via->SetWidth( PADSTACK::ALL_LAYERS, pcbIUScale.mmToIU( 0.6 ) );
+        board->Add( via );
+        return via;
+    };
+
+    const VECTOR2I smdPos( 0, 0 );
+    const VECTOR2I thtPos( pcbIUScale.mmToIU( 5 ), 0 );
+
+    addPad( PAD_ATTRIB::SMD, smdPos );
+    addPad( PAD_ATTRIB::PTH, thtPos );
+
+    PCB_VIA* inSMDPad = addVia( smdPos );
+    addVia( thtPos );
+
+    board->BuildConnectivity();
+
+    DRC_RE_VIAS_UNDER_SMD_CONSTRAINT_DATA data( 0, wxT( "vias_under_smd" ), true, true, true );
+
+    RULE_GENERATION_CONTEXT ctx;
+    ctx.ruleName = data.GetRuleName();
+
+    KI_TEST::SCOPED_TEMP_DIR tempDir( wxT( "vias_under_smd" ) );
+    wxString                 rulePath = tempDir.ChildPathStr( wxT( "rules.kicad_dru" ) );
+
+    wxFFile ruleFile( rulePath, wxT( "w" ) );
+    BOOST_REQUIRE( ruleFile.IsOpened() );
+    ruleFile.Write( wxT( "(version 1)\n" ) + data.GenerateRule( ctx ) + wxT( "\n" ) );
+    ruleFile.Close();
+
+    BOARD_DESIGN_SETTINGS& bds = board->GetDesignSettings();
+
+    bds.m_DRCEngine = std::make_shared<DRC_ENGINE>( board.get(), &bds );
+    bds.m_DRCEngine->InitEngine( wxFileName( rulePath ) );
+    BOOST_REQUIRE_MESSAGE( bds.m_DRCEngine->RulesValid(), "the generated rule did not compile" );
+
+    std::vector<KIID> flagged;
+
+    bds.m_DRCEngine->SetViolationHandler(
+            [&]( const std::shared_ptr<DRC_ITEM>& aItem, const VECTOR2I&, int,
+                 const std::function<void( PCB_MARKER* )>& )
+            {
+                // The board default raises hole clearances of its own, so only the rule counts
+                if( aItem->GetViolatingRule() && aItem->GetViolatingRule()->m_Name == data.GetRuleName() )
+                    flagged.push_back( aItem->GetMainItemID() );
+            } );
+
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
+
+    BOOST_REQUIRE_MESSAGE( flagged.size() == 1, "Expected only the via in the SMD pad, got "
+                                                        << flagged.size()
+                                                        << " from rule: " << data.GenerateRule( ctx ).ToStdString() );
+    BOOST_CHECK_EQUAL( flagged[0].AsString(), inSMDPad->m_Uuid.AsString() );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( DRCAssertionEvaluatesOnRuleLayer, DRC_REGRESSION_TEST_FIXTURE )
+{
+    // A through via under a B.Cu rule must be tested on B.Cu, so an F.Cu assertion fails on every via
+
+    KI_TEST::LoadBoard( m_settingsManager, "issue17967/issue17967", m_board );
+
+    const char* ruleText = "(version 1) (rule bcu_only (layer B.Cu) "
+                           "(condition \"A.Type == 'Via' && L == 'B.Cu'\") "
+                           "(constraint assertion \"L == 'F.Cu'\"))";
+
+    std::vector<std::shared_ptr<DRC_RULE>> rules;
+    DRC_RULES_PARSER parser( wxString::FromUTF8( ruleText ), wxT( "assertion layer context" ) );
+
+    parser.Parse( rules, nullptr );
+    BOOST_REQUIRE_EQUAL( rules.size(), 1 );
+
+    std::shared_ptr<DRC_ENGINE> engine = m_board->GetDesignSettings().m_DRCEngine;
+    engine->InitEngine( rules[0] );
+
+    int vias = 0;
+    int failures = 0;
+
+    for( PCB_TRACK* track : m_board->Tracks() )
+    {
+        if( track->Type() != PCB_VIA_T )
+            continue;
+
+        vias++;
+        engine->ProcessAssertions( track, [&]( const DRC_CONSTRAINT*, PCB_LAYER_ID ) { failures++; }, nullptr );
+    }
+
+    BOOST_REQUIRE_GT( vias, 0 );
+    BOOST_CHECK_EQUAL( failures, vias );
+
+    // The marker belongs on the layer the assertion failed on, not the via's F.Cu
+    KI_TEST::SCOPED_TEMP_DIR tmpDir( wxS( "kicad_drc_assertion_layer" ) );
+    std::filesystem::path    druPath = tmpDir.Path() / "assertion.kicad_dru";
+
+    {
+        std::ofstream druOut( druPath );
+        druOut << ruleText;
+    }
+
+    int backMarkers = 0;
+    int otherMarkers = 0;
+
+    engine->InitEngine( wxFileName( FromFsPath( druPath ) ) );
+    engine->SetViolationHandler(
+            [&]( const std::shared_ptr<DRC_ITEM>& aItem, const VECTOR2I&, int aLayer,
+                 const std::function<void( PCB_MARKER* )>& )
+            {
+                if( aItem->GetErrorCode() != DRCE_ASSERTION_FAILURE )
+                    return;
+
+                if( aLayer == B_Cu )
+                    backMarkers++;
+                else
+                    otherMarkers++;
+            } );
+
+    engine->RunTests( EDA_UNITS::MM, true, false, nullptr );
+
+    BOOST_CHECK_EQUAL( backMarkers, vias );
+    BOOST_CHECK_EQUAL( otherMarkers, 0 );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( DRCShowMatchesOnRuleCopperLayer, DRC_REGRESSION_TEST_FIXTURE )
+{
+    // Through vias sit on B.Cu, while copperless NPTH pads keep only their padstack F.Cu
+
+    auto countMatches =
+            [&]( const wxString& aRules ) -> size_t
+            {
+                std::vector<std::shared_ptr<DRC_RULE>> rules;
+                DRC_RULES_PARSER parser( aRules, wxT( "show matches layer" ) );
+
+                parser.Parse( rules, nullptr );
+                BOOST_REQUIRE_EQUAL( rules.size(), 1 );
+
+                return m_board->GetDesignSettings().m_DRCEngine->GetItemsMatchingRule( rules[0], nullptr ).size();
+            };
+
+    KI_TEST::LoadBoard( m_settingsManager, "issue17967/issue17967", m_board );
+
+    int vias = 0;
+
+    for( PCB_TRACK* track : m_board->Tracks() )
+    {
+        if( track->Type() == PCB_VIA_T )
+            vias++;
+    }
+
+    BOOST_REQUIRE_GT( vias, 0 );
+    BOOST_CHECK_EQUAL( countMatches( wxT( "(version 1) (rule bcu_vias (layer B.Cu) (condition \"A.Type == 'Via'\") "
+                                          "(constraint via_diameter (min 0.1mm)))" ) ),
+                       static_cast<size_t>( vias ) );
+
+    KI_TEST::LoadBoard( m_settingsManager, "issue23467/issue23467", m_board );
+
+    BOOST_CHECK_EQUAL( countMatches( wxT( "(version 1) (rule fcu_holes (layer F.Cu) "
+                                          "(constraint hole_clearance (min 0.2mm)))" ) ),
+                       2u );
+    BOOST_CHECK_EQUAL( countMatches( wxT( "(version 1) (rule bcu_holes (layer B.Cu) "
+                                          "(constraint hole_clearance (min 0.2mm)))" ) ),
+                       0u );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( DRCPadstackRulesOnEveryCopperLayer, DRC_REGRESSION_TEST_FIXTURE )
+{
+    // Normal padstacks key their one shape on F.Cu, yet rules on their other flashed layers must test them
+
+    KI_TEST::SCOPED_TEMP_DIR tmpDir( wxS( "kicad_drc_padstack_layers" ) );
+    std::filesystem::path    druPath = tmpDir.Path() / "layers.kicad_dru";
+    int                      backAnnularViolations = 0;
+    int                      diameterViolations = 0;
+
+    auto runDrc =
+            [&]( const wxString& aBoard, const char* aRule )
+            {
+                KI_TEST::LoadBoard( m_settingsManager, aBoard, m_board );
+
+                {
+                    std::ofstream druOut( druPath );
+                    druOut << "(version 1) " << aRule;
+                }
+
+                BOARD_DESIGN_SETTINGS& bds = m_board->GetDesignSettings();
+
+                backAnnularViolations = 0;
+                diameterViolations = 0;
+
+                // Keep the board minimum from failing items on F.Cu before the B.Cu rule is reached
+                bds.m_ViasMinAnnularWidth = 0;
+
+                bds.m_DRCEngine->InitEngine( wxFileName( FromFsPath( druPath ) ) );
+                bds.m_DRCEngine->SetViolationHandler(
+                        [&]( const std::shared_ptr<DRC_ITEM>& aItem, const VECTOR2I&, int aLayer,
+                             const std::function<void( PCB_MARKER* )>& )
+                        {
+                            if( aItem->GetErrorCode() == DRCE_ANNULAR_WIDTH && aLayer == B_Cu )
+                                backAnnularViolations++;
+                            else if( aItem->GetErrorCode() == DRCE_VIA_DIAMETER )
+                                diameterViolations++;
+                        } );
+
+                bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false, nullptr );
+            };
+
+    runDrc( "issue12109", "(rule bcu (layer B.Cu) (constraint annular_width (min 1mm)) "
+                          "(constraint via_diameter (min 1mm)))" );
+
+    int pads = 0;
+    int vias = 0;
+
+    for( FOOTPRINT* footprint : m_board->Footprints() )
+    {
+        for( PAD* pad : footprint->Pads() )
+        {
+            if( pad->GetAttribute() == PAD_ATTRIB::PTH )
+                pads++;
+        }
+    }
+
+    for( PCB_TRACK* track : m_board->Tracks() )
+    {
+        if( track->Type() == PCB_VIA_T )
+            vias++;
+    }
+
+    BOOST_REQUIRE_GT( pads, 0 );
+    BOOST_REQUIRE_GT( vias, 0 );
+    BOOST_CHECK_EQUAL( backAnnularViolations, pads + vias );
+    BOOST_CHECK_EQUAL( diameterViolations, vias );
+
+    // A higher priority rule that only sets severity waives the merged constraint
+    runDrc( "issue12109", "(rule bcu (layer B.Cu) (constraint via_diameter (min 1mm))) "
+                          "(rule waive (constraint via_diameter) (severity ignore))" );
+
+    BOOST_CHECK_EQUAL( diameterViolations, 0 );
+
+    // Only 25 of these 100 through vias keep copper on an inner layer
+    runDrc( "issue22010/issue22010", "(rule inner (layer inner) (constraint via_diameter (min 1mm)))" );
+
+    BOOST_CHECK_EQUAL( diameterViolations, 25 );
 }

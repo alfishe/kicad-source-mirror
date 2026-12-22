@@ -8095,7 +8095,7 @@ GRID_CAPACITY capacityOn( const WORLD& world, const GRID_PARAMS& aParams, int aT
                 adopt( link, std::vector<uint32_t>( cands[ci] ) );
 
                 const std::vector<uint8_t> hot2 = hotNodes();
-                std::vector<int>           near;
+                std::vector<int>           nearSpot;
 
                 for( uint32_t n : link.nodes )
                 {
@@ -8113,23 +8113,23 @@ GRID_CAPACITY capacityOn( const WORLD& world, const GRID_PARAMS& aParams, int aT
                                 if( oi != li && !seen[oi] )
                                 {
                                     seen[oi] = 1;
-                                    near.push_back( oi );
+                                    nearSpot.push_back( oi );
                                 }
                             }
                         }
                     }
                 }
 
-                std::sort( near.begin(), near.end() );
+                std::sort( nearSpot.begin(), nearSpot.end() );
 
-                for( int oi : near )
+                for( int oi : nearSpot )
                     seen[oi] = 0;
 
                 double                best = -v - 1e-3;
                 int                   pickO = -1;
                 std::vector<uint32_t> pick;
 
-                for( int oi : near )
+                for( int oi : nearSpot )
                 {
                     GRID_CAPACITY::LINK&   o = out.links[oi];
                     const std::vector<int> oat = conflictsOf( o, hot2 );

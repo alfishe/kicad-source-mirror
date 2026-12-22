@@ -18,6 +18,7 @@
  */
 
 #include <boost/test/unit_test.hpp>
+#include <qa_utils/file_utils.h>
 
 #include <pcbnew_utils/board_file_utils.h>
 
@@ -67,10 +68,9 @@ BOOST_AUTO_TEST_CASE( StubLengthFiresOnIntermediateNetOnly )
 {
     namespace fs = std::filesystem;
 
-    fs::path tmpDir = fs::temp_directory_path() / "kicad_drc_stub_length";
-    fs::create_directories( tmpDir );
+    KI_TEST::SCOPED_TEMP_DIR tmpDir( wxS( "kicad_drc_stub_length" ) );
 
-    fs::path druPath = tmpDir / "stub_length.kicad_dru";
+    fs::path druPath = tmpDir.Path() / "stub_length.kicad_dru";
 
     {
         std::ofstream druOut( druPath );
@@ -139,29 +139,27 @@ BOOST_AUTO_TEST_CASE( StubLengthFiresOnIntermediateNetOnly )
                     stubMessages.push_back( aItem->GetErrorMessage( false ) );
             } );
 
-    drcEngine->RunTests( EDA_UNITS::MM, true, false );
+    drcEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
-    auto matchesNet = [&]( const wxString& netName )
-    {
-        for( const wxString& msg : stubMessages )
-        {
-            if( msg.Contains( wxString::Format( wxS( "'%s'" ), netName ) ) )
-                return true;
-        }
+    auto matchesNet =
+            [&]( const wxString& netName )
+            {
+                for( const wxString& msg : stubMessages )
+                {
+                    if( msg.Contains( wxString::Format( wxS( "'%s'" ), netName ) ) )
+                        return true;
+                }
 
-        return false;
-    };
+                return false;
+            };
 
     bool aFlagged = matchesNet( netA->GetNetname() );
     bool bFlagged = matchesNet( netB->GetNetname() );
     bool cFlagged = matchesNet( netC->GetNetname() );
 
-    BOOST_CHECK_MESSAGE( bFlagged,
-                         "Intermediate stub net MID_B should fire stub_length violation" );
-    BOOST_CHECK_MESSAGE( !aFlagged,
-                         "Trunk endpoint net TRUNK_A (owns terminal_pad_0) must not fire" );
-    BOOST_CHECK_MESSAGE( !cFlagged,
-                         "Trunk endpoint net TRUNK_C (owns terminal_pad_1) must not fire" );
+    BOOST_CHECK_MESSAGE( bFlagged, "Intermediate stub net MID_B should fire stub_length violation" );
+    BOOST_CHECK_MESSAGE( !aFlagged, "Trunk endpoint net TRUNK_A (owns terminal_pad_0) must not fire" );
+    BOOST_CHECK_MESSAGE( !cFlagged, "Trunk endpoint net TRUNK_C (owns terminal_pad_1) must not fire" );
 
     std::error_code ec;
     fs::remove( druPath, ec );
@@ -172,10 +170,9 @@ BOOST_AUTO_TEST_CASE( StubLengthQuietOnTwoNetChain )
 {
     namespace fs = std::filesystem;
 
-    fs::path tmpDir = fs::temp_directory_path() / "kicad_drc_stub_length";
-    fs::create_directories( tmpDir );
+    KI_TEST::SCOPED_TEMP_DIR tmpDir( wxS( "kicad_drc_stub_length_2net" ) );
 
-    fs::path druPath = tmpDir / "stub_length_2net.kicad_dru";
+    fs::path druPath = tmpDir.Path() / "stub_length_2net.kicad_dru";
 
     // Two-net chain: every member owns a terminal pad assignment, so no member
     // is a stub. With the 30 mm trace on each net, a per-net stub_length would
@@ -254,12 +251,11 @@ BOOST_AUTO_TEST_CASE( StubLengthQuietOnTwoNetChain )
                     ++stubCount;
             } );
 
-    drcEngine->RunTests( EDA_UNITS::MM, true, false );
+    drcEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
     BOOST_CHECK_MESSAGE( stubCount == 0,
                          "Two-net chain with both ends owning terminal pads must not "
-                         "fire any stub_length violation, got "
-                                 << stubCount );
+                         "fire any stub_length violation, got " << stubCount );
 
     std::error_code ec;
     fs::remove( druPath, ec );
@@ -270,10 +266,9 @@ BOOST_AUTO_TEST_CASE( StubLengthIncludesPadToDie )
 {
     namespace fs = std::filesystem;
 
-    fs::path tmpDir = fs::temp_directory_path() / "kicad_drc_stub_length";
-    fs::create_directories( tmpDir );
+    KI_TEST::SCOPED_TEMP_DIR tmpDir( wxS( "kicad_drc_stub_length_pad_to_die" ) );
 
-    fs::path druPath = tmpDir / "stub_length_pad_to_die.kicad_dru";
+    fs::path druPath = tmpDir.Path() / "stub_length_pad_to_die.kicad_dru";
 
     // Three-net chain whose middle net (MID_B) is a stub. The stub's routed
     // copper is a short 2 mm trace, well under the 5 mm budget. A 10 mm
@@ -366,7 +361,7 @@ BOOST_AUTO_TEST_CASE( StubLengthIncludesPadToDie )
                     stubMessages.push_back( aItem->GetErrorMessage( false ) );
             } );
 
-    drcEngine->RunTests( EDA_UNITS::MM, true, false );
+    drcEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
     auto matchesNet = [&]( const wxString& netName )
     {
@@ -415,8 +410,7 @@ BOOST_AUTO_TEST_CASE( StubLengthAcceptsTimeDomainUnits )
 
     BOOST_REQUIRE_EQUAL( rules.size(), 1u );
 
-    std::optional<DRC_CONSTRAINT> stubConstraint =
-            rules.front()->FindConstraint( NET_CHAIN_STUB_LENGTH_CONSTRAINT );
+    std::optional<DRC_CONSTRAINT> stubConstraint = rules.front()->FindConstraint( NET_CHAIN_STUB_LENGTH_CONSTRAINT );
 
     BOOST_REQUIRE( stubConstraint.has_value() );
     BOOST_CHECK( stubConstraint->GetOption( DRC_CONSTRAINT::OPTIONS::TIME_DOMAIN ) );
@@ -454,8 +448,7 @@ BOOST_AUTO_TEST_CASE( ReturnPathDoesNotCarryTimeDomainOption )
 
     BOOST_REQUIRE_EQUAL( rules.size(), 1u );
 
-    std::optional<DRC_CONSTRAINT> rpConstraint =
-            rules.front()->FindConstraint( NET_CHAIN_RETURN_PATH_CONSTRAINT );
+    std::optional<DRC_CONSTRAINT> rpConstraint = rules.front()->FindConstraint( NET_CHAIN_RETURN_PATH_CONSTRAINT );
 
     BOOST_REQUIRE( rpConstraint.has_value() );
     BOOST_CHECK( !rpConstraint->GetOption( DRC_CONSTRAINT::OPTIONS::TIME_DOMAIN ) );

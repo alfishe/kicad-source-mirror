@@ -43,6 +43,8 @@ public:
 
     ~PCB_SHAPE() override;
 
+    EDA_ITEM* AsEdaItem() override { return this; }
+
     void CopyFrom( const BOARD_ITEM* aOther ) override;
 
     static bool ClassOf( const EDA_ITEM* aItem )
@@ -129,7 +131,7 @@ public:
 
     int GetWidth() const override;
 
-    void StyleFromSettings( const BOARD_DESIGN_SETTINGS& settings, bool aCheckSide ) override;
+    void StyleFromSettings( const BOARD_DESIGN_SETTINGS& aSettings, bool aCheckSide ) override;
 
     /**
      * Return 4 corners for a rectangle or rotated rectangle (stored as a poly).  Unimplemented
@@ -194,8 +196,11 @@ public:
 
     virtual void Mirror( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection ) override;
 
+    virtual void Mirror( const SEG& aAxis ) override;
+
     void SetStart( const VECTOR2I& aStart ) override;
     void SetEnd( const VECTOR2I& aEnd ) override;
+    void SetCenter( const VECTOR2I& aCenter ) override;
 
     void SetCornerRadius( int aCornerRadius ) override;
 
@@ -260,6 +265,17 @@ public:
     VECTOR2I       GetLibraryBezierC1() const;
     VECTOR2I       GetLibraryBezierC2() const;
     SHAPE_POLY_SET GetLibraryPolyShape() const;
+
+    /**
+     * @return true if the stored library polygon still yields the board polygon exactly, so saving it
+     *         avoids rounding each vertex back through the inverse transform.
+     */
+    bool LibraryPolyMatchesBoard() const;
+
+    /**
+     * Bring the library polygon up to date after the board polygon was edited in place.
+     */
+    void SyncLibPolyFromBoard();
 
     void RebakeFromLib();
 

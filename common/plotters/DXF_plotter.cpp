@@ -575,7 +575,7 @@ static const struct
 };
 
 
-static const char* getDXFLineType( LINE_STYLE aType )
+static const std::string getDXFLineType( LINE_STYLE aType )
 {
     switch( aType )
     {
@@ -750,11 +750,13 @@ std::string DXF_PLOTTER::emitEntityHandle( const char* aEntityType, const char* 
                 "  5\n{}\n"
                 "330\n{}\n"
                 "100\nAcDbEntity\n"
-                "  8\n{}\n",
+                "  8\n{}\n"
+                "  6\n{}\n",
                 aEntityType,
                 handle,
                 owner,
-                aLayerName );
+                aLayerName,
+                getDXFLineType( m_currentLineType ) );
 
     if( aSubclass )
         fmt::print( m_outputFile, "100\n{}\n", aSubclass );
@@ -785,7 +787,7 @@ std::string DXF_PLOTTER::emitSymbolTableHeader( const char* aTableName, int aCou
 
 bool DXF_PLOTTER::StartPlot( const wxString& aPageNumber )
 {
-    wxASSERT( m_outputFile );
+    wxCHECK( m_outputFile, false );
 
     // Reset state so a single DXF_PLOTTER instance can be reused for multiple plots.
     m_handle = 0;
@@ -1103,7 +1105,7 @@ bool DXF_PLOTTER::StartPlot( const wxString& aPageNumber )
     m_namedObjectDictHandle = nextHandle();
     m_layoutDictHandle = nextHandle();
 
-    for( const DxfLayout& l : m_dxfLayouts )
+    for( const DXF_LAYOUT& l : m_dxfLayouts )
     {
         fmt::print( m_outputFile,
                     "  0\n"
@@ -1137,7 +1139,7 @@ bool DXF_PLOTTER::StartPlot( const wxString& aPageNumber )
                 "  2\n"
                 "BLOCKS\n" );
 
-    for( const DxfLayout& l : m_dxfLayouts )
+    for( const DXF_LAYOUT& l : m_dxfLayouts )
     {
         fmt::print( m_outputFile,
                     "  0\n"
@@ -1267,7 +1269,7 @@ void DXF_PLOTTER::writeObjectsSection()
                 m_layoutDictHandle,
                 m_namedObjectDictHandle );
 
-    for( const DxfLayout& l : m_dxfLayouts )
+    for( const DXF_LAYOUT& l : m_dxfLayouts )
     {
         fmt::print( m_outputFile,
                     "  3\n{}\n"
@@ -1289,7 +1291,7 @@ void DXF_PLOTTER::writeObjectsSection()
     // ModelType set on a paperspace layout, or 147 appearing before 76/77/78.
     for( std::size_t i = 0; i < m_dxfLayouts.size(); ++i )
     {
-        const DxfLayout& l = m_dxfLayouts[i];
+        const DXF_LAYOUT& l = m_dxfLayouts[i];
         int plotLayoutFlag = l.isPaperSpace ? 0 : PLOT_FLAG_MODELTYPE;
 
         fmt::print( m_outputFile,
@@ -1346,7 +1348,7 @@ void DXF_PLOTTER::writeObjectsSection()
 
 bool DXF_PLOTTER::EndPlot()
 {
-    wxASSERT( m_outputFile );
+    wxCHECK( m_outputFile, false );
 
     fmt::print( m_outputFile,
                 "  0\n"
@@ -1381,7 +1383,7 @@ void DXF_PLOTTER::SetColor( const COLOR4D& color )
 
 void DXF_PLOTTER::Rect( const VECTOR2I& p1, const VECTOR2I& p2, FILL_T fill, int width, int aCornerRadius )
 {
-    wxASSERT( m_outputFile );
+    wxCHECK2( m_outputFile, return );
 
     if( aCornerRadius > 0 )
     {
@@ -1418,24 +1420,22 @@ void DXF_PLOTTER::Rect( const VECTOR2I& p1, const VECTOR2I& p2, FILL_T fill, int
 
 void DXF_PLOTTER::Circle( const VECTOR2I& centre, int diameter, FILL_T fill, int width )
 {
-    wxASSERT( m_outputFile );
+    wxCHECK2( m_outputFile, return );
     double   radius = userToDeviceSize( diameter / 2.0 );
     VECTOR2D centre_dev = userToDeviceCoordinates( centre );
 
     wxString cLayerName = GetCurrentLayerName( DXF_LAYER_OUTPUT_MODE::Current_Layer_Name );
     std::string layer = TO_UTF8( cLayerName );
-    const char* lineStyleName = getDXFLineType( static_cast<LINE_STYLE>( m_currentLineType ) );
 
     if( radius > 0 )
     {
         if( fill == FILL_T::NO_FILL )
         {
             emitEntityHandle( "CIRCLE", "AcDbCircle", layer );
-            fmt::print( m_outputFile, " 10\n{}\n 20\n{}\n 30\n0\n 40\n{}\n 6\n{}\n",
+            fmt::print( m_outputFile, " 10\n{}\n 20\n{}\n 30\n0\n 40\n{}\n",
                         formatCoord( centre_dev.x ),
                         formatCoord( centre_dev.y ),
-                        formatCoord( radius ),
-                        lineStyleName );
+                        formatCoord( radius ) );
         }
         else if( fill == FILL_T::FILLED_SHAPE )
         {
@@ -1526,7 +1526,7 @@ void DXF_PLOTTER::PlotPoly( const std::vector<VECTOR2I>& aCornerList, FILL_T aFi
     for( unsigned ii = 1; ii < aCornerList.size(); ii++ )
     {
         TransformOvalToPolygon( bufferOutline, aCornerList[ ii - 1 ], aCornerList[ ii ],
-            aWidth, GetPlotterArcHighDef(), ERROR_INSIDE );
+                                aWidth, GetPlotterArcHighDef(), ERROR_INSIDE );
     }
 
     // enter the initial polygon:
@@ -1591,7 +1591,7 @@ void DXF_PLOTTER::PlotPoly( const SHAPE_LINE_CHAIN& aLineChain, FILL_T aFill, in
 
 void DXF_PLOTTER::PenTo( const VECTOR2I& pos, char plume )
 {
-    wxASSERT( m_outputFile );
+    wxCHECK2( m_outputFile, return );
 
     if( plume == 'Z' )
         return;
@@ -1606,7 +1606,7 @@ void DXF_PLOTTER::PenTo( const VECTOR2I& pos, char plume )
         // DXF LINE
         wxString    cLayerName = GetCurrentLayerName( DXF_LAYER_OUTPUT_MODE::Current_Layer_Name );
         std::string layer = TO_UTF8( cLayerName );
-        const char* lineStyleName = getDXFLineType( static_cast<LINE_STYLE>( m_currentLineType ) );
+        std::string lineStyleName = getDXFLineType( m_currentLineType );
 
         // The linetype name (6) sits on the AcDbEntity side, before the AcDbLine
         // marker.  Emitted inline so group 6 can interleave between the two markers.
@@ -1644,7 +1644,7 @@ void DXF_PLOTTER::SetDash( int aLineWidth, LINE_STYLE aLineStyle )
 void DXF_PLOTTER::Arc( const VECTOR2D& aCenter, const EDA_ANGLE& aStartAngle,
                        const EDA_ANGLE& aAngle, double aRadius, FILL_T aFill, int aWidth )
 {
-    wxASSERT( m_outputFile );
+    wxCHECK2( m_outputFile, return );
 
     if( aRadius <= 0 )
         return;
@@ -1664,20 +1664,17 @@ void DXF_PLOTTER::Arc( const VECTOR2D& aCenter, const EDA_ANGLE& aStartAngle,
     // (angle pair).  Reversing them trips AutoCAD's AcDb validator.
     wxString    cLayerName = GetCurrentLayerName( DXF_LAYER_OUTPUT_MODE::Current_Layer_Name );
     std::string layer = TO_UTF8( cLayerName );
-    const char* lineStyleName = getDXFLineType( static_cast<LINE_STYLE>( m_currentLineType ) );
 
     emitEntityHandle( "ARC", "AcDbCircle", layer );
     fmt::print( m_outputFile,
                 " 10\n{}\n 20\n{}\n 30\n0\n 40\n{}\n"
                 "100\nAcDbArc\n"
-                " 50\n{:.8f}\n 51\n{:.8f}\n"
-                " 6\n{}\n",
+                " 50\n{:.8f}\n 51\n{:.8f}\n",
                 formatCoord( centre_device.x ),
                 formatCoord( centre_device.y ),
                 formatCoord( radius_device ),
                 startAngle.AsDegrees(),
-                endAngle.AsDegrees(),
-                lineStyleName );
+                endAngle.AsDegrees() );
 }
 
 
@@ -1801,7 +1798,7 @@ void DXF_PLOTTER::ThickPoly( const SHAPE_POLY_SET& aPoly, int aWidth, void* aDat
 
 void DXF_PLOTTER::FlashPadOval( const VECTOR2I& aPos, const VECTOR2I& aSize, const EDA_ANGLE& aOrient, void* aData )
 {
-    wxASSERT( m_outputFile );
+    wxCHECK2( m_outputFile, return );
 
     VECTOR2I  size( aSize );
     EDA_ANGLE orient( aOrient );
@@ -1820,7 +1817,7 @@ void DXF_PLOTTER::FlashPadOval( const VECTOR2I& aPos, const VECTOR2I& aSize, con
 
 void DXF_PLOTTER::FlashPadCircle( const VECTOR2I& pos, int diametre, void* aData )
 {
-    wxASSERT( m_outputFile );
+    wxCHECK2( m_outputFile, return );
     Circle( pos, diametre, FILL_T::NO_FILL, DXF_LINE_WIDTH );
 }
 
@@ -1828,7 +1825,7 @@ void DXF_PLOTTER::FlashPadCircle( const VECTOR2I& pos, int diametre, void* aData
 void DXF_PLOTTER::FlashPadRect( const VECTOR2I& aPos, const VECTOR2I& aPadSize, const EDA_ANGLE& aOrient,
                                 void* aData )
 {
-    wxASSERT( m_outputFile );
+    wxCHECK2( m_outputFile, return );
 
     VECTOR2I size, start, end;
 
@@ -1923,7 +1920,7 @@ void DXF_PLOTTER::FlashPadCustom( const VECTOR2I& aPadPos, const VECTOR2I& aSize
 void DXF_PLOTTER::FlashPadTrapez( const VECTOR2I& aPadPos, const VECTOR2I* aCorners, const EDA_ANGLE& aPadOrient,
                                   void* aData )
 {
-    wxASSERT( m_outputFile );
+    wxCHECK2( m_outputFile, return );
     VECTOR2I coord[4]; /* coord actual corners of a trapezoidal trace */
 
     for( int ii = 0; ii < 4; ii++ )

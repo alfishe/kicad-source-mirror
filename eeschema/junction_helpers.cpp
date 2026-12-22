@@ -56,8 +56,8 @@ POINT_INFO JUNCTION_HELPERS::AnalyzePoint( const EE_RTREE& aItems, const VECTOR2
     // Bus segments terminating here; a real fork ends at least one bus, a crossing ends none
     int busEndpointSegments = 0;
 
-    // Only iterated, never searched
-    std::vector<SCH_ITEM*> filtered;
+    // A point touches a handful of items, too few to be worth indexing
+    std::vector<const SCH_ITEM*>         filtered;
     std::list<std::unique_ptr<SCH_LINE>> mergedLines;
 
     // Ignore items that are currently being moved or flagged to skip

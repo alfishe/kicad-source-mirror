@@ -28,6 +28,8 @@
 #include <settings/settings_manager.h>
 
 
+namespace
+{
 struct DRC_REGRESSION_TEST_FIXTURE
 {
     DRC_REGRESSION_TEST_FIXTURE()
@@ -36,6 +38,7 @@ struct DRC_REGRESSION_TEST_FIXTURE
     SETTINGS_MANAGER       m_settingsManager;
     std::unique_ptr<BOARD> m_board;
 };
+} // namespace
 
 
 BOOST_FIXTURE_TEST_CASE( DRCCustomRuleSeverityTest, DRC_REGRESSION_TEST_FIXTURE )
@@ -74,7 +77,7 @@ BOOST_FIXTURE_TEST_CASE( DRCCustomRuleSeverityTest, DRC_REGRESSION_TEST_FIXTURE 
                 }
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
     if( violations.size() == 8 )
     {
@@ -85,14 +88,46 @@ BOOST_FIXTURE_TEST_CASE( DRCCustomRuleSeverityTest, DRC_REGRESSION_TEST_FIXTURE 
     {
         BOOST_CHECK_EQUAL( violations.size(), 8 );
 
-        UNITS_PROVIDER unitsProvider( pcbIUScale, EDA_UNITS::INCH );
-
-        std::map<KIID, EDA_ITEM*> itemMap;
-        m_board->FillItemMap( itemMap );
+        UNITS_PROVIDER         unitsProvider( pcbIUScale, EDA_UNITS::INCH );
+        BOARD_RC_ITEM_RESOLVER resolver( *m_board );
 
         for( const DRC_ITEM& item : violations )
-            BOOST_TEST_MESSAGE( item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, itemMap ) );
+            BOOST_TEST_MESSAGE( item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, resolver ) );
 
         BOOST_ERROR( "Custom rule severity test failed" );
     }
+}
+
+
+BOOST_FIXTURE_TEST_CASE( DRCMarkerKeepsRuleSeverityAcrossRecompile, DRC_REGRESSION_TEST_FIXTURE )
+{
+    // The courtyard1 rule gives its violations exclusion severity, which the board default would make an error
+    KI_TEST::LoadBoard( m_settingsManager, "issue24264/issue24264", m_board );
+
+    std::shared_ptr<DRC_ENGINE> engine = m_board->GetDesignSettings().m_DRCEngine;
+
+    engine->SetViolationHandler(
+            [&]( const std::shared_ptr<DRC_ITEM>& aItem, const VECTOR2I& aPos, int aLayer,
+                 const std::function<void( PCB_MARKER* )>& aPathGenerator )
+            {
+                if( aItem->GetErrorCode() == DRCE_OVERLAPPING_FOOTPRINTS )
+                    m_board->Add( new PCB_MARKER( aItem, aPos, aLayer ) );
+            } );
+
+    engine->RunTests( EDA_UNITS::MM, true, false, nullptr );
+    engine->ClearViolationHandler();
+
+    BOOST_REQUIRE( !m_board->Markers().empty() );
+
+    PCB_MARKER* marker = m_board->Markers().front();
+
+    BOOST_REQUIRE_EQUAL( marker->GetSeverity(), RPT_SEVERITY_EXCLUSION );
+
+    // Stands in for a marker held off the board by the undo list after canvas Delete
+    std::unique_ptr<PCB_MARKER> removed( static_cast<PCB_MARKER*>( marker->Clone() ) );
+
+    engine->InitEngine( m_board->GetDesignRulesPath() );
+
+    BOOST_CHECK_EQUAL( marker->GetSeverity(), RPT_SEVERITY_EXCLUSION );
+    BOOST_CHECK_EQUAL( removed->GetSeverity(), RPT_SEVERITY_EXCLUSION );
 }

@@ -20,6 +20,8 @@
 
 #pragma once
 
+#include <set>
+
 #include <layer_ids.h>
 #include <view/view.h>
 #include <board_item.h>
@@ -53,6 +55,23 @@ public:
 
     void UpdateDisplayOptions( const PCB_DISPLAY_OPTIONS& aOptions );
 
+    /**
+     * Recolor \a aLayer and every view layer whose items take their color from it.
+     */
+    void UpdateBoardLayerColor( int aLayer );
+
+    /**
+     * Recolor items after the net highlight in the render settings changed. A canvas that fades
+     * layers dims the items a highlight leaves out by itself, so only the nets entering or leaving
+     * the highlight and the layers the canvas does not fade need new colors. Nothing is recolored
+     * when the highlight did not change.
+     *
+     * @param aWasEnabled is whether the highlight was on before the change.
+     * @param aWasNetcodes are the nets highlighted before the change.
+     * @return true if every item was recolored.
+     */
+    bool UpdateNetHighlightColors( bool aWasEnabled, const std::set<int>& aWasNetcodes );
+
     /// Set the board whose items are shown, which enables the LOD cache.
     void SetBoard( const BOARD* aBoard ) { m_board = aBoard; }
 
@@ -71,6 +90,10 @@ private:
         int           contrastModeDisplay = 0;
         bool          printing = false;
         bool          forceShowFields = false;
+        bool          padClearance = false;
+        int           trackClearance = 0;
+        bool          highlight = false;
+        std::set<int> highlightNets;
         LSET          visibleLayers;
         LSET          enabledLayers;
 

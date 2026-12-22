@@ -23,8 +23,11 @@
 
 #include "dialog_kicad_merge_3way.h"
 
+#include <class_draw_panel_gal.h>
 #include <diff_merge/auto_resolution.h>
 #include <diff_merge/diff_scene.h>
+#include <pgm_base.h>
+#include <reporter.h>
 #include <trace_helpers.h>
 #include <widgets/widget_diff_canvas.h>
 
@@ -99,6 +102,45 @@ AUTO_MODE loadAutoResolutionFile( std::map<wxString, KICAD_DIFF::ITEM_RES>& aOut
 } // namespace
 
 
+DIALOG_KICAD_MERGE_3WAY::CONFLICT_CONTEXT
+DIALOG_KICAD_MERGE_3WAY::LibraryContext( const std::set<wxString>& aNames, LIBRARY_ITEM_DRAWER aDraw )
+{
+    std::map<KIID_PATH, wxString> names;
+
+    for( const wxString& name : aNames )
+        names.emplace( KICAD_DIFF::LibraryItemKiidPath( name ), name );
+
+    auto nameOf = [names = std::move( names )]( const KIID_PATH& aId ) -> wxString
+    {
+        auto it = names.find( aId );
+        return it != names.end() ? it->second : wxString();
+    };
+
+    CONFLICT_CONTEXT ctx;
+
+    ctx.describeItem = nameOf;
+    ctx.drawSide = [nameOf, draw = std::move( aDraw )]( WIDGET_DIFF_CANVAS& aCanvas, SIDE aSide,
+                                                        const std::optional<KIID_PATH>& aId )
+    {
+        draw( aCanvas, aSide, aId ? nameOf( *aId ) : wxString() );
+    };
+
+    return ctx;
+}
+
+
+bool DIALOG_KICAD_MERGE_3WAY::CanOpen( REPORTER& aReporter )
+{
+    if( Pgm().IsGUI() )
+        return true;
+
+    aReporter.Report( _( "--interactive requires a GUI KiCad process; the console "
+                         "kicad-cli cannot open dialogs.\n" ),
+                      RPT_SEVERITY_ERROR );
+    return false;
+}
+
+
 DIALOG_KICAD_MERGE_3WAY::DIALOG_KICAD_MERGE_3WAY( wxWindow* aParent,
                                                   const KICAD_DIFF::MERGE_PLAN& aPlan,
                                                   CONFLICT_CONTEXT aContext ) :
@@ -106,12 +148,16 @@ DIALOG_KICAD_MERGE_3WAY::DIALOG_KICAD_MERGE_3WAY( wxWindow* aParent,
         m_plan( aPlan ),
         m_context( std::move( aContext ) )
 {
+    // Choices belong to this merge, so do not restore them from another dialog.
+    OptOut( this );
+
     // Splice a GAL-backed conflict viewer into the resolution panel's sizer
     // when one is present. The original .fbp emits a text-only layout; we
     // augment it programmatically here rather than re-authoring the .fbp.
     if( wxSizer* resolutionSizer = m_panelResolution->GetSizer() )
     {
-        m_canvas = new WIDGET_DIFF_CANVAS( m_panelResolution );
+        m_canvas = new WIDGET_DIFF_CANVAS( m_panelResolution,
+                                           EDA_DRAW_PANEL_GAL::PreferredCanvasType( m_panelResolution ) );
         m_canvas->SetMinSize( wxSize( -1, 200 ) );
 
         // Insert just above the text detail (which sits at index 1 after
@@ -122,6 +168,9 @@ DIALOG_KICAD_MERGE_3WAY::DIALOG_KICAD_MERGE_3WAY( wxWindow* aParent,
         m_panelResolution->Layout();
     }
 
+    if( !m_context.formatNotice.IsEmpty() )
+        m_labelIntro->SetLabel( m_labelIntro->GetLabel() + wxS( "\n\n" ) + m_context.formatNotice );
+
     buildList();
 
     if( m_conflictActionIndex.empty() )
@@ -131,11 +180,21 @@ DIALOG_KICAD_MERGE_3WAY::DIALOG_KICAD_MERGE_3WAY( wxWindow* aParent,
     }
     else
     {
-        m_labelDetail->SetLabel( wxString::Format( _( "%zu conflict(s) require resolution." ),
-                                                   m_conflictActionIndex.size() ) );
+        m_listConflicts->SetSelection( 0 );
+        showConflict( 0 );
     }
 
+    m_sdbSizerApply->Enable( KICAD_DIFF::CollectUnresolvedConflicts( m_plan, m_conflictActionIndex ).empty() );
+
     Layout();
+
+    // The first conflict is drawn before the canvas has a surface, so draw it again once shown
+    CallAfter(
+            [this]()
+            {
+                if( m_canvas )
+                    m_canvas->ForceRefresh();
+            } );
 
     // Headless / scripted mode: if KICAD_MERGETOOL_AUTO is set, apply the
     // pre-recorded resolutions and close the dialog immediately. The
@@ -205,17 +264,17 @@ void DIALOG_KICAD_MERGE_3WAY::OnCancel( wxCommandEvent& aEvent )
 
 void DIALOG_KICAD_MERGE_3WAY::OnApply( wxCommandEvent& aEvent )
 {
-    // Only mark resolved if every conflict has a concrete TAKE_* choice.
-    // KEEP / MERGE_PROPS at this point mean the user hasn't actually picked
-    // a side; without this guard the dialog would silently accept the
-    // engine's default resolution and lose user intent.
+    // Every conflict needs an explicit choice before the plan can be applied.
     const std::vector<KIID_PATH> stillUnresolved =
             KICAD_DIFF::CollectUnresolvedConflicts( m_plan, m_conflictActionIndex );
 
     if( !stillUnresolved.empty() )
     {
-        wxMessageBox( wxString::Format( _( "%zu conflict(s) still need a resolution. "
-                                           "Pick Ours, Theirs, or Ancestor for each one." ),
+        wxMessageBox( wxString::Format( wxPLURAL( "%zu conflict still needs a resolution. "
+                                                  "Pick Ours, Theirs, or Ancestor for each one.",
+                                                  "%zu conflicts still need a resolution. "
+                                                  "Pick Ours, Theirs, or Ancestor for each one.",
+                                                  stillUnresolved.size() ),
                                         stillUnresolved.size() ),
                       _( "Resolve Merge Conflicts" ),
                       wxOK | wxICON_INFORMATION, this );
@@ -244,20 +303,28 @@ void DIALOG_KICAD_MERGE_3WAY::OnResolutionChanged( wxCommandEvent& aEvent )
     std::size_t              actionIdx = m_conflictActionIndex[m_currentConflict];
     KICAD_DIFF::ITEM_RESOLUTION& action = m_plan.actions[actionIdx];
 
-    if( m_radioOurs->GetValue() )          action.kind = KICAD_DIFF::ITEM_RES::TAKE_OURS;
-    else if( m_radioTheirs->GetValue() )   action.kind = KICAD_DIFF::ITEM_RES::TAKE_THEIRS;
-    else if( m_radioAncestor->GetValue() ) action.kind = KICAD_DIFF::ITEM_RES::TAKE_ANCESTOR;
+    if( m_radioOurs->GetValue() )
+        action.kind = KICAD_DIFF::ITEM_RES::TAKE_OURS;
+    else if( m_radioTheirs->GetValue() )
+        action.kind = KICAD_DIFF::ITEM_RES::TAKE_THEIRS;
+    else if( m_radioAncestor->GetValue() )
+        action.kind = KICAD_DIFF::ITEM_RES::TAKE_ANCESTOR;
+    else if( m_hasMergedEdit[m_currentConflict] )
+        action.kind = KICAD_DIFF::ITEM_RES::MERGE_PROPS;
 
-    // Side selection also drives which geometry the canvas displays so the
-    // user can preview each candidate's context.
-    rebuildCanvas();
+    m_sdbSizerApply->Enable( KICAD_DIFF::CollectUnresolvedConflicts( m_plan, m_conflictActionIndex ).empty() );
+    showConflict( m_currentConflict );
 }
 
 
 DIALOG_KICAD_MERGE_3WAY::SIDE DIALOG_KICAD_MERGE_3WAY::activeSide() const
 {
-    if( m_radioTheirs->GetValue() )   return SIDE::THEIRS;
-    if( m_radioAncestor->GetValue() ) return SIDE::ANCESTOR;
+    if( m_radioTheirs->GetValue() )
+        return SIDE::THEIRS;
+
+    if( m_radioAncestor->GetValue() )
+        return SIDE::ANCESTOR;
+
     return SIDE::OURS;
 }
 
@@ -326,6 +393,12 @@ void DIALOG_KICAD_MERGE_3WAY::rebuildCanvas()
         highlight = m_plan.actions[m_conflictActionIndex[m_currentConflict]].id;
 
     m_canvas->SetScene( std::move( scene ) );
+
+    // The editor's painter draws the real items, so text reads as text. The canvas drops the
+    // flattened geometry once it has them, and keeps the conflict highlight from the scene.
+    if( m_context.drawSide )
+        m_context.drawSide( *m_canvas, activeSide(), highlight );
+
     m_canvas->HighlightChange( highlight );
 
     if( conflictBBox.GetWidth() > 0 || conflictBBox.GetHeight() > 0 )
@@ -339,16 +412,32 @@ void DIALOG_KICAD_MERGE_3WAY::rebuildCanvas()
 }
 
 
+wxString DIALOG_KICAD_MERGE_3WAY::describe( const KIID_PATH& aId, const wxString& aFallback ) const
+{
+    if( m_context.describeItem )
+    {
+        wxString named = m_context.describeItem( aId );
+
+        if( !named.IsEmpty() )
+            return named;
+    }
+
+    return aFallback;
+}
+
+
 void DIALOG_KICAD_MERGE_3WAY::buildList()
 {
     m_listConflicts->Clear();
     m_conflictActionIndex.clear();
+    m_hasMergedEdit.clear();
 
     for( const KICAD_DIFF::CONFLICT_LIST_ENTRY& entry
                 : KICAD_DIFF::BuildConflictList( m_plan ) )
     {
-        m_listConflicts->Append( entry.label );
+        m_listConflicts->Append( describe( entry.id, entry.label ) );
         m_conflictActionIndex.push_back( entry.actionIndex );
+        m_hasMergedEdit.push_back( m_plan.actions[entry.actionIndex].kind == KICAD_DIFF::ITEM_RES::MERGE_PROPS );
     }
 }
 
@@ -367,14 +456,61 @@ void DIALOG_KICAD_MERGE_3WAY::showConflict( int aIndex )
     std::size_t actionIdx = m_conflictActionIndex[aIndex];
     const KICAD_DIFF::ITEM_RESOLUTION& action = m_plan.actions[actionIdx];
 
-    m_labelDetail->SetLabel( wxString::Format( _( "Conflict on %s" ), action.id.AsString() ) );
+    const bool offersMerge = m_hasMergedEdit[aIndex];
 
-    m_textDetail->SetValue( KICAD_DIFF::BuildConflictDetailText( action ) );
+    // A native radio group cannot clear every button, so the fourth one holds whatever is
+    // not a side.
+    m_radioUnresolved->SetLabel( offersMerge ? _( "Merge both changes" ) : _( "Not decided yet" ) );
+    m_radioUnresolved->Enable( offersMerge );
+    m_panelResolution->Layout();
 
-    // Sync the radio buttons to the current resolution.
-    m_radioOurs->SetValue(     action.kind == KICAD_DIFF::ITEM_RES::TAKE_OURS );
-    m_radioTheirs->SetValue(   action.kind == KICAD_DIFF::ITEM_RES::TAKE_THEIRS );
-    m_radioAncestor->SetValue( action.kind == KICAD_DIFF::ITEM_RES::TAKE_ANCESTOR );
+    switch( action.kind )
+    {
+    case KICAD_DIFF::ITEM_RES::TAKE_OURS: m_radioOurs->SetValue( true ); break;
+    case KICAD_DIFF::ITEM_RES::TAKE_THEIRS: m_radioTheirs->SetValue( true ); break;
+    case KICAD_DIFF::ITEM_RES::TAKE_ANCESTOR: m_radioAncestor->SetValue( true ); break;
+    default: m_radioUnresolved->SetValue( true ); break;
+    }
+
+    // The canvas never draws the combined result, so say which document it is showing.
+    wxString shown;
+
+    switch( activeSide() )
+    {
+    case SIDE::OURS: shown = _( "showing your version" ); break;
+    case SIDE::THEIRS: shown = _( "showing their version" ); break;
+    case SIDE::ANCESTOR: shown = _( "showing the common version" ); break;
+    }
+
+    m_labelDetail->SetLabel(
+            wxString::Format( _( "Conflict on %s, %s" ), describe( action.id, action.id.AsString() ), shown ) );
+
+    auto changeOn = [&]( const std::map<KIID_PATH, const KICAD_DIFF::ITEM_CHANGE*>& aChanges )
+    {
+        auto it = aChanges.find( action.id );
+        return it != aChanges.end() ? it->second : nullptr;
+    };
+
+    const KICAD_DIFF::ITEM_CHANGE* ours = changeOn( m_context.oursChanges );
+    const KICAD_DIFF::ITEM_CHANGE* theirs = changeOn( m_context.theirsChanges );
+
+    if( action.kind == KICAD_DIFF::ITEM_RES::MERGE_PROPS )
+    {
+        // The detail box does not wrap, so the lines are broken here.
+        m_textDetail->SetValue( KICAD_DIFF::BuildConflictDetailText( action, ours, theirs, m_context.units.get() )
+                                + _( "\n\nBoth sides changed this item, and their edits are combined.\n"
+                                     "Where both changed the same thing, your version is kept.\n"
+                                     "Pick a side to take that version whole instead." ) );
+    }
+    else if( m_radioUnresolved->GetValue() )
+    {
+        m_textDetail->SetValue( _( "Pick Ours, Theirs, or Ancestor to preview and keep that version." ) + wxS( "\n" )
+                                + KICAD_DIFF::ConflictValuesText( action, ours, theirs, m_context.units.get() ) );
+    }
+    else
+    {
+        m_textDetail->SetValue( KICAD_DIFF::BuildConflictDetailText( action, ours, theirs, m_context.units.get() ) );
+    }
 
     rebuildCanvas();
 }

@@ -181,6 +181,9 @@ void SYMBOL_EDIT_FRAME::activateSymbolTab( SYMBOL_EDITOR_TAB_CONTEXT* aContext )
     m_unit = aContext->GetUnit();
     m_bodyStyle = aContext->GetBodyStyle();
 
+    refreshTeamPart( true );
+    updateInfoBar();
+
     // Install the new screen before SetScreen, whose ResetTools would otherwise deref the freed one.
     m_toolManager->SetEnvironment( aContext->GetScreen(), GetCanvas()->GetView(), GetCanvas()->GetViewControls(),
                                    GetSettings(), this );
@@ -192,6 +195,10 @@ void SYMBOL_EDIT_FRAME::activateSymbolTab( SYMBOL_EDITOR_TAB_CONTEXT* aContext )
                     m_symbol->GetLibId().Format().wx_str() );
         GetLibTree()->SelectLibId( m_symbol->GetLibId() );
     }
+
+    // A restored or switched-to tab otherwise keeps watching whichever library loaded last
+    LIB_ID watched = m_symbol && !IsSymbolFromSchematic() ? m_symbol->GetLibId() : LIB_ID();
+    setSymWatcher( watched.IsValid() ? &watched : nullptr );
 
     m_toolManager->SetEnvironment( GetScreen(), GetCanvas()->GetView(), GetCanvas()->GetViewControls(),
                                    GetSettings(), this );
@@ -243,14 +250,14 @@ void SYMBOL_EDIT_FRAME::OnTabCharHook( wxKeyEvent& aEvent )
     const bool isCtrlW = ctrlOnly && !aEvent.ShiftDown()
                          && ( keyCode == 'W' || keyCode == ( 'W' - '@' ) );
 
-    if( isCtrlW && m_tabsPanel && m_tabsPanel->Model().Entries().size() >= 1 )
+    if( isCtrlW && m_tabsPanel->Model().Entries().size() >= 1 )
     {
         // Route through CloseTab so the unsaved-changes prompt still runs.
         m_tabsPanel->CloseTab( m_tabsPanel->GetActiveTab() );
         return;
     }
 
-    if( !isTab || !ctrlOnly || !m_tabsPanel )
+    if( !isTab || !ctrlOnly )
     {
         aEvent.Skip();
         return;
@@ -318,16 +325,12 @@ void SYMBOL_EDIT_FRAME::clearSymbolTabsModifiedForLibrary( const wxString& aLibr
         if( ctx->GetLibrary() != aLibrary )
             continue;
 
-        if( m_tabsPanel )
-            clearTabModifiedState( *ctx, m_tabsPanel->MutableModel() );
-        else if( SCH_SCREEN* screen = ctx->GetScreen() )
-            screen->SetContentModified( false );
+        clearTabModifiedState( *ctx, m_tabsPanel->MutableModel() );
     }
 
     // The strip queries the dirty flag only on repaint, so without this the cleared asterisk lingers
     // until the next stray paint event reaches the tab the user was on.
-    if( m_tabsPanel )
-        m_tabsPanel->RefreshTabLabels();
+    m_tabsPanel->RefreshTabLabels();
 }
 
 
@@ -364,9 +367,6 @@ void SYMBOL_EDIT_FRAME::dropSymbolTabContext( const wxString& aKey )
 
 SYMBOL_EDITOR_TAB_CONTEXT* SYMBOL_EDIT_FRAME::symbolTabContextForIndex( int aIdx ) const
 {
-    if( !m_tabsPanel )
-        return nullptr;
-
     const std::vector<EDITOR_TABS_MODEL::ENTRY>& entries = m_tabsPanel->Model().Entries();
 
     if( aIdx < 0 || aIdx >= static_cast<int>( entries.size() ) )
@@ -406,32 +406,25 @@ SYMBOL_EDITOR_TAB_CONTEXT* SYMBOL_EDIT_FRAME::findOrCreateSymbolTab( const wxStr
     ctx->SetUnit( unit );
     ctx->SetBodyStyle( bodyStyle );
 
-    if( m_tabsPanel )
+    // A previewed open reuses the existing preview slot in the panel instead of adding a tab.
+    // The panel drops the evicted key from its model, but the matching context lingers in
+    // m_tabContexts and would be persisted as a phantom tab, so capture the evicted key and drop
+    // its context once the reuse completes.
+    wxString replacedKey;
+
+    if( aAsPreview )
     {
-        // A previewed open reuses the existing preview slot in the panel instead of adding a tab.
-        // The panel drops the evicted key from its model, but the matching context lingers in
-        // m_tabContexts and would be persisted as a phantom tab, so capture the evicted key and drop
-        // its context once the reuse completes.
-        wxString replacedKey;
+        const std::vector<EDITOR_TABS_MODEL::ENTRY>& entries = m_tabsPanel->Model().Entries();
+        const int previewIdx = m_tabsPanel->Model().PreviewIndex();
 
-        if( aAsPreview )
-        {
-            const std::vector<EDITOR_TABS_MODEL::ENTRY>& entries = m_tabsPanel->Model().Entries();
-            const int previewIdx = m_tabsPanel->Model().PreviewIndex();
-
-            if( previewIdx >= 0 && previewIdx < static_cast<int>( entries.size() ) && entries[previewIdx].key != key )
-                replacedKey = entries[previewIdx].key;
-        }
-
-        m_tabsPanel->AddTab( key, aName, aAsPreview );
-
-        if( !replacedKey.empty() )
-            dropSymbolTabContext( replacedKey );
+        if( previewIdx >= 0 && previewIdx < static_cast<int>( entries.size() ) && entries[previewIdx].key != key )
+            replacedKey = entries[previewIdx].key;
     }
-    else
-    {
-        activateSymbolTab( ctx );
-    }
+
+    m_tabsPanel->ActivateOrCreateTab( key, aName, aAsPreview );
+
+    if( !replacedKey.empty() )
+        dropSymbolTabContext( replacedKey );
 
     return ctx;
 }
@@ -455,7 +448,7 @@ SYMBOL_EDIT_FRAME::findOrCreateSymbolInstanceTab( LIB_SYMBOL* aSymbol, SCH_SCREE
         existing->SetUnit( unit );
         existing->SetBodyStyle( bodyStyle );
 
-        activateSymbolTab( existing );
+        m_tabsPanel->ActivateOrCreateTab( key, existing->GetDisplayName(), false );
 
         return existing;
     }
@@ -467,10 +460,7 @@ SYMBOL_EDIT_FRAME::findOrCreateSymbolInstanceTab( LIB_SYMBOL* aSymbol, SCH_SCREE
     ctx->SetUnit( unit );
     ctx->SetBodyStyle( bodyStyle );
 
-    if( m_tabsPanel )
-        m_tabsPanel->AddTab( key, ctx->GetDisplayName(), false );
-    else
-        activateSymbolTab( ctx );
+    m_tabsPanel->ActivateOrCreateTab( key, ctx->GetDisplayName(), false );
 
     return ctx;
 }
@@ -483,10 +473,7 @@ SYMBOL_EDITOR_TAB_CONTEXT* SYMBOL_EDIT_FRAME::CreateUnsavedSymbolTab( LIB_SYMBOL
 
     m_tabContexts.push_back( std::move( ctx ) );
 
-    if( m_tabsPanel )
-        m_tabsPanel->AddTab( raw->GetTabKey(), raw->GetDisplayName(), false );
-    else
-        activateSymbolTab( raw );
+    m_tabsPanel->ActivateOrCreateTab( raw->GetTabKey(), raw->GetDisplayName(), false );
 
     return raw;
 }
@@ -522,6 +509,20 @@ bool SYMBOL_EDIT_FRAME::promptAndCloseSymbolTab( int aIdx )
             break;
 
         case wxID_NO:
+            // Edits reach the library buffer as they are made, so discarding them must restore it too
+            if( !ctx->IsTransient() && m_libMgr->IsSymbolModified( ctx->GetName(), ctx->GetLibrary() ) )
+            {
+                const LIB_ID id( ctx->GetLibrary(), ctx->GetName() );
+
+                if( !m_libMgr->CanRevertSymbol( id ) )
+                    return false;
+
+                m_libMgr->RevertSymbol( id );
+
+                if( IsLibraryTreeShown() )
+                    m_treePane->GetLibTree()->RefreshLibTree();
+            }
+
             break;
 
         default:
@@ -625,44 +626,38 @@ bool SYMBOL_EDIT_FRAME::promptToSaveInactiveInstanceTabs()
 }
 
 
-void SYMBOL_EDIT_FRAME::closeAllSymbolTabsSilently()
+bool SYMBOL_EDIT_FRAME::saveSchematicInstanceTabs()
 {
-    if( m_tabContexts.empty() )
-        return;
+    std::vector<SYMBOL_EDITOR_TAB_CONTEXT*> dirty;
 
-    m_silentSymbolTabClose = true;
-
-    if( m_tabsPanel )
-    {
-        // Remove through the panel so its widget pages and the contexts stay in sync.
-        m_tabsPanel->CloseAll();
-    }
-
-    // Repoint the frame before the active tab's objects return to its soon-deleted context.
-    if( m_activeTab )
-    {
-        ClearUndoRedoList();
-        m_activeTab->AdoptWorkingObjects( m_symbol, static_cast<SCH_SCREEN*>( GetScreen() ) );
-        m_activeTab = nullptr;
-        m_symbol = nullptr;
-        SetScreen( m_dummyScreen );
-    }
-
-    // Free undo/redo for any contexts the panel path did not already close.
     for( const std::unique_ptr<SYMBOL_EDITOR_TAB_CONTEXT>& ctx : m_tabContexts )
-        clearSymbolTabUndoRedo( *ctx );
+    {
+        if( ctx->IsFromSchematic() && ctx->IsModified() )
+            dirty.push_back( ctx.get() );
+    }
 
-    m_tabContexts.clear();
+    if( dirty.empty() )
+        return true;
 
-    m_silentSymbolTabClose = false;
+    SYMBOL_EDITOR_TAB_CONTEXT* originalActive = m_activeTab;
+    bool                       retv = true;
+
+    for( SYMBOL_EDITOR_TAB_CONTEXT* ctx : dirty )
+    {
+        activateSymbolTab( ctx );
+
+        if( !saveCurrentSymbol() )
+            retv = false;
+    }
+
+    activateSymbolTab( originalActive );
+
+    return retv;
 }
 
 
 void SYMBOL_EDIT_FRAME::closeSymbolTab( const LIB_ID& aLibId )
 {
-    if( !m_tabsPanel )
-        return;
-
     const wxString key = SYMBOL_EDITOR_TAB_CONTEXT::MakeTabKey( aLibId.GetLibNickname(), aLibId.GetLibItemName() );
 
     const int idx = m_tabsPanel->FindTab( key );
@@ -680,9 +675,6 @@ void SYMBOL_EDIT_FRAME::closeSymbolTab( const LIB_ID& aLibId )
 
 void SYMBOL_EDIT_FRAME::RenameSymbolTab( const LIB_ID& aOldId, const LIB_ID& aNewId )
 {
-    if( !m_tabsPanel )
-        return;
-
     const wxString newLib = aNewId.GetLibNickname();
     const wxString newName = aNewId.GetLibItemName();
 
@@ -710,7 +702,7 @@ void SYMBOL_EDIT_FRAME::restoreSymbolTabsFromSettings()
 {
     wxLogTrace( wxT( "KICAD_TABS_DBG" ), wxT( "restoreSymbolTabsFromSettings enter" ) );
 
-    if( !m_tabsPanel || !m_settings )
+    if( !m_settings )
         return;
 
     m_loadingSymbolTab = true;
@@ -770,14 +762,11 @@ void SYMBOL_EDIT_FRAME::storeSymbolTabsToSettings()
         tab.unit = ctx->GetUnit();
         tab.bodyStyle = ctx->GetBodyStyle();
 
-        if( m_tabsPanel )
-        {
-            const int                                    idx = m_tabsPanel->FindTab( ctx->GetTabKey() );
-            const std::vector<EDITOR_TABS_MODEL::ENTRY>& entries = m_tabsPanel->Model().Entries();
+        const int                                    idx = m_tabsPanel->FindTab( ctx->GetTabKey() );
+        const std::vector<EDITOR_TABS_MODEL::ENTRY>& entries = m_tabsPanel->Model().Entries();
 
-            if( idx >= 0 && idx < static_cast<int>( entries.size() ) )
-                tab.preview = entries[idx].preview;
-        }
+        if( idx >= 0 && idx < static_cast<int>( entries.size() ) )
+            tab.preview = entries[idx].preview;
 
         m_settings->m_OpenTabs.push_back( tab );
     }

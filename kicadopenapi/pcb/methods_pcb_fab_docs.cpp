@@ -19,6 +19,7 @@
 #include <pcb_drill_chart.h>
 #include <pcb_drill_map.h>
 #include <pcb_edit_frame.h>
+#include <pcb_stackup_table.h>
 #include <pcb_table.h>
 #include <tool/tool_manager.h>
 
@@ -27,7 +28,6 @@
 #include <set>
 
 
-PCB_TABLE* Build_Board_Stackup_Table( BOARD* aBoard, EDA_UNITS aDisplayUnits );
 PCB_TABLE* Build_Board_Characteristics_Table( BOARD* aBoard, EDA_UNITS aDisplayUnits );
 
 
@@ -467,13 +467,11 @@ static KOPENAPI_RESULT h_pcb_fab_tables_add( KOPENAPI_CONTEXT& aCtx, const nlohm
             {
                 table = Build_Board_Characteristics_Table( board, units );
             }
-            else if( kind == "stackup" )
-            {
-                table = Build_Board_Stackup_Table( board, units );
-            }
             else
             {
-                auto* chart = new PCB_DRILL_CHART( board );
+                PCB_GENERATED_TABLE* chart = kind == "stackup"
+                                                     ? static_cast<PCB_GENERATED_TABLE*>( new PCB_STACKUP_TABLE( board ) )
+                                                     : new PCB_DRILL_CHART( board );
                 chart->SetUnits( units == EDA_UNITS::INCH   ? GENERATED_TABLE_UNITS::INCH
                                  : units == EDA_UNITS::MILS ? GENERATED_TABLE_UNITS::MILS
                                                             : GENERATED_TABLE_UNITS::MM );

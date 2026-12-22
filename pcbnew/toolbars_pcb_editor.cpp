@@ -510,10 +510,8 @@ void PCB_EDIT_FRAME::configureToolbars()
     auto pluginControlFactory =
             [this]( ACTION_TOOLBAR* aToolbar )
             {
-                bool haveApiPlugins = Pgm().GetCommonSettings()->m_Api.enable_server
-                                        && !Pgm().GetPluginManager().GetActionsForScope( PluginActionScope() ).empty();
-
-                if( haveApiPlugins )
+                if( Pgm().GetCommonSettings()->m_Api.enable_server
+                    && !Pgm().GetPluginManager().GetActionsForScope( PluginActionScope(), true ).empty() )
                 {
                     aToolbar->AddScaledSeparator( aToolbar->GetParent() );
                     AddApiPluginTools( aToolbar );
@@ -568,8 +566,14 @@ void PCB_EDIT_FRAME::UpdateVariantSelectionCtrl()
 
 void PCB_EDIT_FRAME::SetCurrentVariant( const wxString& aVariantName )
 {
+    const wxString previousVariant = GetBoard()->GetCurrentVariant();
+
     GetBoard()->SetCurrentVariant( aVariantName );
     UpdateVariantSelectionCtrl();
+
+    // Rules expand ${VARIANT} and ${VARIANT_DESC} at compile time
+    if( GetBoard()->GetCurrentVariant() != previousVariant )
+        recompileDesignRules();
 
     if( PCB_DRAW_PANEL_GAL* canvas = dynamic_cast<PCB_DRAW_PANEL_GAL*>( GetCanvas() ) )
     {
@@ -583,26 +587,6 @@ void PCB_EDIT_FRAME::SetCurrentVariant( const wxString& aVariantName )
             ds->SetVariantName( currentVariant.ToStdString() );
             ds->SetVariantDesc( variantDesc.ToStdString() );
         }
-    }
-}
-
-
-void PCB_EDIT_FRAME::onVariantSelected( wxCommandEvent& aEvent )
-{
-    if( !m_CurrentVariantCtrl )
-        return;
-
-    int selection = m_CurrentVariantCtrl->GetSelection();
-
-    if( selection == wxNOT_FOUND || selection == 0 )
-    {
-        // "<Default>" selected - clear the current variant
-        SetCurrentVariant( wxEmptyString );
-    }
-    else
-    {
-        wxString selectedVariant = m_CurrentVariantCtrl->GetString( selection );
-        SetCurrentVariant( selectedVariant );
     }
 
     // Refresh the view and properties panel to show the new variant state
@@ -641,6 +625,26 @@ void PCB_EDIT_FRAME::onVariantSelected( wxCommandEvent& aEvent )
 
     Update3DView( true, GetPcbNewSettings()->m_Display.m_Live3DRefresh );
     m_toolManager->ProcessEvent( EVENTS::SelectedItemsModified );
+}
+
+
+void PCB_EDIT_FRAME::onVariantSelected( wxCommandEvent& aEvent )
+{
+    if( !m_CurrentVariantCtrl )
+        return;
+
+    int selection = m_CurrentVariantCtrl->GetSelection();
+
+    if( selection == wxNOT_FOUND || selection == 0 )
+    {
+        // "<Default>" selected - clear the current variant
+        SetCurrentVariant( wxEmptyString );
+    }
+    else
+    {
+        wxString selectedVariant = m_CurrentVariantCtrl->GetString( selection );
+        SetCurrentVariant( selectedVariant );
+    }
 }
 
 

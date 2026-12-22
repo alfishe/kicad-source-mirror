@@ -185,6 +185,9 @@ public:
     void Rotate( const VECTOR2I& aRotCentre, const EDA_ANGLE& aAngle ) override;
     void Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection ) override;
 
+    void Mirror( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection ) override;
+    void Mirror( const SEG& aAxis ) override;
+
     bool HitTest( const VECTOR2I& aPosition, int aAccuracy = 0 ) const override;
     bool HitTest( const BOX2I& aRect, bool aContained, int aAccuracy = 0 ) const override;
 
@@ -203,6 +206,7 @@ public:
     wxString  GetItemDescription( UNITS_PROVIDER* aUnitsProvider, bool aFull ) const override;
     BITMAPS   GetMenuImage() const override;
     EDA_ITEM* Clone() const override;
+    void      CopyFrom( const BOARD_ITEM* aOther ) override;
     void      GetMsgPanelInfo( EDA_DRAW_FRAME* aFrame, std::vector<MSG_PANEL_ITEM>& aList ) override;
     double    Similarity( const BOARD_ITEM& aOther ) const override;
 
@@ -231,7 +235,7 @@ private:
     EDA_ANGLE        m_phiExtent;  // polar only
     EDA_ANGLE        m_phiSpacing; // polar only
 
-    COLOR4D          m_color;
+    KIGFX::COLOR4D   m_color;
     unsigned         m_priority = 1;     ///< Higher wins in overlap resolution; 0 reserved for global grid.
     unsigned         m_tickInterval = 0; ///< 0 = no major ticks; N = every Nth line is major.
     PCB_GRID_AFFECTS m_affects;

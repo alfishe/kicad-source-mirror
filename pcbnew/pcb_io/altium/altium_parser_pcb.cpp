@@ -19,6 +19,7 @@
  */
 
 #include <cmath>
+#include <limits>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -30,6 +31,8 @@
 #include <wx/translation.h>
 
 #include "altium_parser_pcb.h"
+
+#include <magic_enum.hpp>
 #include "io/altium/altium_binary_parser.h"
 #include "io/altium/altium_props_utils.h"
 #include <trace_helpers.h>
@@ -423,7 +426,7 @@ static void ExpectSubrecordLengthAtLeast( const std::string& aStreamType,
 {
     if( aActualLength < aExpectedLength )
     {
-        THROW_IO_ERRORF( wxT( "%s stream %s has length %d, which is unexpected (expected at least %d)" ),
+        THROW_IO_ERRORF( wxT( "%s stream %s has length %zu, which is unexpected (expected at least %zu)" ),
                          aStreamType,
                          aSubrecordName,
                          aActualLength,
@@ -694,6 +697,7 @@ ACOMPONENT6::ACOMPONENT6( ALTIUM_BINARY_PARSER& aReader )
     locked           = ALTIUM_PROPS_UTILS::ReadBool( props, wxT( "LOCKED" ), false );
     nameon           = ALTIUM_PROPS_UTILS::ReadBool( props, wxT( "NAMEON" ), true );
     commenton        = ALTIUM_PROPS_UTILS::ReadBool( props, wxT( "COMMENTON" ), false );
+    height           = ALTIUM_PROPS_UTILS::ReadKicadUnit( props, wxT( "HEIGHT" ), wxT( "0mil" ) );
     sourcedesignator = ALTIUM_PROPS_UTILS::ReadString( props, wxT( "SOURCEDESIGNATOR" ), wxT( "" ) );
 
     sourceUniqueID = ALTIUM_PROPS_UTILS::ReadString( props, wxT( "SOURCEUNIQUEID" ), wxT( "" ) );
@@ -748,8 +752,6 @@ ADIMENSION6::ADIMENSION6( ALTIUM_BINARY_PARSER& aReader )
     textgap        = ALTIUM_PROPS_UTILS::ReadKicadUnit( props, wxT( "TEXTGAP" ), wxT( "10mil" ) );
 
     arrowsize = ALTIUM_PROPS_UTILS::ReadKicadUnit( props, wxT( "ARROWSIZE" ), wxT( "60mil" ) );
-
-    wxString text_position_raw = ALTIUM_PROPS_UTILS::ReadString( props, wxT( "TEXTPOSITION" ), wxT( "" ) );
 
     xy1 = VECTOR2I( ALTIUM_PROPS_UTILS::ReadKicadUnit( props, wxT( "X1" ), wxT( "0mil" ) ),
                     -ALTIUM_PROPS_UTILS::ReadKicadUnit( props, wxT( "Y1" ), wxT( "0mil" ) ) );
@@ -1077,6 +1079,60 @@ AARC6::AARC6( ALTIUM_BINARY_PARSER& aReader )
     }
 }
 
+/**
+ * Read the outline a component body record carries after its properties: a point count and that
+ * many coordinate pairs, holding the outline of an extruded body or the bounding box of any
+ * other kind.
+ *
+ * Read<>() is bounded by the stream rather than by the record, so a record that ends at its
+ * properties must not be read at all. The parser would land past its own subrecord end, and
+ * the board would fail to load over four bytes of the record behind it.
+ *
+ * @return the outline in board coordinates, empty when the record holds none.
+ */
+static std::vector<VECTOR2I> readComponentBodyOutline( ALTIUM_BINARY_PARSER& aReader )
+{
+    std::vector<VECTOR2I> outline;
+
+    if( aReader.GetRemainingSubrecordBytes() < sizeof( uint32_t ) )
+        return outline;
+
+    const uint32_t pointCount = aReader.Read<uint32_t>();
+
+    // Every record we have seen ends with the block, so a count that does not fill the record
+    // exactly means this is something else and the outline is left empty. The count comes
+    // from the file, so it is widened before it is multiplied.
+    if( static_cast<uint64_t>( pointCount ) * 2 * sizeof( double ) != aReader.GetRemainingSubrecordBytes() )
+    {
+        return outline;
+    }
+
+    bool clamped = false;
+    bool anyClamped = false;
+
+    outline.reserve( pointCount );
+
+    for( uint32_t i = 0; i < pointCount; i++ )
+    {
+        int32_t x = ALTIUM_PROPS_UTILS::ConvertToKicadUnit( aReader.Read<double>(), &clamped );
+        anyClamped |= clamped;
+
+        // The y axis points the other way in Altium
+        int32_t y = ALTIUM_PROPS_UTILS::ConvertToKicadUnit( -aReader.Read<double>(), &clamped );
+        anyClamped |= clamped;
+
+        outline.emplace_back( x, y );
+    }
+
+    // A clamped coordinate names the edge of the int range instead of a place on the board, and
+    // an outline missing a point is a different shape, so the whole outline goes
+    if( anyClamped )
+        outline.clear();
+
+    return outline;
+}
+
+
 ACOMPONENTBODY6::ACOMPONENTBODY6( ALTIUM_BINARY_PARSER& aReader )
 {
     ALTIUM_RECORD recordtype = static_cast<ALTIUM_RECORD>( aReader.Read<uint8_t>() );
@@ -1099,6 +1155,13 @@ ACOMPONENTBODY6::ACOMPONENTBODY6( ALTIUM_BINARY_PARSER& aReader )
     modelId         = ALTIUM_PROPS_UTILS::ReadString( properties, wxT( "MODELID" ), wxT( "" ) );
     modelIsEmbedded = ALTIUM_PROPS_UTILS::ReadBool( properties, wxT( "MODEL.EMBED" ), false );
 
+    // A kind this build does not know is read as a model reference, which is what the import
+    // did with every body before it knew any of the kinds apart
+    modelType = magic_enum::enum_cast<ALTIUM_MODEL_TYPE>(
+                        ALTIUM_PROPS_UTILS::ReadInt( properties, wxT( "MODEL.MODELTYPE" ),
+                                                     static_cast<int>( ALTIUM_MODEL_TYPE::GENERIC ) ) )
+                        .value_or( ALTIUM_MODEL_TYPE::GENERIC );
+
     modelPosition.x = ALTIUM_PROPS_UTILS::ReadKicadUnit( properties, wxT( "MODEL.2D.X" ), wxT( "0mil" ) );
     modelPosition.y = -ALTIUM_PROPS_UTILS::ReadKicadUnit( properties, wxT( "MODEL.2D.Y" ), wxT( "0mil" ) );
     modelPosition.z = ALTIUM_PROPS_UTILS::ReadKicadUnit( properties, wxT( "MODEL.3D.DZ" ), wxT( "0mil" ) );
@@ -1109,8 +1172,55 @@ ACOMPONENTBODY6::ACOMPONENTBODY6( ALTIUM_BINARY_PARSER& aReader )
 
     rotation = ALTIUM_PROPS_UTILS::ReadDouble( properties, wxT( "MODEL.2D.ROTATION" ), 0. );
 
+    // A record that carries no colour at all must not be read as black, and Altium writes a
+    // colour even for a body that does not override the default one
+    body_color_3d = ALTIUM_PROPS_UTILS::ReadInt( properties, wxT( "BODYCOLOR3D" ), -1 );
+    body_color_override = ALTIUM_PROPS_UTILS::ReadBool( properties, wxT( "BODYOVERRIDECOLOR" ), true );
     body_opacity_3d = ALTIUM_PROPS_UTILS::ReadDouble( properties, wxT( "BODYOPACITY3D" ), 1. );
     body_projection = ALTIUM_PROPS_UTILS::ReadInt( properties, wxT( "BODYPROJECTION" ), 0 );
+
+    bool clamped = false;
+    bool anyClamped = false;
+
+    auto readUnit = [&]( const wxString& aKey ) -> int32_t
+    {
+        int32_t value = ALTIUM_PROPS_UTILS::ReadKicadUnit( properties, aKey, wxT( "0mil" ), &clamped );
+        anyClamped |= clamped;
+
+        return value;
+    };
+
+    standoff_height = readUnit( wxT( "STANDOFFHEIGHT" ) );
+
+    modelExtrudedMinZ = readUnit( wxT( "MODEL.EXTRUDED.MINZ" ) );
+    modelExtrudedMaxZ = readUnit( wxT( "MODEL.EXTRUDED.MAXZ" ) );
+
+    modelCylinderRadius = readUnit( wxT( "MODEL.CYLINDER.RADIUS" ) );
+    modelCylinderHeight = readUnit( wxT( "MODEL.CYLINDER.HEIGHT" ) );
+
+    modelSphereRadius = readUnit( wxT( "MODEL.SPHERE.RADIUS" ) );
+
+    // The import adds a standoff to a height, so a pair whose sum no longer fits a coordinate
+    // is no more usable than a length the reader had to clamp
+    const int64_t standoff = standoff_height;
+    const int64_t cylinderTop = standoff + modelCylinderHeight;
+    const int64_t sphereTop = standoff + 2 * static_cast<int64_t>( modelSphereRadius );
+    const int64_t limit = std::numeric_limits<int32_t>::max();
+    const bool    sumsOverflow = cylinderTop > limit || cylinderTop < -limit || sphereTop > limit || sphereTop < -limit;
+
+    // A clamped length names the edge of the int range instead of a height, and the sums the
+    // import makes of these would overflow, so a record carrying one keeps no dimensions
+    if( anyClamped || sumsOverflow )
+    {
+        standoff_height = 0;
+        modelExtrudedMinZ = 0;
+        modelExtrudedMaxZ = 0;
+        modelCylinderRadius = 0;
+        modelCylinderHeight = 0;
+        modelSphereRadius = 0;
+    }
+
+    modelOutline = readComponentBodyOutline( aReader );
 
     aReader.SkipSubrecord();
 
@@ -1315,7 +1425,9 @@ AVIA6::AVIA6( ALTIUM_BINARY_PARSER& aReader )
     is_test_fab_bottom = ( flags2 & 0x01 ) != 0;
 
     net = aReader.Read<uint16_t>();
-    aReader.Skip( 8 );
+    aReader.Skip( 2 ); // polygon
+    component = aReader.Read<uint16_t>();
+    aReader.Skip( 4 );
     position = aReader.ReadVector2IPos();
     diameter = aReader.ReadKicadUnit();
     holesize = aReader.ReadKicadUnit();
@@ -1577,7 +1689,7 @@ ATEXT6::ATEXT6( ALTIUM_BINARY_PARSER& aReader, std::map<uint32_t, wxString>& aSt
     aReader.SkipSubrecord();
 
     // Altium only supports inverting truetype fonts
-    if( fonttype != ALTIUM_TEXT_TYPE::STROKE )
+    if( fonttype != ALTIUM_TEXT_TYPE::TRUETYPE )
     {
         isInverted = false;
         isInvertedRect = false;

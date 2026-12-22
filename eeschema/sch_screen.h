@@ -45,6 +45,7 @@
 #include <title_block.h>
 
 #include <lib_id.h>
+#include <mdw/client/mdw_client_types.h>
 #include <sch_reference_list.h>
 #include <sch_rtree.h>
 #include <sch_sheet.h>
@@ -90,6 +91,9 @@ struct PICKED_SYMBOL
     bool   PlaceAllUnits;
 
     std::vector<std::pair<FIELD_T, wxString>> Fields;
+
+    /// The workspace part chosen, which placement records on the symbol; empty for a library symbol
+    std::optional<MDW_PART_IDENTITY> PartIdentity;
 
     PICKED_SYMBOL() :
             Unit( 1 ),
@@ -347,6 +351,14 @@ public:
      * @return True if an entry was found under \a aName and it had no remaining users.
      */
     bool PruneUnusedLibSymbol( const wxString& aName );
+
+    /**
+     * Include the alternate symbols that \a aSymbol's variants select in the library symbols.
+     *
+     * Alternates already present are kept unless \a aRefresh is set, in which case they are
+     * reloaded from the symbol libraries.  Alternates that no library can supply are left alone.
+     */
+    void IncludeVariantSymbols( const SCH_SYMBOL& aSymbol, bool aRefresh = false );
 
     /**
      * Remove \a aItem from the linked list and deletes the object.
@@ -914,6 +926,18 @@ public:
      * @return the number of symbol library nicknames that were changed.
      */
     int ChangeSymbolLibNickname( const wxString& aFrom, const wxString& aTo );
+
+    /**
+     * Find the placed symbols whose embedded library symbol differs from the library copy.
+     *
+     * Symbols without an embedded copy or whose library symbol cannot be loaded are skipped.  Each returned
+     * symbol is a screen item, so one entry stands for every instance of a reused sheet.
+     *
+     * @param aLibraries provides the library copies.
+     * @param aCompareFlags are the #SCH_ITEM::COMPARE_FLAGS used to compare the flattened copies.
+     * @return the outdated symbols.
+     */
+    std::vector<SCH_SYMBOL*> OutdatedSymbols( SYMBOL_LIBRARY_ADAPTER& aLibraries, int aCompareFlags );
 
     /**
      * Check if one of the schematics in the list of screens is \a aSchematicFileName.

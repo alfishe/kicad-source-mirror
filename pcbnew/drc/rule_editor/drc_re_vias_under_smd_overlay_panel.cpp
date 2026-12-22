@@ -21,7 +21,6 @@
 #include "drc_re_vias_under_smd_constraint_data.h"
 #include "drc_rule_editor_utils.h"
 
-#include <dialogs/rule_editor_dialog_base.h>
 #include <wx/checkbox.h>
 
 
@@ -31,8 +30,7 @@ DRC_RE_VIAS_UNDER_SMD_OVERLAY_PANEL::DRC_RE_VIAS_UNDER_SMD_OVERLAY_PANEL(
         m_data( aData ),
         m_throughViasCheckbox( nullptr ),
         m_microViasCheckbox( nullptr ),
-        m_blindViasCheckbox( nullptr ),
-        m_buriedViasCheckbox( nullptr )
+        m_blindViasCheckbox( nullptr )
 {
     SetBackgroundBitmap( m_data->GetOverlayBitmap() );
 
@@ -49,29 +47,14 @@ DRC_RE_VIAS_UNDER_SMD_OVERLAY_PANEL::DRC_RE_VIAS_UNDER_SMD_OVERLAY_PANEL(
     field = AddCheckbox( wxS( "blind_vias" ), positions[2] );
     m_blindViasCheckbox = static_cast<wxCheckBox*>( field->GetControl() );
 
-    field = AddCheckbox( wxS( "buried_vias" ), positions[3] );
-    m_buriedViasCheckbox = static_cast<wxCheckBox*>( field->GetControl() );
-
-    auto notifyModified = [this]( wxCommandEvent& )
-    {
-        RULE_EDITOR_DIALOG_BASE* dlg = RULE_EDITOR_DIALOG_BASE::GetDialog( this );
-        if( dlg )
-            dlg->SetModified();
-    };
-
-    m_throughViasCheckbox->Bind( wxEVT_CHECKBOX, notifyModified );
-    m_microViasCheckbox->Bind( wxEVT_CHECKBOX, notifyModified );
-    m_blindViasCheckbox->Bind( wxEVT_CHECKBOX, notifyModified );
-    m_buriedViasCheckbox->Bind( wxEVT_CHECKBOX, notifyModified );
-
-    PositionFields();
     TransferDataToWindow();
+    PositionFields();
 }
 
 
 bool DRC_RE_VIAS_UNDER_SMD_OVERLAY_PANEL::TransferDataToWindow()
 {
-    if( !m_data || !m_throughViasCheckbox || !m_microViasCheckbox || !m_blindViasCheckbox || !m_buriedViasCheckbox )
+    if( !m_data || !m_throughViasCheckbox || !m_microViasCheckbox || !m_blindViasCheckbox )
     {
         return false;
     }
@@ -79,7 +62,6 @@ bool DRC_RE_VIAS_UNDER_SMD_OVERLAY_PANEL::TransferDataToWindow()
     m_throughViasCheckbox->SetValue( m_data->GetDisallowThroughVias() );
     m_microViasCheckbox->SetValue( m_data->GetDisallowMicroVias() );
     m_blindViasCheckbox->SetValue( m_data->GetDisallowBlindVias() );
-    m_buriedViasCheckbox->SetValue( m_data->GetDisallowBuriedVias() );
 
     return true;
 }
@@ -87,7 +69,7 @@ bool DRC_RE_VIAS_UNDER_SMD_OVERLAY_PANEL::TransferDataToWindow()
 
 bool DRC_RE_VIAS_UNDER_SMD_OVERLAY_PANEL::TransferDataFromWindow()
 {
-    if( !m_data || !m_throughViasCheckbox || !m_microViasCheckbox || !m_blindViasCheckbox || !m_buriedViasCheckbox )
+    if( !m_data || !m_throughViasCheckbox || !m_microViasCheckbox || !m_blindViasCheckbox )
     {
         return false;
     }
@@ -95,7 +77,6 @@ bool DRC_RE_VIAS_UNDER_SMD_OVERLAY_PANEL::TransferDataFromWindow()
     m_data->SetDisallowThroughVias( m_throughViasCheckbox->GetValue() );
     m_data->SetDisallowMicroVias( m_microViasCheckbox->GetValue() );
     m_data->SetDisallowBlindVias( m_blindViasCheckbox->GetValue() );
-    m_data->SetDisallowBuriedVias( m_buriedViasCheckbox->GetValue() );
 
     return true;
 }

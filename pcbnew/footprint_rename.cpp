@@ -21,6 +21,7 @@
 
 #include <footprint.h>
 #include <lib_id.h>
+#include <name_validation.h>
 #include <wx/intl.h>
 
 
@@ -29,6 +30,9 @@ FOOTPRINT_RENAME_CHECK CheckFootprintRename( const wxString& aOldName, const wxS
 {
     if( aNewName.IsEmpty() )
         return FOOTPRINT_RENAME_CHECK::EMPTY;
+
+    if( LIB_ID::FixIllegalLibItemChars( aNewName ) != UTF8( aNewName ) )
+        return FOOTPRINT_RENAME_CHECK::ILLEGAL;
 
     if( aNewName == aOldName )
         return FOOTPRINT_RENAME_CHECK::UNCHANGED;
@@ -47,6 +51,10 @@ wxString FootprintRenameMessage( FOOTPRINT_RENAME_CHECK aCheck, const wxString& 
     {
     case FOOTPRINT_RENAME_CHECK::EMPTY:
         return _( "Footprint must have a name." );
+
+    case FOOTPRINT_RENAME_CHECK::ILLEGAL:
+        return wxString::Format( _( "Footprint name may not contain '%s'." ),
+                                 GetLibFilenameForbiddenCharsForDisplay() );
 
     case FOOTPRINT_RENAME_CHECK::EXISTS:
         return wxString::Format( _( "Footprint '%s' already exists in library '%s'." ), aNewName, aLibrary );

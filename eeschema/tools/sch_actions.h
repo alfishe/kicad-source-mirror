@@ -115,6 +115,7 @@ public:
     static TOOL_ACTION drawPolygon;
     static TOOL_ACTION drawLines;
     static TOOL_ACTION placeImage;
+    static TOOL_ACTION        convertImageToOutlines;
     static TOOL_ACTION undoLastSegment;
     static TOOL_ACTION switchSegmentPosture;
     static TOOL_ACTION drawRuleArea;
@@ -170,6 +171,7 @@ public:
     static TOOL_ACTION annotate;
     static TOOL_ACTION incrementAnnotations;
     static TOOL_ACTION editSymbolFields;
+    static TOOL_ACTION mdwAssignPart;
     static TOOL_ACTION editSymbolLibraryLinks;
     static TOOL_ACTION showLibFieldsTable;
     static TOOL_ACTION showRelatedLibFieldsTable;
@@ -186,6 +188,7 @@ public:
     static TOOL_ACTION clearVariantSymbol;
     static TOOL_ACTION assignFootprints;
     static TOOL_ACTION assignNetclass;
+    static TOOL_ACTION createBusAlias;
     static TOOL_ACTION findNetInInspector;
     static TOOL_ACTION schematicSetup;
     static TOOL_ACTION editPageNumber;
@@ -242,6 +245,7 @@ public:
     static TOOL_ACTION saveLibraryAsPacked;
     static TOOL_ACTION saveLibraryAsUnpacked;
     static TOOL_ACTION compareLibraryWithFile;
+    static TOOL_ACTION upgradeTeamLibraryFormat;
     static TOOL_ACTION saveSymbolAs;
     static TOOL_ACTION saveSymbolCopyAs;
     static TOOL_ACTION newSymbol;
@@ -340,6 +344,7 @@ public:
     static TOOL_ACTION toggleDottedSecondary;
     static TOOL_ACTION toggleSmithChart;
     static TOOL_ACTION toggleDarkModePlots;
+    static TOOL_ACTION toggleTrackCursor;
     static TOOL_ACTION simAnalysisProperties;
     static TOOL_ACTION runSimulation;
     static TOOL_ACTION stopSimulation;

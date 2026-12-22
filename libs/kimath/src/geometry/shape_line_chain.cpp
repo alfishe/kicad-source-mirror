@@ -158,33 +158,35 @@ Clipper2Lib::Path64 SHAPE_LINE_CHAIN::convertToClipper2( bool aRequiredOrientati
                                                      std::vector<CLIPPER_Z_VALUE>& aZValueBuffer,
                                                      std::vector<SHAPE_ARC>& aArcBuffer ) const
 {
-    Clipper2Lib::Path64 c_path;
-    SHAPE_LINE_CHAIN input;
-    bool             orientation = Area( false ) >= 0;
-    ssize_t          shape_offset = aArcBuffer.size();
+    auto emit =
+            [&]( const SHAPE_LINE_CHAIN& aInput ) -> Clipper2Lib::Path64
+            {
+                Clipper2Lib::Path64 c_path;
+                ssize_t             shape_offset = aArcBuffer.size();
+                int                 pointCount = aInput.PointCount();
 
-    if( orientation != aRequiredOrientation )
-        input = Reverse();
-    else
-        input = *this;
+                c_path.reserve( pointCount );
 
-    int pointCount = input.PointCount();
-    c_path.reserve( pointCount );
+                for( int i = 0; i < pointCount; i++ )
+                {
+                    const VECTOR2I& vertex = aInput.CPoint( i );
 
-    for( int i = 0; i < pointCount; i++ )
-    {
-        const VECTOR2I& vertex = input.CPoint( i );
+                    CLIPPER_Z_VALUE z_value( aInput.m_shapes[i], shape_offset );
+                    size_t          z_value_ptr = aZValueBuffer.size();
+                    aZValueBuffer.push_back( z_value );
 
-        CLIPPER_Z_VALUE z_value( input.m_shapes[i], shape_offset );
-        size_t          z_value_ptr = aZValueBuffer.size();
-        aZValueBuffer.push_back( z_value );
+                    c_path.emplace_back( vertex.x, vertex.y, z_value_ptr );
+                }
 
-        c_path.emplace_back( vertex.x, vertex.y, z_value_ptr );
-    }
+                aArcBuffer.insert( aArcBuffer.end(), aInput.m_arcs.begin(), aInput.m_arcs.end() );
 
-    aArcBuffer.insert( aArcBuffer.end(), input.m_arcs.begin(), input.m_arcs.end() );
+                return c_path;
+            };
 
-    return c_path;
+    if( ( Area( false ) >= 0 ) == aRequiredOrientation )
+        return emit( *this );
+
+    return emit( Reverse() );
 }
 
 
@@ -243,6 +245,20 @@ void SHAPE_LINE_CHAIN::mergeFirstLastPointIfNeeded()
 }
 
 
+void SHAPE_LINE_CHAIN::fixClosingArc()
+{
+    // Only a shared index 0 can carry the closing segment of an arc
+    if( !m_closed || m_points.size() < 2 || IsSharedPt( 0 ) )
+        return;
+
+    const ssize_t arc = ArcIndex( m_points.size() - 1 );
+
+    // Refitting the arc to end earlier would move it off its samples
+    if( arc != SHAPE_IS_PT && m_arcs[arc].GetP1() != m_points.back() )
+        convertArc( arc );
+}
+
+
 void SHAPE_LINE_CHAIN::convertArc( ssize_t aArcIndex )
 {
     if( aArcIndex < 0 )
@@ -252,23 +268,24 @@ void SHAPE_LINE_CHAIN::convertArc( ssize_t aArcIndex )
         return;
 
     // Clear the shapes references
-    for( auto& sh : m_shapes )
+    for( std::pair<ssize_t, ssize_t>& sh : m_shapes )
     {
         alg::run_on_pair( sh,
-            [&]( ssize_t& aShapeIndex )
-            {
-                if( aShapeIndex == aArcIndex )
-                    aShapeIndex = SHAPE_IS_PT;
+                          [&]( ssize_t& aShapeIndex )
+                          {
+                              if( aShapeIndex == aArcIndex )
+                                  aShapeIndex = SHAPE_IS_PT;
 
-                if( aShapeIndex > aArcIndex )
-                    --aShapeIndex;
-            } );
+                              if( aShapeIndex > aArcIndex )
+                                  --aShapeIndex;
+                          } );
 
         if( sh.second != SHAPE_IS_PT && sh.first == SHAPE_IS_PT )
             std::swap( sh.first, sh.second );
     }
 
     m_arcs.erase( m_arcs.begin() + aArcIndex );
+    fixClosingArc();
 }
 
 
@@ -286,6 +303,38 @@ void SHAPE_LINE_CHAIN::amendArc( size_t aArcIndex, const VECTOR2I& aNewStart,
                                         theArc.IsClockwise() );
 
     m_arcs[aArcIndex] = newArc;
+}
+
+
+bool SHAPE_LINE_CHAIN::pieceHoldsPoints( const SHAPE_ARC& aArc, const SHAPE_ARC& aPiece, ssize_t aFrom,
+                                         int aStep ) const
+{
+    auto offArc = []( const SHAPE_ARC& aOn, const VECTOR2I& aPt )
+    {
+        return std::abs( ( VECTOR2D( aPt ) - VECTOR2D( aOn.GetCenter() ) ).EuclideanNorm() - aOn.GetRadius() );
+    };
+
+    const double   micron = pcbIUScale.mmToIU( 0.001 );
+    const VECTOR2I farEnd = aStep > 0 ? aPiece.GetP1() : aPiece.GetP0();
+    const ssize_t  count = PointCount();
+    double         arcOff = 0;
+    double         pieceOff = 0;
+    ssize_t        i = aFrom;
+
+    for( ssize_t walked = 0; walked < count; ++walked )
+    {
+        arcOff = std::max( arcOff, offArc( aArc, m_points[i] ) );
+        pieceOff = std::max( pieceOff, offArc( aPiece, m_points[i] ) );
+
+        // Refitting through a sampled end may shift a piece, but not past twice the sampling offset, and a
+        // finely sampled arc must keep its pieces within a micron
+        if( m_points[i] == farEnd )
+            return pieceOff <= 2 * arcOff + 1 && ( arcOff > micron || pieceOff <= micron );
+
+        i = ( i + aStep + count ) % count;
+    }
+
+    return false;
 }
 
 
@@ -312,7 +361,23 @@ void SHAPE_LINE_CHAIN::splitArc( ssize_t aPtIndex, bool aCoincident )
 
         const VECTOR2I& newStart = m_arcs[firstArcIndex].GetP0(); // don't amend the start
         const VECTOR2I& newEnd   = m_points[aPtIndex - 1];
+
+        // A one segment arc has nothing left before the split, and a cut circle cannot keep its samples
+        if( newEnd == newStart || newStart == m_arcs[firstArcIndex].GetP1() )
+        {
+            convertArc( firstArcIndex );
+            return;
+        }
+
+        const SHAPE_ARC whole = m_arcs[firstArcIndex];
+
         amendArc( firstArcIndex, newStart, newEnd );
+
+        if( !pieceHoldsPoints( whole, m_arcs[firstArcIndex], aPtIndex - 1, -1 ) )
+        {
+            convertArc( firstArcIndex );
+            return;
+        }
 
         if( IsSharedPt( aPtIndex ) )
         {
@@ -330,6 +395,13 @@ void SHAPE_LINE_CHAIN::splitArc( ssize_t aPtIndex, bool aCoincident )
     ssize_t    currArcIdx = ArcIndex( aPtIndex );
     SHAPE_ARC& currentArc = m_arcs[currArcIdx];
 
+    // IsClockwise() misreads a full circle and a near full piece drifts off the samples
+    if( currentArc.GetP0() == currentArc.GetP1() )
+    {
+        convertArc( currArcIdx );
+        return;
+    }
+
     SHAPE_ARC newArc1;
     SHAPE_ARC newArc2;
 
@@ -342,7 +414,26 @@ void SHAPE_LINE_CHAIN::splitArc( ssize_t aPtIndex, bool aCoincident )
     newArc2.ConstructFromStartEndCenter( arc2Start, currentArc.GetP1(), currentArc.GetCenter(),
                                          currentArc.IsClockwise() );
 
-    if( !aCoincident && ArcIndex( aPtIndex - 1 ) != currArcIdx )
+    const bool keepFirst = aCoincident || ( arc1End != currentArc.GetP0() && ArcIndex( aPtIndex - 1 ) == currArcIdx );
+
+    // A piece refit through a sampled end can swing off the circle
+    if( !pieceHoldsPoints( currentArc, newArc2, aPtIndex, 1 )
+        || ( keepFirst && !pieceHoldsPoints( currentArc, newArc1, aCoincident ? aPtIndex : aPtIndex - 1, -1 ) ) )
+    {
+        convertArc( currArcIdx );
+        return;
+    }
+
+    if( !aCoincident && arc1End == currentArc.GetP0() )
+    {
+        // The split is on the first segment, so the point before it no longer belongs to the arc
+        std::pair<ssize_t, ssize_t>& prev = m_shapes[aPtIndex - 1];
+
+        ( IsSharedPt( aPtIndex - 1 ) ? prev.second : prev.first ) = SHAPE_IS_PT;
+        m_arcs[currArcIdx] = newArc2;
+        fixClosingArc();
+    }
+    else if( !aCoincident && ArcIndex( aPtIndex - 1 ) != currArcIdx )
     {
         //Ignore newArc1 as it has zero points
         m_arcs[currArcIdx] = newArc2;
@@ -352,26 +443,30 @@ void SHAPE_LINE_CHAIN::splitArc( ssize_t aPtIndex, bool aCoincident )
         m_arcs[currArcIdx] = newArc1;
         m_arcs.insert( m_arcs.begin() + currArcIdx + 1, newArc2 );
 
-        if( aCoincident )
+        const ssize_t firstOfSecondHalf = aCoincident ? aPtIndex + 1 : aPtIndex;
+
+        for( int i = 0; i < PointCount(); i++ )
         {
-            m_shapes[aPtIndex].second = currArcIdx + 1;
-            aPtIndex++;
+            std::pair<ssize_t, ssize_t>& shape = m_shapes[i];
+
+            // A shared index 0 of a closed chain is where the closing arc ends
+            const bool inSecondHalf = i >= firstOfSecondHalf;
+            const bool closingEnd = i == 0 && IsSharedPt( 0 );
+
+            if( shape.first > currArcIdx || ( shape.first == currArcIdx && ( inSecondHalf || closingEnd ) ) )
+                shape.first++;
+
+            if( shape.second > currArcIdx || ( shape.second == currArcIdx && inSecondHalf ) )
+                shape.second++;
         }
 
-        // Only change the arc indices for the second half of the point range
-        for( int i = aPtIndex; i < PointCount(); i++ )
-        {
-            alg::run_on_pair( m_shapes[i], [&]( ssize_t& aIndex ) {
-                if( aIndex != SHAPE_IS_PT )
-                    aIndex++;
-            } );
-        }
+        if( aCoincident )
+            m_shapes[aPtIndex].second = currArcIdx + 1;
     }
 }
 
 
-bool SHAPE_LINE_CHAIN_BASE::Collide( const VECTOR2I& aP, int aClearance, int* aActual,
-                                     VECTOR2I* aLocation ) const
+bool SHAPE_LINE_CHAIN_BASE::Collide( const VECTOR2I& aP, int aClearance, int* aActual, VECTOR2I* aLocation ) const
 {
     if( IsClosed() && PointInside( aP, aClearance ) )
     {
@@ -499,6 +594,87 @@ void SHAPE_LINE_CHAIN::Rotate( const EDA_ANGLE& aAngle, const VECTOR2I& aCenter 
 
     for( SHAPE_ARC& arc : m_arcs )
         arc.Rotate( aAngle, aCenter );
+}
+
+
+// ClosestSegments that only reports a pair strictly closer than aBoundSq
+static bool closestSegmentsBelow( int64_t aBoundSq, const VECTOR2I& aMyPrevPt, SHAPE_LINE_CHAIN::point_citer aMyStart,
+                                  SHAPE_LINE_CHAIN::point_citer aMyEnd, const VECTOR2I& aOtherPrevPt,
+                                  SHAPE_LINE_CHAIN::point_citer aOtherStart, SHAPE_LINE_CHAIN::point_citer aOtherEnd,
+                                  VECTOR2I& aPt0, VECTOR2I& aPt1, int64_t& aDistSq )
+{
+    if( aMyStart == aMyEnd )
+        return false;
+
+    if( aOtherStart == aOtherEnd )
+        return false;
+
+    // NearestPoints returns points inside the two segment boxes, so a pair whose boxes are at least
+    // the best distance apart cannot strictly win and skipping it leaves the result unchanged
+    auto boxGapSq = []( const BOX2I_MINMAX& aA, const BOX2I_MINMAX& aB )
+    {
+        int64_t dx = std::max( { int64_t( 0 ), int64_t( aB.m_Left ) - aA.m_Right, int64_t( aA.m_Left ) - aB.m_Right } );
+        int64_t dy = std::max( { int64_t( 0 ), int64_t( aB.m_Top ) - aA.m_Bottom, int64_t( aA.m_Top ) - aB.m_Bottom } );
+
+        return dx * dx + dy * dy;
+    };
+
+    BOX2I_MINMAX otherBox( aOtherPrevPt );
+
+    for( auto itB = aOtherStart; itB != aOtherEnd; itB++ )
+        otherBox.Merge( *itB );
+
+    int64_t  closest_dist_sq = aBoundSq;
+    VECTOR2I lastPtA = aMyPrevPt;
+
+    for( auto itA = aMyStart; itA != aMyEnd; itA++ )
+    {
+        const VECTOR2I&    ptA = *itA;
+        const BOX2I_MINMAX boxA( lastPtA, ptA );
+
+        if( boxGapSq( boxA, otherBox ) >= closest_dist_sq )
+        {
+            lastPtA = ptA;
+            continue;
+        }
+
+        VECTOR2I lastPtB = aOtherPrevPt;
+
+        for( auto itB = aOtherStart; itB != aOtherEnd; itB++ )
+        {
+            const VECTOR2I& ptB = *itB;
+
+            if( boxGapSq( boxA, BOX2I_MINMAX( lastPtB, ptB ) ) >= closest_dist_sq )
+            {
+                lastPtB = ptB;
+                continue;
+            }
+
+            SEG segA( lastPtA, ptA );
+            SEG segB( lastPtB, ptB );
+
+            VECTOR2I nearestA, nearestB;
+
+            int64_t dist_sq;
+
+            if( segA.NearestPoints( segB, nearestA, nearestB, dist_sq ) )
+            {
+                if( dist_sq < closest_dist_sq )
+                {
+                    closest_dist_sq = dist_sq;
+                    aPt0 = nearestA;
+                    aPt1 = nearestB;
+                }
+            }
+
+            lastPtB = ptB;
+        }
+
+        lastPtA = ptA;
+    }
+
+    aDistSq = closest_dist_sq;
+    return closest_dist_sq < aBoundSq;
 }
 
 
@@ -646,9 +822,10 @@ bool SHAPE_LINE_CHAIN::ClosestSegmentsFast( const SHAPE_LINE_CHAIN& aOther, VECT
 
         VECTOR2I otherPrevPt = otherPts[otherStartId == 0 ? otherPts.size() - 1 : otherStartId - 1];
 
-        if( ClosestSegments( myPrevPt, myPts.begin() + myStartId, myPts.begin() + myEndId,
-                             otherPrevPt, otherPts.begin() + otherStartId,
-                             otherPts.begin() + otherEndId, ptA, ptB, dist_sq ) )
+        // Only a strictly closer pair is kept below, so the search may ignore anything at the best so far
+        if( closestSegmentsBelow( total_closest_dist_sq, myPrevPt, myPts.begin() + myStartId, myPts.begin() + myEndId,
+                                  otherPrevPt, otherPts.begin() + otherStartId, otherPts.begin() + otherEndId, ptA, ptB,
+                                  dist_sq ) )
         {
             if( dist_sq < total_closest_dist_sq )
             {
@@ -669,49 +846,8 @@ bool SHAPE_LINE_CHAIN::ClosestSegments( const VECTOR2I& aMyPrevPt, const point_c
                                         const point_citer& aOtherEnd, VECTOR2I& aPt0,
                                         VECTOR2I& aPt1, int64_t& aDistSq )
 {
-    if( aMyStart == aMyEnd )
-        return false;
-
-    if( aOtherStart == aOtherEnd )
-        return false;
-
-    int64_t  closest_dist_sq = VECTOR2I::ECOORD_MAX;
-    VECTOR2I lastPtA = aMyPrevPt;
-
-    for( point_citer itA = aMyStart; itA != aMyEnd; itA++ )
-    {
-        const VECTOR2I& ptA = *itA;
-        VECTOR2I        lastPtB = aOtherPrevPt;
-
-        for( point_citer itB = aOtherStart; itB != aOtherEnd; itB++ )
-        {
-            const VECTOR2I& ptB = *itB;
-
-            SEG segA( lastPtA, ptA );
-            SEG segB( lastPtB, ptB );
-
-            VECTOR2I nearestA, nearestB;
-
-            int64_t dist_sq;
-
-            if( segA.NearestPoints( segB, nearestA, nearestB, dist_sq ) )
-            {
-                if( dist_sq < closest_dist_sq )
-                {
-                    closest_dist_sq = dist_sq;
-                    aPt0 = nearestA;
-                    aPt1 = nearestB;
-                }
-            }
-
-            lastPtB = ptB;
-        }
-
-        lastPtA = ptA;
-    }
-
-    aDistSq = closest_dist_sq;
-    return closest_dist_sq != VECTOR2I::ECOORD_MAX;
+    return closestSegmentsBelow( VECTOR2I::ECOORD_MAX, aMyPrevPt, aMyStart, aMyEnd, aOtherPrevPt, aOtherStart,
+                                 aOtherEnd, aPt0, aPt1, aDistSq );
 }
 
 
@@ -812,8 +948,7 @@ bool SHAPE_LINE_CHAIN_BASE::Collide( const SEG& aSeg, int aClearance, int* aActu
 }
 
 
-bool SHAPE_LINE_CHAIN::Collide( const SEG& aSeg, int aClearance, int* aActual,
-                                VECTOR2I* aLocation ) const
+bool SHAPE_LINE_CHAIN::Collide( const SEG& aSeg, int aClearance, int* aActual, VECTOR2I* aLocation ) const
 {
     if( IsClosed() && PointInside( aSeg.A ) )
     {
@@ -831,7 +966,7 @@ bool SHAPE_LINE_CHAIN::Collide( const SEG& aSeg, int aClearance, int* aActual,
     VECTOR2I    nearest;
 
     // Collide line segments
-    for( size_t i = 0; i < GetSegmentCount(); i++ )
+    for( int i = 0; i < (int) GetSegmentCount(); i++ )
     {
         if( IsArcSegment( i ) )
             continue;
@@ -861,13 +996,17 @@ bool SHAPE_LINE_CHAIN::Collide( const SEG& aSeg, int aClearance, int* aActual,
             *aLocation = nearest;
 
         if( aActual )
-            *aActual = sqrt( closest_dist_sq );
+            *aActual = (int) sqrt( closest_dist_sq );
 
         return true;
     }
 
     int         dist = std::numeric_limits<int>::max();
-    SEG::ecoord closest_dist = sqrt( closest_dist_sq );
+    SEG::ecoord closest_dist = std::numeric_limits<int>::max();
+
+    // A chain with no straight segments never measured anything, so the sentinel has no root
+    if( closest_dist_sq != VECTOR2I::ECOORD_MAX )
+        closest_dist = KiROUND( sqrt( closest_dist_sq ) );
 
     // Collide arc segments
     for( size_t i = 0; i < ArcCount(); i++ )
@@ -898,7 +1037,7 @@ bool SHAPE_LINE_CHAIN::Collide( const SEG& aSeg, int aClearance, int* aActual,
             *aLocation = nearest;
 
         if( aActual )
-            *aActual = closest_dist;
+            *aActual = (int) closest_dist;
 
         return true;
     }
@@ -915,16 +1054,16 @@ const SHAPE_LINE_CHAIN SHAPE_LINE_CHAIN::Reverse() const
     reverse( a.m_shapes.begin(), a.m_shapes.end() );
     reverse( a.m_arcs.begin(), a.m_arcs.end() );
 
-    for( auto& sh : a.m_shapes )
+    for( std::pair<ssize_t, ssize_t>& sh : a.m_shapes )
     {
         if( sh != SHAPES_ARE_PT )
         {
             alg::run_on_pair( sh,
-                [&]( ssize_t& aShapeIndex )
-                {
-                    if( aShapeIndex != SHAPE_IS_PT )
-                        aShapeIndex = a.m_arcs.size() - aShapeIndex - 1;
-                } );
+                              [&]( ssize_t& aShapeIndex )
+                              {
+                                  if( aShapeIndex != SHAPE_IS_PT )
+                                      aShapeIndex = a.m_arcs.size() - aShapeIndex - 1;
+                              } );
 
             if( sh.second != SHAPE_IS_PT )
             {
@@ -1058,16 +1197,15 @@ void SHAPE_LINE_CHAIN::Replace( int aStartIndex, int aEndIndex, const SHAPE_LINE
     for( std::pair<ssize_t, ssize_t>& shape_pair : new_shapes )
     {
         alg::run_on_pair( shape_pair,
-            [&]( ssize_t& aShape )
-            {
-                if( aShape != SHAPE_IS_PT )
-                    aShape += prev_arc_count;
-            } );
+                          [&]( ssize_t& aShape )
+                          {
+                              if( aShape != SHAPE_IS_PT )
+                                  aShape += prev_arc_count;
+                          } );
     }
 
     m_shapes.insert( m_shapes.begin() + aStartIndex, new_shapes.begin(), new_shapes.end() );
-    m_points.insert( m_points.begin() + aStartIndex, newLine.m_points.begin(),
-                     newLine.m_points.end() );
+    m_points.insert( m_points.begin() + aStartIndex, newLine.m_points.begin(), newLine.m_points.end() );
     m_arcs.insert( m_arcs.end(), newLine.m_arcs.begin(), newLine.m_arcs.end() );
 
     assert( m_shapes.size() == m_points.size() );
@@ -1153,7 +1291,7 @@ void SHAPE_LINE_CHAIN::Remove( int aStartIndex, int aEndIndex )
         }
     }
 
-    for( auto arc : extra_arcs )
+    for( size_t arc : extra_arcs )
         convertArc( arc );
 
     m_shapes.erase( m_shapes.begin() + aStartIndex, m_shapes.begin() + aEndIndex + 1 );
@@ -1289,8 +1427,8 @@ SEG SHAPE_LINE_CHAIN::Segment( int aIndex ) const
     if( aIndex < 0 )
         aIndex += segCount;
 
-    wxCHECK( aIndex < segCount && aIndex >= 0,
-             m_points.size() > 0 ? SEG( m_points.back(), m_points.back() ) : SEG( 0, 0, 0, 0 ) );
+    wxCHECK( aIndex < segCount && aIndex >= 0, m_points.size() > 0 ? SEG( m_points.back(), m_points.back() )
+                                                                   : SEG( 0, 0, 0, 0 ) );
 
     if( aIndex == (int) ( m_points.size() - 1 ) && m_closed )
         return SEG( m_points[aIndex], m_points[0], aIndex );
@@ -1368,12 +1506,17 @@ void SHAPE_LINE_CHAIN::SetPoint( int aIndex, const VECTOR2I& aPos )
 
     m_points[aIndex] = aPos;
 
-    alg::run_on_pair( m_shapes[aIndex],
-        [&]( ssize_t& aIdx )
-        {
-            if( aIdx != SHAPE_IS_PT )
-                convertArc( aIdx );
-        } );
+    // Converting an arc renumbers the others and can convert the closing arc, so re-read the point after each one
+    while( IsPtOnArc( aIndex ) )
+    {
+        const size_t                       arcCount = m_arcs.size();
+        const std::pair<ssize_t, ssize_t>& shape = m_shapes[aIndex];
+
+        convertArc( shape.first != SHAPE_IS_PT ? shape.first : shape.second );
+
+        if( m_arcs.size() == arcCount )
+            break;
+    }
 }
 
 
@@ -1436,6 +1579,12 @@ const SHAPE_LINE_CHAIN SHAPE_LINE_CHAIN::Slice( int aStartIndex, int aEndIndex, 
 
     if( IsArcSegment( aStartIndex ) && !IsArcStart( aStartIndex ) )
     {
+        if( aStartIndex == aEndIndex )
+        {
+            rv.Append( m_points[aStartIndex] );
+            return rv;
+        }
+
         // Cutting in middle of an arc, lets split it
         ssize_t          arcToSplitIndex = ArcIndex( aStartIndex );
         const SHAPE_ARC& arcToSplit = Arc( arcToSplitIndex );
@@ -1605,9 +1754,7 @@ void SHAPE_LINE_CHAIN::Append( const SHAPE_LINE_CHAIN& aOtherLine )
         ssize_t arcIndex = aOtherLine.ArcIndex( i );
 
         if( arcIndex != ssize_t( SHAPE_IS_PT ) )
-        {
             m_shapes.push_back( fixShapeIndices( aOtherLine.m_shapes[i] ) );
-        }
         else
             m_shapes.push_back( SHAPES_ARE_PT );
 
@@ -1658,6 +1805,13 @@ void SHAPE_LINE_CHAIN::Insert( size_t aVertex, const VECTOR2I& aP )
     if( aVertex > 0 && IsPtOnArc( aVertex ) )
         splitArc( aVertex );
 
+    // A point inserted before a shared index 0 lands on the closing arc's last segment
+    if( aVertex == 0 && m_closed && IsSharedPt( 0 ) )
+    {
+        m_shapes[0] = { m_shapes[0].second, SHAPE_IS_PT };
+        fixClosingArc();
+    }
+
     //@todo need to check we aren't creating duplicate points
     m_points.insert( m_points.begin() + aVertex, aP );
     m_shapes.insert( m_shapes.begin() + aVertex, SHAPES_ARE_PT );
@@ -1694,14 +1848,14 @@ void SHAPE_LINE_CHAIN::Insert( size_t aVertex, const SHAPE_ARC& aArc, int aMaxEr
     }
 
     //Increment all arc indices before inserting the new arc
-    for( auto& sh : m_shapes )
+    for( std::pair<ssize_t, ssize_t>& sh : m_shapes )
     {
         alg::run_on_pair( sh,
-            [&]( ssize_t& aIndex )
-            {
-                if( aIndex >= arc_pos )
-                    aIndex++;
-            } );
+                          [&]( ssize_t& aIndex )
+                          {
+                              if( aIndex >= arc_pos )
+                                  aIndex++;
+                          } );
     }
 
     SHAPE_ARC arcCopy( aArc );
@@ -1715,8 +1869,7 @@ void SHAPE_LINE_CHAIN::Insert( size_t aVertex, const SHAPE_ARC& aArc, int aMaxEr
 
     /// Step 3: Add the vector of indices to the shape vector
     //@todo need to check we aren't creating duplicate points at start or end
-    std::vector<std::pair<ssize_t, ssize_t>> new_points( chain.PointCount(),
-                                                         { arc_pos, SHAPE_IS_PT } );
+    std::vector<std::pair<ssize_t, ssize_t>> new_points( chain.PointCount(), { arc_pos, SHAPE_IS_PT } );
 
     m_shapes.insert( m_shapes.begin() + aVertex, new_points.begin(), new_points.end() );
     assert( m_shapes.size() == m_points.size() );
@@ -1739,7 +1892,7 @@ struct compareOriginDistance
 };
 
 
-int SHAPE_LINE_CHAIN::Intersect( const SEG& aSeg, INTERSECTIONS& aIp ) const
+int SHAPE_LINE_CHAIN::Intersect( const SEG& aSeg, std::vector<INTERSECTION>& aIp ) const
 {
     const int segCount = SegmentCount();
     const int ptCount = static_cast<int>( m_points.size() );
@@ -1810,7 +1963,7 @@ bool SHAPE_LINE_CHAIN::Intersects( const SEG& aSeg ) const
 }
 
 
-int SHAPE_LINE_CHAIN::Intersect( const SHAPE_LINE_CHAIN& aChain, INTERSECTIONS& aIp,
+int SHAPE_LINE_CHAIN::Intersect( const SHAPE_LINE_CHAIN& aChain, std::vector<INTERSECTION>& aIp,
                                  bool aExcludeColinearAndTouching, BOX2I* aChainBBox ) const
 {
     const int ourSegCount = SegmentCount();
@@ -1847,7 +2000,10 @@ int SHAPE_LINE_CHAIN::Intersect( const SHAPE_LINE_CHAIN& aChain, INTERSECTIONS& 
     }
 
     std::sort( sorted.begin(), sorted.end(),
-               []( const SEG_EXTENT& a, const SEG_EXTENT& b ) { return a.minX < b.minX; } );
+               []( const SEG_EXTENT& a, const SEG_EXTENT& b )
+               {
+                   return a.minX < b.minX;
+               } );
 
     for( int s1 = 0; s1 < ourSegCount; s1++ )
     {
@@ -1972,15 +2128,16 @@ int SHAPE_LINE_CHAIN::PathLength( const VECTOR2I& aP, int aIndex ) const
         if( aIndex >= 0 )
         {
             if( aIndex == SegmentCount() )
-            {
                 indexMatch = ( i == SegmentCount() - 1 );
-            }
             else
-            {
                 indexMatch = ( i == aIndex );
-            }
         }
-
+        else
+        {
+            if( seg.Contains( aP ) )
+                indexMatch = true;
+        }
+        
         if( indexMatch )
         {
             sum += ( aP - seg.A ).EuclideanNorm();
@@ -2032,8 +2189,7 @@ bool SHAPE_LINE_CHAIN::PointInside( const VECTOR2I& aPt, int aAccuracy, bool aUs
 }
 
 
-bool SHAPE_LINE_CHAIN_BASE::PointInside( const VECTOR2I& aPt, int aAccuracy,
-                                         bool aUseBBoxCache ) const
+bool SHAPE_LINE_CHAIN_BASE::PointInside( const VECTOR2I& aPt, int aAccuracy, bool aUseBBoxCache ) const
 {
     /*
      * Don't check the bounding box unless it's cached.  Building it is about the same speed as
@@ -2154,11 +2310,12 @@ const std::optional<SHAPE_LINE_CHAIN::INTERSECTION> SHAPE_LINE_CHAIN::SelfInters
         return std::optional<INTERSECTION>();
 
     // Index of the second endpoint of segment i, handling the closed-chain wrap
-    auto endIdx = [ptCount]( int i )
-    {
-        int next = i + 1;
-        return next < ptCount ? next : 0;
-    };
+    auto endIdx =
+            [ptCount]( int i )
+            {
+                int next = i + 1;
+                return next < ptCount ? next : 0;
+            };
 
     auto testPair = [&]( int s1, int s2 ) -> std::optional<INTERSECTION>
     {
@@ -2269,7 +2426,9 @@ const std::optional<SHAPE_LINE_CHAIN::INTERSECTION> SHAPE_LINE_CHAIN::SelfInters
 struct SHAPE_KEY
 {
     SHAPE_KEY( int aFirstIdx, int aArcIdx, const BOX2I_MINMAX& aBBox ) :
-            m_FirstIdx( aFirstIdx ), m_ArcIdx( aArcIdx ), m_BBox( aBBox )
+            m_FirstIdx( aFirstIdx ),
+            m_ArcIdx( aArcIdx ),
+            m_BBox( aBBox )
     {
     }
 
@@ -2282,113 +2441,115 @@ struct SHAPE_KEY
 const std::optional<SHAPE_LINE_CHAIN::INTERSECTION>
 SHAPE_LINE_CHAIN::SelfIntersectingWithArcs() const
 {
-    auto pointsClose = []( const VECTOR2I& aPt1, const VECTOR2I& aPt2 ) -> bool
-    {
-        return ( VECTOR2D( aPt1 ) - aPt2 ).SquaredEuclideanNorm() <= 2.0;
-    };
-
-    auto collideArcSeg = [&pointsClose]( const SHAPE_ARC& aArc, const SEG& aSeg, int aClearance = 0,
-                                         VECTOR2I* aLocation = nullptr )
-    {
-        VECTOR2I center = aArc.GetCenter();
-        CIRCLE   circle( center, aArc.GetRadius() );
-
-        std::vector<VECTOR2I> candidatePts = circle.Intersect( aSeg );
-
-        for( const VECTOR2I& candidate : candidatePts )
-        {
-            // Skip shared points
-            if( aArc.GetP1() == aSeg.A && pointsClose( candidate, aSeg.A ) )
-                continue;
-
-            if( aSeg.B == aArc.GetP0() && pointsClose( candidate, aSeg.B ) )
-                continue;
-
-            bool collides = aArc.Collide( candidate, aClearance, nullptr, aLocation );
-
-            if( collides )
-                return true;
-        }
-
-        return false;
-    };
-
-    auto collideArcArc = [&pointsClose]( const SHAPE_ARC& aArc1, const SHAPE_ARC& aArc2,
-                                         VECTOR2I* aLocation = nullptr )
-    {
-        std::vector<VECTOR2I> candidatePts;
-
-        aArc1.Intersect( aArc2, &candidatePts );
-
-        for( const VECTOR2I& candidate : candidatePts )
-        {
-            // Skip shared points
-            if( aArc1.GetP1() == aArc2.GetP0() && pointsClose( candidate, aArc1.GetP1() ) )
-                continue;
-
-            if( aArc2.GetP1() == aArc1.GetP0() && pointsClose( candidate, aArc2.GetP1() ) )
-                continue;
-
-            if( aLocation )
-                *aLocation = candidate;
-
-            return true;
-        }
-
-        return false;
-    };
-
-    auto collideSegSeg = [this]( int s1, int s2, INTERSECTION& is )
-    {
-        SEG seg1 = CSegment( s1 );
-        SEG seg2 = CSegment( s2 );
-
-        const VECTOR2I s2a = seg2.A, s2b = seg2.B;
-
-        if( s1 + 1 != s2 && seg1.Contains( s2a ) )
-        {
-            is.index_our = s1;
-            is.index_their = s2;
-            is.p = s2a;
-            return true;
-        }
-        else if( seg1.Contains( s2b ) &&
-                 // for closed polylines, the ending point of the
-                 // last segment == starting point of the first segment
-                 // this is a normal case, not self intersecting case
-                 !( IsClosed() && s1 == 0 && s2 == SegmentCount() - 1 ) )
-        {
-            is.index_our = s1;
-            is.index_their = s2;
-            is.p = s2b;
-            return true;
-        }
-        else
-        {
-            OPT_VECTOR2I p = seg1.Intersect( seg2, true );
-
-            if( p )
+    auto pointsClose =
+            []( const VECTOR2I& aPt1, const VECTOR2I& aPt2 ) -> bool
             {
-                is.index_our = s1;
-                is.index_their = s2;
-                is.p = *p;
-                return true;
-            }
-        }
+                return ( VECTOR2D( aPt1 ) - aPt2 ).SquaredEuclideanNorm() <= 2.0;
+            };
 
-        return false;
-    };
+    auto collideArcSeg =
+            [&pointsClose]( const SHAPE_ARC& aArc, const SEG& aSeg, int aClearance = 0, VECTOR2I* aLocation = nullptr )
+            {
+                VECTOR2I center = aArc.GetCenter();
+                CIRCLE   circle( center, aArc.GetRadius() );
+
+                std::vector<VECTOR2I> candidatePts = circle.Intersect( aSeg );
+
+                for( const VECTOR2I& candidate : candidatePts )
+                {
+                    // Skip shared points
+                    if( aArc.GetP1() == aSeg.A && pointsClose( candidate, aSeg.A ) )
+                        continue;
+
+                    if( aSeg.B == aArc.GetP0() && pointsClose( candidate, aSeg.B ) )
+                        continue;
+
+                    bool collides = aArc.Collide( candidate, aClearance, nullptr, aLocation );
+
+                    if( collides )
+                        return true;
+                }
+
+                return false;
+            };
+
+    auto collideArcArc =
+            [&pointsClose]( const SHAPE_ARC& aArc1, const SHAPE_ARC& aArc2, VECTOR2I* aLocation = nullptr )
+            {
+                std::vector<VECTOR2I> candidatePts;
+
+                aArc1.Intersect( aArc2, &candidatePts );
+
+                for( const VECTOR2I& candidate : candidatePts )
+                {
+                    // Skip shared points
+                    if( aArc1.GetP1() == aArc2.GetP0() && pointsClose( candidate, aArc1.GetP1() ) )
+                        continue;
+
+                    if( aArc2.GetP1() == aArc1.GetP0() && pointsClose( candidate, aArc2.GetP1() ) )
+                        continue;
+
+                    if( aLocation )
+                        *aLocation = candidate;
+
+                    return true;
+                }
+
+                return false;
+            };
+
+    auto collideSegSeg =
+            [this]( int s1, int s2, INTERSECTION& is )
+            {
+                SEG seg1 = CSegment( s1 );
+                SEG seg2 = CSegment( s2 );
+
+                const VECTOR2I s2a = seg2.A, s2b = seg2.B;
+
+                if( s1 + 1 != s2 && seg1.Contains( s2a ) )
+                {
+                    is.index_our = s1;
+                    is.index_their = s2;
+                    is.p = s2a;
+                    return true;
+                }
+                else if( seg1.Contains( s2b )
+                         // for closed polylines, the ending point of the
+                         // last segment == starting point of the first segment
+                         // this is a normal case, not self intersecting case
+                         && !( IsClosed() && s1 == 0 && s2 == SegmentCount() - 1 ) )
+                {
+                    is.index_our = s1;
+                    is.index_their = s2;
+                    is.p = s2b;
+                    return true;
+                }
+                else
+                {
+                    OPT_VECTOR2I p = seg1.Intersect( seg2, true );
+
+                    if( p )
+                    {
+                        is.index_our = s1;
+                        is.index_their = s2;
+                        is.p = *p;
+                        return true;
+                    }
+                }
+
+                return false;
+            };
 
     INTERSECTION is;
 
     std::vector<SHAPE_KEY> shapeCache;
+
     for( int si = 0; si != -1; si = NextShape( si ) )
     {
         int arci = ArcIndex( si );
 
-        shapeCache.emplace_back( si, arci,
-                                 arci == -1 ? BOX2I_MINMAX( CSegment( si ) )
-                                            : BOX2I_MINMAX( Arc( arci ) ) );
+        shapeCache.emplace_back( si, arci, arci == -1 ? BOX2I_MINMAX( CSegment( si ) )
+                                                      : BOX2I_MINMAX( Arc( arci ) ) );
     }
 
     for( size_t sk1 = 0; sk1 < shapeCache.size(); sk1++ )
@@ -2405,9 +2566,7 @@ SHAPE_LINE_CHAIN::SelfIntersectingWithArcs() const
             if( k1.m_ArcIdx == -1 && k2.m_ArcIdx == -1 )
             {
                 if( collideSegSeg( k1.m_FirstIdx, k2.m_FirstIdx, is ) )
-                {
                     return is;
-                }
             }
             else if( k1.m_ArcIdx != -1 && k2.m_ArcIdx == -1 )
             {
@@ -2446,8 +2605,7 @@ SHAPE_LINE_CHAIN::SelfIntersectingWithArcs() const
 }
 
 
-const VECTOR2I SHAPE_LINE_CHAIN::NearestPoint( const VECTOR2I& aP,
-                                               bool aAllowInternalShapePoints ) const
+const VECTOR2I SHAPE_LINE_CHAIN::NearestPoint( const VECTOR2I& aP, bool aAllowInternalShapePoints ) const
 {
     if( PointCount() == 0 )
     {
@@ -2580,8 +2738,7 @@ const std::string SHAPE_LINE_CHAIN::Format( bool aCplusPlus ) const
 }
 
 
-bool SHAPE_LINE_CHAIN::CompareGeometry( const SHAPE_LINE_CHAIN& aOther,
-                                        bool                    aCyclicalCompare,
+bool SHAPE_LINE_CHAIN::CompareGeometry( const SHAPE_LINE_CHAIN& aOther, bool aCyclicalCompare,
                                         int aEpsilon ) const
 {
     SHAPE_LINE_CHAIN a( *this ), b( aOther );
@@ -2596,27 +2753,28 @@ bool SHAPE_LINE_CHAIN::CompareGeometry( const SHAPE_LINE_CHAIN& aOther,
         std::vector<VECTOR2I> aVerts = a.m_points;
         std::vector<VECTOR2I> bVerts = b.m_points;
 
-        auto centroid = []( const std::vector<VECTOR2I>& pts )
-        {
-            double sx = 0.0, sy = 0.0;
-            for( const auto& p : pts )
-            {
-                sx += p.x;
-                sy += p.y;
-            }
-            return std::pair<double, double>( sx / pts.size(), sy / pts.size() );
-        };
+        auto centroid =
+                []( const std::vector<VECTOR2I>& pts )
+                {
+                    double sx = 0.0, sy = 0.0;
+                    for( const auto& p : pts )
+                    {
+                        sx += p.x;
+                        sy += p.y;
+                    }
+                    return std::pair<double, double>( sx / pts.size(), sy / pts.size() );
+                };
 
-        auto aC = centroid( aVerts );
-        auto bC = centroid( bVerts );
+        std::pair<double, double> aC = centroid( aVerts );
+        std::pair<double, double> bC = centroid( bVerts );
 
         auto angleCmp =
                 []( const std::pair<double, double>& c, const VECTOR2I& p1, const VECTOR2I& p2 )
-        {
-            double a1 = atan2( p1.y - c.second, p1.x - c.first );
-            double a2 = atan2( p2.y - c.second, p2.x - c.first );
-            return a1 < a2;
-        };
+                {
+                    double a1 = atan2( p1.y - c.second, p1.x - c.first );
+                    double a2 = atan2( p2.y - c.second, p2.x - c.first );
+                    return a1 < a2;
+                };
 
         // sort by angle around centroid so that cyclic vertex order doesn't matter
         std::sort( aVerts.begin(), aVerts.end(),
@@ -2635,7 +2793,9 @@ bool SHAPE_LINE_CHAIN::CompareGeometry( const SHAPE_LINE_CHAIN& aOther,
         {
             if( abs( aVerts[i].x - bVerts[i].x ) > aEpsilon
                 || abs( aVerts[i].y - bVerts[i].y ) > aEpsilon )
+            {
                 return false;
+            }
         }
 
     }
@@ -2645,7 +2805,9 @@ bool SHAPE_LINE_CHAIN::CompareGeometry( const SHAPE_LINE_CHAIN& aOther,
         {
             if( abs( a.CPoint( i ).x - b.CPoint( i ).x ) > aEpsilon
                 || abs( a.CPoint( i ).y - b.CPoint( i ).y ) > aEpsilon )
+            {
                 return false;
+            }
         }
     }
 
@@ -2657,7 +2819,7 @@ bool SHAPE_LINE_CHAIN::CompareGeometry( const SHAPE_LINE_CHAIN& aOther,
 
 bool SHAPE_LINE_CHAIN::Intersects( const SHAPE_LINE_CHAIN& aChain ) const
 {
-    INTERSECTIONS dummy;
+    std::vector<INTERSECTION> dummy;
     return Intersect( aChain, dummy ) != 0;
 }
 
@@ -2791,10 +2953,9 @@ void SHAPE_LINE_CHAIN::RemoveDuplicatePoints()
 
         // We can eliminate duplicate vertices as long as they are part of the same shape, OR if
         // one of them is part of a shape and one is not.
-        while( j < PointCount() && m_points[i] == m_points[j] &&
-               ( m_shapes[i] == m_shapes[j] ||
-                 m_shapes[i] == SHAPES_ARE_PT ||
-                 m_shapes[j] == SHAPES_ARE_PT ) )
+        while( j < PointCount() && m_points[i] == m_points[j] && (   m_shapes[i] == m_shapes[j]
+                                                                  || m_shapes[i] == SHAPES_ARE_PT
+                                                                  || m_shapes[j] == SHAPES_ARE_PT ) )
         {
             j++;
         }
@@ -2979,10 +3140,9 @@ SHAPE_LINE_CHAIN& SHAPE_LINE_CHAIN::Simplify2( bool aRemoveColinear )
 
         // We can eliminate duplicate vertices as long as they are part of the same shape, OR if
         // one of them is part of a shape and one is not.
-        while( j < np && m_points[i] == m_points[j] &&
-               ( m_shapes[i] == m_shapes[j] ||
-                 m_shapes[i] == SHAPES_ARE_PT ||
-                 m_shapes[j] == SHAPES_ARE_PT ) )
+        while( j < np && m_points[i] == m_points[j] && (   m_shapes[i] == m_shapes[j]
+                                                        || m_shapes[i] == SHAPES_ARE_PT
+                                                        || m_shapes[j] == SHAPES_ARE_PT ) )
         {
             j++;
         }
@@ -3019,7 +3179,9 @@ SHAPE_LINE_CHAIN& SHAPE_LINE_CHAIN::Simplify2( bool aRemoveColinear )
             while( n < np - 2
                     && ( SEG( p0, pts_unique[n + 2] ).LineDistance( pts_unique[n + 1] ) <= 1
                       || SEG( p0, pts_unique[n + 2] ).Collinear( SEG( p0, pts_unique[n + 1] ) ) ) )
+            {
                 n++;
+            }
         }
 
         m_points.push_back( p0 );
@@ -3053,8 +3215,7 @@ SHAPE_LINE_CHAIN& SHAPE_LINE_CHAIN::Simplify2( bool aRemoveColinear )
 }
 
 bool SHAPE_LINE_CHAIN::OffsetLine( int aAmount, CORNER_STRATEGY aCornerStrategy, int aMaxError,
-                                   SHAPE_LINE_CHAIN& aLeft, SHAPE_LINE_CHAIN& aRight,
-                                   bool aSimplify ) const
+                                   SHAPE_LINE_CHAIN& aLeft, SHAPE_LINE_CHAIN& aRight, bool aSimplify ) const
 {
     if( PointCount() < 2 )
         return false;
@@ -3169,24 +3330,22 @@ bool SHAPE_LINE_CHAIN::OffsetLine( int aAmount, CORNER_STRATEGY aCornerStrategy,
 }
 
 
-void SHAPE_LINE_CHAIN::TransformToPolygon( SHAPE_POLY_SET& aBuffer, int aError,
-                                           ERROR_LOC aErrorLoc ) const
+void SHAPE_LINE_CHAIN::TransformToPolygon( SHAPE_POLY_SET& aBuffer, int aError, ERROR_LOC aErrorLoc ) const
 {
     aBuffer.AddOutline( *this );
 }
 
 
 SHAPE_LINE_CHAIN::POINT_INSIDE_TRACKER::POINT_INSIDE_TRACKER( const VECTOR2I& aPoint ) :
-    m_point( aPoint ),
-    m_finished( false ),
-    m_state( 0 ),
-    m_count( 0 )
+        m_point( aPoint ),
+        m_finished( false ),
+        m_state( 0 ),
+        m_count( 0 )
 {
 }
 
 
-bool SHAPE_LINE_CHAIN::POINT_INSIDE_TRACKER::processVertex(
-        const VECTOR2I& ip, const VECTOR2I& ipNext )
+bool SHAPE_LINE_CHAIN::POINT_INSIDE_TRACKER::processVertex( const VECTOR2I& ip, const VECTOR2I& ipNext )
 {
     if( ipNext.y == m_point.y )
     {
@@ -3259,7 +3418,7 @@ void SHAPE_LINE_CHAIN::POINT_INSIDE_TRACKER::AddPolyline( const SHAPE_LINE_CHAIN
 
     for( int i = 1; i < aPolyline.PointCount(); i++ )
     {
-        auto p = aPolyline.CPoint( i );
+        const VECTOR2I& p = aPolyline.CPoint( i );
 
         if( !processVertex( m_lastPoint, p ) )
             return;
@@ -3308,8 +3467,7 @@ bool SHAPE_LINE_CHAIN::IsArcSegment( size_t aSegment ) const
             return false;
     }
 
-    return ( IsPtOnArc( aSegment )
-                 && ( ArcIndex( aSegment ) == m_shapes[nextIdx].first ) );
+    return ( IsPtOnArc( aSegment ) && ( ArcIndex( aSegment ) == m_shapes[nextIdx].first ) );
 }
 
 

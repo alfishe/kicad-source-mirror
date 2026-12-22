@@ -21,14 +21,17 @@
 
 #include <wx/tokenzr.h>
 #include <api/api_utils.h>
-#include <api/common/commands/cross_probe_commands.pb.h>
+#include <api/api_sch_annotation.h>
+#include <api/internal/cross_probe_commands.pb.h>
 #include <api/cross_probe_client.h>
 #include <fmt.h>
 #include <kiface_base.h>
 #include <kiway.h>
 #include <kiway_mail.h>
 #include <import_net_map.h>
+#include <import_local_symbol_libs.h>
 #include <import_proj_properties.h>
+#include <link_imported_footprints.h>
 #include <reporter.h>
 #include <connectivity/conn_navigation.h>
 #include <connectivity/conn_netchain_manager.h>
@@ -55,6 +58,7 @@
 #include <widgets/kistatusbar.h>
 #include <wx/filefn.h>
 #include <wx/log.h>
+#include <wx/msgdlg.h>
 #include <trace_helpers.h>
 
 SCH_ITEM* SCH_EDITOR_CONTROL::FindSymbolAndItem( const wxString* aPath, const wxString* aReference,
@@ -328,7 +332,7 @@ void SCH_EDIT_FRAME::HandleRemoteNetHighlight( const wxString& aNetName )
 
 void SCH_EDIT_FRAME::SendSelectItemsToPcb( const std::vector<EDA_ITEM*>& aItems, bool aForce )
 {
-    kiapi::common::commands::SyncSelection sync;
+    kiapi::internal::SyncSelection sync;
 
     for( EDA_ITEM* item : aItems )
     {
@@ -337,8 +341,8 @@ void SCH_EDIT_FRAME::SendSelectItemsToPcb( const std::vector<EDA_ITEM*>& aItems,
         case SCH_SYMBOL_T:
         {
             SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
-            kiapi::common::commands::SelectionSpec* spec = sync.add_items();
-            spec->mutable_footprint()->set_reference( symbol->GetField( FIELD_T::REFERENCE )->GetText().ToUTF8() );
+            kiapi::internal::SelectionSpec* spec = sync.add_items();
+            spec->mutable_footprint()->set_reference( symbol->GetCurrentSheetRef().ToUTF8() );
             break;
         }
 
@@ -349,7 +353,7 @@ void SCH_EDIT_FRAME::SendSelectItemsToPcb( const std::vector<EDA_ITEM*>& aItems,
             KIID_PATH path = GetCurrentSheet().Path();
             path.push_back( item->m_Uuid );
 
-            kiapi::common::commands::SelectionSpec* spec = sync.add_items();
+            kiapi::internal::SelectionSpec* spec = sync.add_items();
             kiapi::common::PackSheetPath( *spec->mutable_sheet_path(), path );
             break;
         }
@@ -366,7 +370,7 @@ void SCH_EDIT_FRAME::SendSelectItemsToPcb( const std::vector<EDA_ITEM*>& aItems,
 
             for( const wxString& pad : ExpandStackedPinNotation( effective ) )
             {
-                kiapi::common::commands::SelectionSpec* spec = sync.add_items();
+                kiapi::internal::SelectionSpec* spec = sync.add_items();
                 spec->mutable_pad()->set_reference( ref.ToUTF8() );
                 spec->mutable_pad()->set_number( pad.ToUTF8() );
             }
@@ -382,8 +386,8 @@ void SCH_EDIT_FRAME::SendSelectItemsToPcb( const std::vector<EDA_ITEM*>& aItems,
     if( sync.items_size() == 0 )
         return;
 
-    sync.set_context( aForce ? commands::SyncSelectionContext::SSC_EXPLICIT
-                             : commands::SyncSelectionContext::SSC_IMPLICIT );
+    sync.set_context( aForce ? kiapi::internal::SyncSelectionContext::SSC_EXPLICIT
+                             : kiapi::internal::SyncSelectionContext::SSC_IMPLICIT );
 
     if( Kiface().IsSingle() )
     {
@@ -392,13 +396,14 @@ void SCH_EDIT_FRAME::SendSelectItemsToPcb( const std::vector<EDA_ITEM*>& aItems,
     else
     {
         std::string payload;
-        kiapi::common::PackKiwayApiMessage( sync, payload );
-        Kiway().ExpressMail( FRAME_PCB_EDITOR, MAIL_SELECTION, payload, this );
+
+        if( kiapi::common::PackKiwayApiMessage( sync, payload ) )
+            Kiway().ExpressMail( FRAME_PCB_EDITOR, MAIL_SELECTION, payload, this );
     }
 }
 
 
-static void sendHighlightNets( SCH_EDIT_FRAME* aFrame, const kiapi::common::commands::HighlightNets& aMessage )
+static void sendHighlightNets( SCH_EDIT_FRAME* aFrame, const kiapi::internal::HighlightNets& aMessage )
 {
     if( Kiface().IsSingle() )
     {
@@ -407,15 +412,16 @@ static void sendHighlightNets( SCH_EDIT_FRAME* aFrame, const kiapi::common::comm
     else
     {
         std::string payload;
-        kiapi::common::PackKiwayApiMessage( aMessage, payload );
-        aFrame->Kiway().ExpressMail( FRAME_PCB_EDITOR, MAIL_CROSS_PROBE, payload, aFrame );
+
+        if( kiapi::common::PackKiwayApiMessage( aMessage, payload ) )
+            aFrame->Kiway().ExpressMail( FRAME_PCB_EDITOR, MAIL_CROSS_PROBE, payload, aFrame );
     }
 }
 
 
 void SCH_EDIT_FRAME::SendCrossProbeNetName( const wxString& aNetName )
 {
-    kiapi::common::commands::HighlightNets message;
+    kiapi::internal::HighlightNets message;
 
     message.add_net_name( aNetName.ToUTF8() );
     sendHighlightNets( this, message );
@@ -432,7 +438,7 @@ void SCH_EDIT_FRAME::SetCrossProbeConnection( const wxString& aName )
         return;
     }
 
-    kiapi::common::commands::HighlightNets message;
+    kiapi::internal::HighlightNets message;
 
     for( const wxString& name : names )
         message.add_net_name( name.ToUTF8() );
@@ -458,95 +464,17 @@ void SCH_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
         std::stringstream ss( payload );
         std::string       file;
 
-        LIBRARY_MANAGER&              manager = Pgm().GetLibraryManager();
-        SYMBOL_LIBRARY_ADAPTER*       adapter = PROJECT_SCH::SymbolLibAdapter( &Prj() );
-        std::optional<LIBRARY_TABLE*> optTable = manager.Table( LIBRARY_TABLE_TYPE::SYMBOL,
-                                                                LIBRARY_TABLE_SCOPE::PROJECT );
-
-        wxCHECK_RET( optTable.has_value(), "Could not load symbol lib table." );
-        LIBRARY_TABLE* table = optTable.value();
-
-        wxString projectPath = Prj().GetProjectPath();
-
         // First line of payload is the source project directory.
         std::string srcProjDir;
         std::getline( ss, srcProjDir, '\n' );
 
-        std::vector<wxString> toLoad;
+        std::vector<wxString> libraries;
 
         while( std::getline( ss, file, '\n' ) )
-        {
-            if( file.empty() )
-                continue;
+            libraries.push_back( wxString::FromUTF8( file ) );
 
-            wxFileName             fn( file );
-            IO_RELEASER<SCH_IO>    pi;
-            SCH_IO_MGR::SCH_FILE_T type = SCH_IO_MGR::GuessPluginTypeFromLibPath( fn.GetFullPath() );
-
-            if( type == SCH_IO_MGR::SCH_FILE_UNKNOWN )
-            {
-                wxLogTrace( "KIWAY", "Unknown file type: %s", fn.GetFullPath() );
-                continue;
-            }
-
-            pi.reset( SCH_IO_MGR::FindPlugin( type ) );
-
-            wxString libTableUri;
-            bool     isProjectLocal = fn.GetFullPath().StartsWith( wxString( srcProjDir ) );
-
-            if( isProjectLocal )
-            {
-                // Project-local library: copy into the KiCad project directory and use a
-                // project-relative path so the sym-lib-table stays portable.
-                if( !fn.FileExists() )
-                    continue;
-
-                wxFileName projectFn( projectPath, fn.GetFullName() );
-
-                if( fn.GetFullPath() != projectFn.GetFullPath() && !projectFn.FileExists() )
-                    wxCopyFile( fn.GetFullPath(), projectFn.GetFullPath() );
-
-                libTableUri = wxS( "${KIPRJMOD}/" ) + fn.GetFullName();
-            }
-            else
-            {
-                // External library referenced by absolute path. Preserve the original path.
-                libTableUri = fn.GetFullPath();
-            }
-
-            if( !table->HasRow( fn.GetName() ) )
-            {
-                LIBRARY_TABLE_ROW& row = table->InsertRow();
-                row.SetNickname( fn.GetName() );
-                row.SetURI( libTableUri );
-                row.SetType( SCH_IO_MGR::ShowType( type ) );
-                toLoad.emplace_back( fn.GetName() );
-            }
-        }
-
-        if( !toLoad.empty() )
-        {
-            bool success = true;
-
-            table->Save().map_error(
-                        [&]( const LIBRARY_ERROR& aError )
-                        {
-                            wxLogError( wxT( "Error saving project library table:\n\n" ) + aError.message );
-                            success = false;
-                        } );
-
-            if( success )
-            {
-                manager.AbortAsyncLoads();
-                manager.LoadProjectTables( { LIBRARY_TABLE_TYPE::SYMBOL } );
-
-                std::ranges::for_each( toLoad,
-                                       [adapter]( const wxString& aNick )
-                                       {
-                                           adapter->LoadOne( aNick );
-                                       } );
-            }
-        }
+        RegisterLocalSymbolLibraries( Prj(), wxString::FromUTF8( srcProjDir ), libraries,
+                                      WXLOG_REPORTER::GetInstance() );
 
         Kiway().ExpressMail( FRAME_CVPCB, MAIL_RELOAD_LIB, payload );
         Kiway().ExpressMail( FRAME_SCH_SYMBOL_EDITOR, MAIL_RELOAD_LIB, payload );
@@ -585,13 +513,15 @@ void SCH_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
 
         PrepareForNetlist();
 
-        NETLIST_EXPORTER_KICAD exporter( &Schematic(), &Kiway() );
-        STRING_FORMATTER formatter;
-
-        exporter.Format( &formatter, GNL_ALL | GNL_OPT_KICAD );
+        FormatSchematicNetlist( Schematic(), &Kiway(), payload );
 
         RefreshConnectivity( true );
-        payload = formatter.GetString();
+        break;
+    }
+
+    case MAIL_SCH_GET_REF_SUFFIXES:
+    {
+        payload = Schematic().FormatRefSuffixes();
         break;
     }
 
@@ -630,6 +560,18 @@ void SCH_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
 
         GetCanvas()->GetView()->UpdateAllItems( KIGFX::ALL );
         GetCanvas()->Refresh();
+        break;
+    }
+
+    case MAIL_SCH_LINK_FOOTPRINTS:
+    {
+        std::optional<std::map<wxString, wxString>> footprints =
+                IMPORT_PROJ_PROPS::SplitTaggedMap( IMPORT_PROJ_PROPS::FOOTPRINT_ID_MAP_TAG,
+                                                   wxString::FromUTF8( payload ) );
+
+        if( footprints && LinkImportedFootprints( Schematic(), *footprints, WXLOG_REPORTER::GetInstance() ) > 0 )
+            OnModify();
+
         break;
     }
 
@@ -675,8 +617,10 @@ void SCH_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
 
         payload.clear();
 
-        if( importFormat >= 0 && importFile( fnameStr, importFormat, props.empty() ? nullptr : &props )
-            && importFormat == SCH_IO_MGR::SCH_ORCAD )
+        if( importFormat < 0 || !importFile( fnameStr, importFormat, props.empty() ? nullptr : &props ) )
+            break;
+
+        if( importFormat == SCH_IO_MGR::SCH_ORCAD )
         {
             const IMPORT_NET_MAP*        map = Schematic().GetImportNetMap();
             std::map<wxString, wxString> names;
@@ -685,6 +629,10 @@ void SCH_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
                 names = GetBoardNetNameMap( *map, LOAD_INFO_REPORTER::GetInstance() );
 
             payload = TO_UTF8( IMPORT_PROJ_PROPS::JoinNetNameMap( names ) );
+        }
+        else
+        {
+            payload = "success";
         }
 
         break;
@@ -696,8 +644,66 @@ void SCH_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
 
         break;
 
+    case MAIL_REVIEW_LIBRARY_UPDATES:
+        m_toolManager->PostAction( SCH_ACTIONS::updateSymbols );
+        break;
+
+    case MAIL_SCH_RELOAD:
+    {
+        // A git operation rewrote files on disk. Reload the schematic so the editor matches.
+        if( Schematic().GetFileName().IsEmpty() )
+            break;
+
+        SCH_SCREENS screens( Schematic().Root() );
+
+        // A payload lists the changed files. When none is a sheet of this schematic, the change
+        // belongs to another project and reloading would only cost this one its undo history.
+        if( !payload.empty() )
+        {
+            wxArrayString changed = wxSplit( wxString::FromUTF8( payload.c_str() ), '\n' );
+            bool          mine = false;
+
+            for( SCH_SCREEN* screen = screens.GetFirst(); screen && !mine; screen = screens.GetNext() )
+            {
+                wxString screenFile = wxFileName( screen->GetFileName() ).GetFullPath();
+
+                for( const wxString& changedFile : changed )
+                {
+                    if( !changedFile.IsEmpty() && screenFile == wxFileName( changedFile ).GetFullPath() )
+                    {
+                        mine = true;
+                        break;
+                    }
+                }
+            }
+
+            // A new top-level sheet is not one of this schematic's files yet
+            if( !TopLevelSheetsChangedOnDisk() && !mine )
+                break;
+        }
+
+        // Neither choice is safe without asking: reloading discards the unsaved edits, keeping
+        // them means the next save overwrites what arrived.
+        if( !ConfirmReloadFromDisk( _( "The schematic changed on disk while you were editing it.\n\n"
+                                       "Reloading loses your unsaved edits. Keeping them means your "
+                                       "next save overwrites the changes that just arrived. To get those "
+                                       "back later, use Discard Changes on the file in the Version Control "
+                                       "panel, which drops your edits to it." ),
+                                    _( "Schematic Changed on Disk" ) ) )
+        {
+            break;
+        }
+
+        ReloadFromDisk();
+        break;
+    }
+
     case MAIL_SCH_UPDATE:
         m_toolManager->RunAction( ACTIONS::updateSchematicFromPcb );
+        break;
+
+    case MAIL_SCH_PROJECT_SETTINGS_CHANGED:
+        ReloadProjectFileSettings();
         break;
 
     case MAIL_RELOAD_LIB:
@@ -714,6 +720,12 @@ void SCH_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
 
         break;
     }
+
+    case MAIL_SCH_GET_CURRENT_SHEET:
+        if( GetScreen() )
+            payload = TO_UTF8( GetCurrentSheet().PathAsString() );
+
+        break;
 
     case MAIL_SCH_NAVIGATE_TO_SHEET:
     {

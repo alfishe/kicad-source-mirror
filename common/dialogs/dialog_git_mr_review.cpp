@@ -25,11 +25,15 @@
 
 #include <git/kicad_git_common.h>
 #include <git/kicad_git_memory.h>
+#include <git/project_git_utils.h>
+#include <dialogs/git/git_status_entries.h>
+#include <dialogs/git/git_ui_utils.h>
 #include <diff_merge/merge_dispatch.h>
 #include <kiway.h>
 #include <reporter.h>
 
 #include <git2.h>
+#include <mutex>
 #include <wx/file.h>
 #include <wx/filename.h>
 #include <wx/log.h>
@@ -39,10 +43,78 @@
 #include <wx/utils.h>
 
 
-DIALOG_GIT_MR_REVIEW::DIALOG_GIT_MR_REVIEW( wxWindow* aParent, git_repository* aRepo,
+namespace
+{
+
+/// Most commits offered per ref. Anything older is typed or pasted in by hand.
+constexpr size_t COMMIT_LIST_LIMIT = 200;
+
+
+wxString refNames( const KIGIT_COMMIT_INFO& aCommit )
+{
+    wxString names;
+
+    for( const wxString& ref : aCommit.refs )
+    {
+        if( !names.IsEmpty() )
+            names << wxS( ", " );
+
+        names << ref;
+    }
+
+    return names;
+}
+
+
+/// Text of one row in a commit list.
+wxString commitLabel( const KIGIT_COMMIT_INFO& aCommit )
+{
+    // No date: the list is already in git's order, newest first.
+    wxString label = aCommit.hash;
+
+    if( wxString names = refNames( aCommit ); !names.IsEmpty() )
+        label << wxString::Format( wxS( "  [%s]" ), names );
+
+    if( !aCommit.summary.IsEmpty() )
+        label << wxS( "  " ) << aCommit.summary;
+
+    return label;
+}
+
+
+wxString commitMeta( const KIGIT_COMMIT_INFO& aCommit )
+{
+    const wxString parts[] = { aCommit.author, KIGIT::RelativeDate( aCommit.when ), refNames( aCommit ) };
+    wxString       meta;
+
+    for( const wxString& part : parts )
+    {
+        if( part.IsEmpty() )
+            continue;
+
+        if( !meta.IsEmpty() )
+            meta << wxS( " \u00b7 " );
+
+        meta << part;
+    }
+
+    return meta;
+}
+
+} // namespace
+
+
+DIALOG_GIT_MR_REVIEW::DIALOG_GIT_MR_REVIEW( wxWindow* aParent, std::shared_ptr<KIGIT_COMMON> aCommon,
                                             const std::vector<wxString>& aRefList ) :
         DIALOG_GIT_MR_REVIEW_BASE( aParent ),
-        m_repo( aRepo )
+        m_common( std::move( aCommon ) ),
+        m_repo( m_common ? m_common->GetRepo() : nullptr ),
+        m_recompare(
+                [this]()
+                {
+                    startCompare();
+                },
+                WX_DEBOUNCED_ACTION::TEXT_INPUT_DEBOUNCE_MS )
 {
     m_listFiles->AppendColumn( _( "Path" ),   wxLIST_FORMAT_LEFT, 400 );
     m_listFiles->AppendColumn( _( "Status" ), wxLIST_FORMAT_LEFT, 100 );
@@ -60,7 +132,228 @@ DIALOG_GIT_MR_REVIEW::DIALOG_GIT_MR_REVIEW( wxWindow* aParent, git_repository* a
         m_comboHead->SetSelection( aRefList.size() > 1 ? 1 : 0 );
     }
 
-    Layout();
+    // A side owns a read, which cannot be copied.
+    m_base.refCombo = m_comboBase;
+    m_base.commitCombo = m_comboBaseCommit;
+    m_base.subject = m_labelBaseCommitSubject;
+    m_base.meta = m_labelBaseCommitMeta;
+    m_head.refCombo = m_comboHead;
+    m_head.commitCombo = m_comboHeadCommit;
+    m_head.subject = m_labelHeadCommitSubject;
+    m_head.meta = m_labelHeadCommitMeta;
+
+    bindRefSides();
+
+    // DIALOG_SHIM restores the ref boxes after this constructor returns.
+    CallAfter(
+            [this]()
+            {
+                seedCommits();
+            } );
+
+    SetupStandardButtons( { { wxID_CANCEL, _( "Close" ) } } );
+    finishDialogSettings();
+}
+
+
+void DIALOG_GIT_MR_REVIEW::bindRefSides()
+{
+    auto retire = [this]( wxCommandEvent& aEvent )
+    {
+        // The file list belongs to the refs it was built from.
+        clearChanges();
+        m_recompare.Restart();
+        aEvent.Skip();
+    };
+
+    for( REF_SIDE* side : { &m_base, &m_head } )
+    {
+        // A saved commit box would hold a row of text, not a ref.
+        OptOut( side->commitCombo );
+
+        // Typing a ref raises no selection event, so reload once the typing settles.
+        // A selection raises a text event too, which the ref last loaded filters out.
+        side->reload = std::make_unique<WX_DEBOUNCED_ACTION>(
+                [this, side]()
+                {
+                    if( side->refCombo->GetValue().Strip( wxString::both ) != side->commitsFrom )
+                        populateCommits( *side );
+                },
+                WX_DEBOUNCED_ACTION::TEXT_INPUT_DEBOUNCE_MS );
+
+        side->refCombo->Bind( wxEVT_COMBOBOX,
+                              [this, side]( wxCommandEvent& aEvent )
+                              {
+                                  populateCommits( *side );
+                                  aEvent.Skip();
+                              } );
+
+        side->refCombo->Bind( wxEVT_TEXT,
+                              [side]( wxCommandEvent& aEvent )
+                              {
+                                  side->reload->Restart();
+                                  aEvent.Skip();
+                              } );
+
+        side->commitCombo->Bind( wxEVT_COMBOBOX,
+                                 [this, side]( wxCommandEvent& aEvent )
+                                 {
+                                     notePickedRow( *side );
+                                     aEvent.Skip();
+                                 } );
+
+        side->commitCombo->Bind( wxEVT_TEXT,
+                                 [this, side]( wxCommandEvent& aEvent )
+                                 {
+                                     if( side->commitCombo->GetValue().Strip( wxString::both ) != side->commitText )
+                                         showCommit( *side, nullptr );
+
+                                     aEvent.Skip();
+                                 } );
+
+        // A selection and a keystroke each reach only one of these on some platforms.
+        for( wxComboBox* combo : { side->refCombo, side->commitCombo } )
+        {
+            combo->Bind( wxEVT_COMBOBOX, retire );
+            combo->Bind( wxEVT_TEXT, retire );
+        }
+    }
+}
+
+
+void DIALOG_GIT_MR_REVIEW::seedCommits()
+{
+    for( REF_SIDE* side : { &m_base, &m_head } )
+        populateCommits( *side );
+}
+
+
+void DIALOG_GIT_MR_REVIEW::clearChanges()
+{
+    m_changedFiles.clear();
+    m_baseRef.clear();
+    m_headRef.clear();
+    m_listFiles->DeleteAllItems();
+}
+
+
+void DIALOG_GIT_MR_REVIEW::populateCommits( REF_SIDE& aSide )
+{
+    const wxString ref = aSide.refCombo->GetValue().Strip( wxString::both );
+
+    aSide.commitCombo->Clear();
+    aSide.commitsFrom = ref;
+    aSide.commits.clear();
+    aSide.commitText.clear();
+    aSide.commitHash.clear();
+    aSide.commitPicked = false;
+    showCommit( aSide, nullptr );
+
+    if( !m_common || ref.IsEmpty() )
+        return;
+
+    auto commits = std::make_shared<std::vector<KIGIT_COMMIT_INFO>>();
+
+    // The work runs whether or not this dialog is still here, so it captures no window.
+    // The completion goes with the dialog. The same holds in startCompare().
+    aSide.query.Run(
+            m_common,
+            [commits, ref]( KIGIT_COMMON& aCommon )
+            {
+                KIGIT_HISTORY_FILTER filter;
+                filter.branch = ref;
+
+                *commits = aCommon.GetRecentCommits( COMMIT_LIST_LIMIT, filter );
+            },
+            [this, &aSide, commits, ref]()
+            {
+                // The user may have moved on while this was reading.
+                if( aSide.refCombo->GetValue().Strip( wxString::both ) != ref )
+                    return;
+
+                aSide.commits = std::move( *commits );
+
+                for( const KIGIT_COMMIT_INFO& commit : aSide.commits )
+                    aSide.commitCombo->Append( commitLabel( commit ) );
+
+                if( !aSide.commits.empty() )
+                {
+                    aSide.commitHash = aSide.commits.front().hash;
+                    aSide.commitText = aSide.commitHash;
+                    aSide.commitCombo->SetValue( aSide.commitHash );
+                    showCommit( aSide, &aSide.commits.front() );
+                }
+
+                // The box now names a commit.
+                m_recompare.Restart();
+            } );
+}
+
+
+void DIALOG_GIT_MR_REVIEW::notePickedRow( REF_SIDE& aSide )
+{
+    const int selection = aSide.commitCombo->GetSelection();
+
+    if( selection == wxNOT_FOUND || selection >= static_cast<int>( aSide.commits.size() ) )
+        return;
+
+    const KIGIT_COMMIT_INFO& commit = aSide.commits[selection];
+
+    aSide.commitText = aSide.commitCombo->GetString( selection ).Strip( wxString::both );
+    aSide.commitHash = commit.hash;
+    aSide.commitPicked = true;
+
+    showCommit( aSide, &commit );
+
+    // MSW puts the row's text back in the box once this returns, so show the hash after that.
+    CallAfter(
+            [side = &aSide]()
+            {
+                // Record the text before writing it, since the write reports itself.
+                side->commitText = side->commitHash;
+                side->commitCombo->ChangeValue( side->commitHash );
+            } );
+}
+
+
+void DIALOG_GIT_MR_REVIEW::showCommit( REF_SIDE& aSide, const KIGIT_COMMIT_INFO* aCommit )
+{
+    aSide.subject->SetLabel( aCommit ? aCommit->summary : wxString() );
+    aSide.meta->SetLabel( aCommit ? commitMeta( *aCommit ) : wxString() );
+}
+
+
+wxString DIALOG_GIT_MR_REVIEW::refFor( const REF_SIDE& aSide ) const
+{
+    const wxString ref = aSide.refCombo->GetValue().Strip( wxString::both );
+    const wxString text = aSide.commitCombo->GetValue().Strip( wxString::both );
+
+    if( text.IsEmpty() )
+        return ref;
+
+    if( text == aSide.commitText )
+    {
+        // A commit this dialog filled in belongs to the ref it was read for.
+        if( !aSide.commitPicked && ref != aSide.commitsFrom )
+            return ref;
+
+        return aSide.commitHash;
+    }
+
+    return text;
+}
+
+
+DIALOG_GIT_MR_REVIEW::~DIALOG_GIT_MR_REVIEW()
+{
+    // A timer would otherwise fire into a half destroyed dialog.
+    m_recompare.Cancel();
+
+    for( REF_SIDE* side : { &m_base, &m_head } )
+    {
+        if( side->reload )
+            side->reload->Cancel();
+    }
 }
 
 
@@ -70,67 +363,84 @@ void DIALOG_GIT_MR_REVIEW::OnClose( wxCloseEvent& aEvent )
 }
 
 
-void DIALOG_GIT_MR_REVIEW::OnCompareClick( wxCommandEvent& aEvent )
-{
-    populateFileList();
-}
-
-
 void DIALOG_GIT_MR_REVIEW::OnFileActivated( wxListEvent& aEvent )
 {
     openFileDiff( aEvent.GetIndex() );
 }
 
 
-void DIALOG_GIT_MR_REVIEW::populateFileList()
+void DIALOG_GIT_MR_REVIEW::showMessageRow( const wxString& aMessage )
 {
     m_listFiles->DeleteAllItems();
-    m_changedFiles.clear();
+    m_listFiles->InsertItem( 0, aMessage );
+}
 
-    if( !m_repo )
+
+void DIALOG_GIT_MR_REVIEW::startCompare()
+{
+    clearChanges();
+
+    if( !m_common || !m_repo )
     {
-        wxMessageBox( _( "No git repository available." ), _( "Compare Branches" ),
-                      wxOK | wxICON_ERROR, this );
+        showMessageRow( _( "No git repository available." ) );
         return;
     }
 
-    wxString base = m_comboBase->GetValue();
-    wxString head = m_comboHead->GetValue();
+    const wxString base = refFor( m_base );
+    const wxString head = refFor( m_head );
 
     if( base.IsEmpty() || head.IsEmpty() )
     {
-        wxMessageBox( _( "Select base and head refs to compare." ),
-                      _( "Compare Branches" ), wxOK | wxICON_INFORMATION, this );
+        showMessageRow( _( "Select base and head refs to compare." ) );
         return;
     }
 
-    // Validate each ref resolves and peels to a tree; CompareRefs needs a
-    // tree on both sides.
-    auto validateRef =
-            [this]( const wxString& aRef ) -> bool
-            {
-                KIGIT::GitTreePtr treePtr( KIGIT::ResolveRefToTree( m_repo, aRef ) );
+    auto files = std::make_shared<std::vector<KIGIT::CHANGED_FILE>>();
+    auto unresolved = std::make_shared<wxString>();
 
-                if( !treePtr )
+    m_compareQuery.Run(
+            m_common,
+            [files, unresolved, base, head]( KIGIT_COMMON& aCommon )
+            {
+                git_repository* repo = aCommon.GetRepo();
+
+                // CompareRefs needs a tree on both sides.
+                for( const wxString& ref : { base, head } )
                 {
-                    wxMessageBox(
-                            wxString::Format( _( "Could not resolve ref '%s' to a commit or tree." ),
-                                              aRef ),
-                            _( "Compare Branches" ), wxOK | wxICON_ERROR, this );
-                    return false;
+                    if( !KIGIT::GitTreePtr( KIGIT::ResolveRefToTree( repo, ref ) ) )
+                    {
+                        *unresolved = ref;
+                        return;
+                    }
                 }
 
-                return true;
-            };
+                *files = KIGIT::CompareRefs( repo, base, head );
+            },
+            [this, files, unresolved, base, head]()
+            {
+                // This runs while the user types, so errors go in the list, not a dialog.
+                if( !unresolved->IsEmpty() )
+                {
+                    showMessageRow(
+                            wxString::Format( _( "Could not resolve ref '%s' to a commit or tree." ), *unresolved ) );
+                    return;
+                }
 
-    if( !validateRef( base ) || !validateRef( head ) )
-        return;
+                m_changedFiles = *files;
+                m_baseRef = base;
+                m_headRef = head;
+                showChanges();
+            } );
+}
 
-    m_changedFiles = KIGIT::CompareRefs( m_repo, base, head );
+
+void DIALOG_GIT_MR_REVIEW::showChanges()
+{
+    m_listFiles->DeleteAllItems();
 
     if( m_changedFiles.empty() )
     {
-        m_listFiles->InsertItem( 0, _( "No changes between selected refs." ) );
+        showMessageRow( _( "No changes between selected refs." ) );
         return;
     }
 
@@ -151,57 +461,6 @@ void DIALOG_GIT_MR_REVIEW::populateFileList()
 namespace
 {
 
-/// Resolve a ref + path inside the repo to a blob written into aDestPath.
-/// Returns true on success. Empty/null on the ref side (e.g. ADDED on base or
-/// REMOVED on head) writes an empty file so the differ sees a valid empty
-/// document.
-bool writeRefBlobToFile( git_repository* aRepo, const wxString& aRef, const wxString& aPath,
-                         const wxString& aDestPath )
-{
-    if( aRef.IsEmpty() || aPath.IsEmpty() )
-        return false;
-
-    KIGIT::GitTreePtr treePtr( KIGIT::ResolveRefToTree( aRepo, aRef ) );
-
-    if( !treePtr )
-        return false;
-
-    git_tree_entry* entry = nullptr;
-
-    if( git_tree_entry_bypath( &entry, treePtr.get(), aPath.ToUTF8().data() ) != 0 )
-        return false;
-
-    std::unique_ptr<git_tree_entry, decltype( &git_tree_entry_free )> entryPtr(
-            entry, &git_tree_entry_free );
-
-    if( git_tree_entry_type( entry ) != GIT_OBJECT_BLOB )
-        return false;
-
-    git_object* blobObj = nullptr;
-
-    if( git_tree_entry_to_object( &blobObj, aRepo, entry ) != 0 )
-        return false;
-
-    KIGIT::GitObjectPtr blobObjPtr( blobObj );
-    git_blob*           blob = reinterpret_cast<git_blob*>( blobObj );
-
-    wxFile out( aDestPath, wxFile::write );
-
-    if( !out.IsOpened() )
-        return false;
-
-    const void* raw  = git_blob_rawcontent( blob );
-    git_off_t   size = git_blob_rawsize( blob );
-
-    return out.Write( raw, static_cast<size_t>( size ) ) == static_cast<size_t>( size );
-}
-
-} // namespace
-
-
-namespace
-{
-
 /// Detect "foo.pretty/bar.kicad_mod" change paths so we can dispatch them as
 /// a single-footprint FP_LIB diff (the FP differ is library-level; we build
 /// minimal one-entry .pretty dirs on each side).
@@ -216,19 +475,6 @@ bool isPrettyFootprintChange( const wxString& aPath )
     return !dirs.IsEmpty() && dirs.Last().EndsWith( wxS( ".pretty" ) );
 }
 
-
-/// Recursively removes a directory on scope exit. Prevents leaking the
-/// temporary diff workspace down any error path.
-struct TempDirGuard
-{
-    wxString path;
-
-    ~TempDirGuard()
-    {
-        if( !path.IsEmpty() )
-            wxFileName::Rmdir( path, wxPATH_RMDIR_RECURSIVE );
-    }
-};
 
 } // namespace
 
@@ -253,37 +499,26 @@ void DIALOG_GIT_MR_REVIEW::openFileDiff( long aListIndex )
         return;
     }
 
-    const wxString base = m_comboBase->GetValue();
-    const wxString head = m_comboHead->GetValue();
+    const wxString base = m_baseRef;
+    const wxString head = m_headRef;
 
-    // Non-recursive Mkdir keeps the creation atomic. wxPATH_MKDIR_FULL would
-    // silently accept an attacker-precreated leaf, reintroducing the TOCTOU
-    // hole the previous CreateTempFileName + remove + Mkdir pattern had.
-    const wxString tempBase =
-            wxStandardPaths::Get().GetTempDir() + wxFileName::GetPathSeparator()
-            + wxS( "kicad_diff_" )
-            + wxString::Format( wxS( "%lu_" ),
-                                static_cast<unsigned long>( wxGetProcessId() ) );
+    // The shared workspace owns a private scratch directory and cleans it up on scope exit. It
+    // checks out the whole tree for a schematic so its sub-sheets resolve, instead of a lone blob.
+    GIT_DIFF_WORKSPACE workspace;
 
-    const unsigned millis = static_cast<unsigned>( wxGetLocalTimeMillis().GetLo() );
-    wxString       tmpRoot;
-
-    for( int attempt = 0; attempt < 16 && tmpRoot.IsEmpty(); ++attempt )
-    {
-        wxString candidate = tempBase + wxString::Format( wxS( "%d_%u" ), attempt, millis );
-
-        if( wxFileName::Mkdir( candidate, 0700, 0 ) )
-            tmpRoot = candidate;
-    }
-
-    if( tmpRoot.IsEmpty() )
+    if( !workspace.IsOk() )
     {
         wxMessageBox( _( "Could not create a temporary directory." ), _( "Compare File" ),
                       wxOK | wxICON_ERROR, this );
         return;
     }
 
-    TempDirGuard tempGuard{ tmpRoot };
+    // Extract both versions under the lock, then release it before opening the diff. It
+    // waits, because a background read may be holding the lock.
+    KIGIT::ACTION_LOCK lock = KIGIT::WaitForActionLock( *m_common, this );
+
+    if( !lock.owns_lock() )
+        return;
 
     const bool     hasBase  = file.status != KIGIT::FILE_CHANGE_STATUS::ADDED;
     const bool     hasHead  = file.status != KIGIT::FILE_CHANGE_STATUS::REMOVED;
@@ -294,33 +529,25 @@ void DIALOG_GIT_MR_REVIEW::openFileDiff( long aListIndex )
 
     if( prettyFootprint )
     {
-        // Build minimal .pretty directories on each side so FP_LIB_DIFFER can
-        // operate. The footprint's name inside the library is the filename
-        // without extension; both sides keep the same name.
-        wxFileName srcFn( file.path );
-        const wxString fpFile = srcFn.GetFullName();
+        // FP_LIB_DIFFER needs a .pretty directory on each side. The footprint's name in the
+        // library is the filename without extension.
+        const wxString sep = wxFileName::GetPathSeparator();
+        const wxString fpFile = wxFileName( file.path ).GetFullName();
 
-        wxString dirA = tmpRoot + wxFileName::GetPathSeparator() + wxS( "base.pretty" );
-        wxString dirB = tmpRoot + wxFileName::GetPathSeparator() + wxS( "head.pretty" );
+        wxString dirA = workspace.Root() + sep + wxS( "base.pretty" );
+        wxString dirB = workspace.Root() + sep + wxS( "head.pretty" );
 
         if( hasBase && !wxFileName::Mkdir( dirA, 0700, wxPATH_MKDIR_FULL ) )
-        {
             return;
-        }
 
         if( hasHead && !wxFileName::Mkdir( dirB, 0700, wxPATH_MKDIR_FULL ) )
-        {
             return;
-        }
 
         if( hasBase )
         {
-            wxString blobPath = dirA + wxFileName::GetPathSeparator() + fpFile;
-
-            if( !writeRefBlobToFile( m_repo, base, basePath, blobPath ) )
+            if( !KIGIT::PROJECT_GIT_UTILS::WriteBlobToFile( m_repo, base, basePath, dirA + sep + fpFile ) )
             {
-                wxMessageBox( wxString::Format( _( "Could not extract %s from %s." ),
-                                                basePath, base ),
+                wxMessageBox( wxString::Format( _( "Could not extract %s from %s." ), basePath, base ),
                               _( "Compare File" ), wxOK | wxICON_ERROR, this );
                 return;
             }
@@ -330,12 +557,9 @@ void DIALOG_GIT_MR_REVIEW::openFileDiff( long aListIndex )
 
         if( hasHead )
         {
-            wxString blobPath = dirB + wxFileName::GetPathSeparator() + fpFile;
-
-            if( !writeRefBlobToFile( m_repo, head, file.path, blobPath ) )
+            if( !KIGIT::PROJECT_GIT_UTILS::WriteBlobToFile( m_repo, head, file.path, dirB + sep + fpFile ) )
             {
-                wxMessageBox( wxString::Format( _( "Could not extract %s from %s." ),
-                                                file.path, head ),
+                wxMessageBox( wxString::Format( _( "Could not extract %s from %s." ), file.path, head ),
                               _( "Compare File" ), wxOK | wxICON_ERROR, this );
                 return;
             }
@@ -345,17 +569,13 @@ void DIALOG_GIT_MR_REVIEW::openFileDiff( long aListIndex )
     }
     else
     {
-        wxFileName srcName( file.path );
-
         if( hasBase )
         {
-            pathA = tmpRoot + wxFileName::GetPathSeparator() + wxS( "base_" )
-                    + srcName.GetFullName();
+            pathA = workspace.Materialize( m_repo, base, basePath, kind );
 
-            if( !writeRefBlobToFile( m_repo, base, basePath, pathA ) )
+            if( pathA.IsEmpty() )
             {
-                wxMessageBox( wxString::Format( _( "Could not extract %s from %s." ),
-                                                basePath, base ),
+                wxMessageBox( wxString::Format( _( "Could not extract %s from %s." ), basePath, base ),
                               _( "Compare File" ), wxOK | wxICON_ERROR, this );
                 return;
             }
@@ -363,21 +583,21 @@ void DIALOG_GIT_MR_REVIEW::openFileDiff( long aListIndex )
 
         if( hasHead )
         {
-            pathB = tmpRoot + wxFileName::GetPathSeparator() + wxS( "head_" )
-                    + srcName.GetFullName();
+            pathB = workspace.Materialize( m_repo, head, file.path, kind );
 
-            if( !writeRefBlobToFile( m_repo, head, file.path, pathB ) )
+            if( pathB.IsEmpty() )
             {
-                wxMessageBox( wxString::Format( _( "Could not extract %s from %s." ),
-                                                file.path, head ),
+                wxMessageBox( wxString::Format( _( "Could not extract %s from %s." ), file.path, head ),
                               _( "Compare File" ), wxOK | wxICON_ERROR, this );
                 return;
             }
         }
     }
 
-    // pathA empty for ADDED / pathB empty for REMOVED — the kiface synthesizes
-    // an empty document for the missing side.
+    lock.unlock();
+
+    // pathA empty for ADDED, pathB empty for REMOVED. The kiface synthesizes an empty
+    // document for the missing side.
     const wxString labelA = wxString::Format( wxS( "%s:%s" ), base, basePath );
     const wxString labelB = wxString::Format( wxS( "%s:%s" ), head, file.path );
 

@@ -292,6 +292,17 @@ bool LIB_FIELDS_EDITOR_GRID_DATA_MODEL::IsCellReadOnly( int aRow, int aCol )
 }
 
 
+EMBEDDED_FILES* LIB_FIELDS_EDITOR_GRID_DATA_MODEL::GetEmbeddedFilesForEdit( EMBEDDED_FILES* aFiles )
+{
+    auto [it, inserted] = m_embeddedFilesForEdit.try_emplace( aFiles );
+
+    if( inserted )
+        it->second.AssignSharedFrom( *aFiles );
+
+    return &it->second;
+}
+
+
 wxGridCellAttr* LIB_FIELDS_EDITOR_GRID_DATA_MODEL::GetAttr( int aRow, int aCol, wxGridCellAttr::wxAttrKind aKind )
 {
     wxGridCellAttr* attr = wxGridTableBase::GetAttr( aRow, aCol, aKind );
@@ -568,8 +579,6 @@ void LIB_FIELDS_EDITOR_GRID_DATA_MODEL::setAttributeValue( LIB_SYMBOL* aSymbol,
         aSymbol->SetExcludedFromSim( aValue == wxS( "1" ) );
     else if( aAttributeName == wxS( "${EXCLUDE_FROM_POS_FILES}" ) )
         aSymbol->SetExcludedFromPosFiles( aValue == wxS( "1" ) );
-    else
-        wxLogDebug( "Unknown attribute name: %s", aAttributeName );
 }
 
 
@@ -786,7 +795,7 @@ wxString LIB_FIELDS_EDITOR_GRID_DATA_MODEL::getFieldResolvedLiveValue( LIB_SYMBO
         std::function<bool( wxString* )> libSymbolResolver =
                 [&]( wxString* token ) -> bool
                 {
-                    return aRef->ResolveTextVar( token, depth + 1 );
+                    return aRef->ResolveTextVar( token, depth );
                 };
 
         return ResolveTextVars( aFieldName, &libSymbolResolver, depth );
@@ -809,7 +818,9 @@ wxString LIB_FIELDS_EDITOR_GRID_DATA_MODEL::resolveTextVars( LIB_SYMBOL* const& 
                 return aLibSymbol->ResolveTextVar( token, depth );
             };
 
-    return ResolveTextVars( aText, &libSymbolResolver, depth );
+    wxString result = ResolveTextVars( aText, &libSymbolResolver, depth );
+    FinalizeTextVarExpansion( result, FOR_GUI );
+    return result;
 }
 
 
@@ -984,9 +995,26 @@ void LIB_FIELDS_EDITOR_GRID_DATA_MODEL::ApplyData( std::function<void( LIB_SYMBO
             }
         }
 
+        EMBEDDED_FILES* files = symbol->GetEmbeddedFiles();
+        auto            it = m_embeddedFilesForEdit.find( files );
+
+        if( it != m_embeddedFilesForEdit.end() )
+        {
+            for( const auto& [name, file] : it->second.EmbeddedFileMap() )
+            {
+                if( !files->HasFile( name ) && file->GetLink() == symbol->GetDatasheetProp() )
+                {
+                    files->AddFile( file );
+                    symbolModified = true;
+                }
+            }
+        }
+
         if( symbolModified )
             modifiedSymbols.insert( symbol );
     }
+
+    m_embeddedFilesForEdit.clear();
 
     // Apply all field edits before rebuilding metadata. Publish parents first so children
     // also see edits made to a separate copy of their parent on the editing canvas.

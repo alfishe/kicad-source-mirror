@@ -20,6 +20,7 @@
  */
 
 #include <cstdlib>
+#include <optional>
 
 #include <bitmaps.h>
 #include <core/mirror.h>
@@ -30,9 +31,12 @@
 #include <plotters/plotter.h>
 #include <sch_plotter.h>
 #include <string_utils.h>
+#include <common.h>
+#include <advanced_config.h>
 #include <widgets/msgpanel.h>
 #include <math/util.h>      // for KiROUND
 #include <geometry/geometry_utils.h>
+#include <increment.h>
 #include <api/api_enums.h>
 #include <api/api_utils.h>
 #include <api/schematic/schematic_types.pb.h>
@@ -49,6 +53,7 @@
 #include <properties/property_validators.h>
 #include <properties/property.h>
 #include <properties/property_mgr.h>
+#include <diff_merge/property_value_converter.h>
 #include <pgm_base.h>
 #include <wx/log.h>
 
@@ -61,6 +66,24 @@ public:
             m_name( aName )
     {
         SetGroup( _HKI( "Fields" ) );
+
+        if( aName == GetDefaultFieldName( FIELD_T::SHEET_REF_SUFFIX, UNTRANSLATED ) )
+        {
+            SetValidator( []( const wxAny&& aValue, EDA_ITEM* ) -> VALIDATOR_RESULT
+                          {
+                              wxString value;
+
+                              if( !aValue.GetAs( &value ) )
+                                  return {};
+
+                              wxString msg = GetFieldValidationErrorMessage( FIELD_T::SHEET_REF_SUFFIX, value );
+
+                              if( msg.empty() )
+                                  return {};
+
+                              return std::make_unique<VALIDATION_ERROR_MSG>( msg );
+                          } );
+        }
     }
 
     size_t OwnerHash() const override { return TYPE_HASH( SCH_SHEET ); }
@@ -196,7 +219,9 @@ void SCH_SHEET::Serialize( google::protobuf::Any& aContainer ) const
         pin->Serialize( *sheet.add_pins() );
 
     kiapi::common::PackCustomProperties( sheet.mutable_custom_properties(), *this );
-    aContainer.PackFrom( sheet );
+
+    if( !aContainer.PackFrom( sheet ) )
+        wxFAIL_MSG( wxT( "Failed to pack SCH_SHEET" ) );
 }
 
 
@@ -262,6 +287,7 @@ bool SCH_SHEET::Deserialize( const google::protobuf::Any& aContainer )
         AddPin( pin.release() );
     }
 
+    kiapi::common::UnpackCustomProperties( sheet.custom_properties(), *this );
     return true;
 }
 
@@ -486,6 +512,8 @@ void SCH_SHEET::GetContextualTextVars( wxArrayString* aVars ) const
     add( wxT( "ERC_ERROR <message_text>" ) );
     add( wxT( "ERC_WARNING <message_text>" ) );
 
+    AppendCustomPropertyTextVars( aVars );
+
     m_screen->GetTitleBlock().GetContextualTextVars( aVars );
 }
 
@@ -512,7 +540,13 @@ bool SCH_SHEET::ResolveTextVar( const SCH_SHEET_PATH* aPath, wxString* token, in
 
         if( token->IsSameAs( fieldName ) )
         {
-            *token = field.GetShownText( aPath, INTERNAL, wxEmptyString, aDepth + 1 );
+            // Sheet instances (and their variant fields) are keyed by the parent path
+            SCH_SHEET_PATH parentPath = *aPath;
+
+            if( !parentPath.empty() && parentPath.Last() == this )
+                parentPath.pop_back();
+
+            *token = field.GetShownText( &parentPath, INTERNAL, schematic->GetCurrentVariant(), aDepth + 1 );
             return true;
         }
     }
@@ -574,6 +608,36 @@ bool SCH_SHEET::ResolveTextVar( const SCH_SHEET_PATH* aPath, wxString* token, in
         if( aPath->GetDNP( variant ) || this->ResolveDNP( aPath, variant ) )
             *token = wxS( "DNP" );
 
+        return true;
+    }
+    else if( token->StartsWith( wxS( "PROPERTY." ) ) )
+    {
+        wxString propertyName = token->AfterFirst( '.' );
+
+        std::vector<PROPERTY_BASE*> dynamicProperties = GetDynamicProperties();
+        PROPERTY_BASE* property = FindPropertyForTextVar( TYPE_HASH( *this ), dynamicProperties, propertyName );
+
+        if( !property && propertyName.Contains( wxS( "_" ) ) )
+        {
+            propertyName.Replace( wxS( "_" ), wxS( " " ) );
+            property = FindPropertyForTextVar( TYPE_HASH( *this ), dynamicProperties, propertyName );
+        }
+
+        if( !property || property->IsHiddenFromPropertiesManager() )
+            return false;
+
+        PROPERTY_MANAGER& propMgr = PROPERTY_MANAGER::Instance();
+
+        if( !propMgr.IsAvailableFor( TYPE_HASH( *this ), property, const_cast<SCH_SHEET*>( this ) ) )
+            return false;
+
+        wxAny sourceValue = Get( property );
+        KICAD_DIFF::DIFF_VALUE value = KICAD_DIFF::WxAnyToDiffValue( sourceValue, property );
+
+        if( value.GetType() == KICAD_DIFF::DIFF_VALUE::T::NONE )
+            return false;
+
+        *token = value.ToDisplayString( EDA_UNITS::MILS, schIUScale );
         return true;
     }
 
@@ -651,6 +715,175 @@ const SCH_FIELD* SCH_SHEET::GetField( FIELD_T aFieldType ) const
 }
 
 
+wxString SCH_SHEET::GetRefSuffix( const SCH_SHEET_PATH& aParentPath ) const
+{
+    const SCH_FIELD* suffixField = GetField( FIELD_T::SHEET_REF_SUFFIX );
+
+    if( !suffixField )
+        return wxEmptyString;
+
+    return ResolveRefSuffix( suffixField->GetText(), aParentPath );
+}
+
+
+wxString SCH_SHEET::ResolveRefSuffix( const wxString& aText, const SCH_SHEET_PATH& aParentPath ) const
+{
+    if( aText.IsEmpty() )
+        return wxEmptyString;
+
+    const SCH_FIELD* suffixField = GetField( FIELD_T::SHEET_REF_SUFFIX );
+    const int maxDepth = ADVANCED_CFG::GetCfg().m_ResolveTextRecursionDepth;
+    int       depth = 0;
+
+    // Only base user fields on this path resolve, so every input reaches the cache through a commit
+    std::function<bool( wxString* )> resolver =
+            [&]( wxString* aToken ) -> bool
+            {
+                const SCH_FIELD* field = GetField( *aToken );
+
+                for( size_t ii = aParentPath.size(); !field && ii > 0; --ii )
+                    field = std::as_const( *aParentPath.at( ii - 1 ) ).GetField( *aToken );
+
+                // Saves rewrite the mandatory file name field without a commit
+                if( !field || field == suffixField || field->IsMandatory() )
+                    return false;
+
+                wxString value = UnescapeString( field->GetText() );
+
+                if( value.Contains( wxS( "${" ) ) && depth < maxDepth )
+                {
+                    ++depth;
+                    value = ExpandTextVars( value, &resolver, FOR_ERC_DRC, depth );
+                    --depth;
+                }
+
+                *aToken = value;
+                return true;
+            };
+
+    // INTERNAL would drop fields named like ERC_WARNING*, which are ordinary fields here
+    wxString suffix = ExpandTextVars( UnescapeString( aText ), &resolver, FOR_ERC_DRC );
+    FinalizeTextVarExpansion( suffix, INTERNAL );
+    return suffix;
+}
+
+
+wxString SCH_SHEET::NextRefSuffix( const wxString& aSuffix, const std::set<wxString>& aInUse,
+                                   const std::function<bool( const wxString& )>& aIsTaken )
+{
+    auto taken =
+            [&]( const wxString& aCandidate )
+            {
+                return aInUse.contains( aCandidate ) || ( aIsTaken && aIsTaken( aCandidate ) );
+            };
+
+    if( aSuffix.IsEmpty() || !taken( aSuffix ) )
+        return aSuffix;
+
+    auto splitTail =
+            []( const wxString& aText, auto aIsTailChar ) -> size_t
+            {
+                size_t stem = aText.length();
+
+                while( stem > 0 && aIsTailChar( aText[stem - 1] ) )
+                    --stem;
+
+                return stem;
+            };
+
+    auto isDigit = []( wxUniChar c ) { return c >= '0' && c <= '9'; };
+    auto isUpper = []( wxUniChar c ) { return c >= 'A' && c <= 'Z'; };
+    auto isLower = []( wxUniChar c ) { return c >= 'a' && c <= 'z'; };
+
+    size_t digitStem = splitTail( aSuffix, isDigit );
+
+    if( digitStem < aSuffix.length() )
+    {
+        wxString stem = aSuffix.Left( digitStem );
+        size_t   width = aSuffix.length() - digitStem;
+        wxULongLong_t highest = 0;
+
+        for( const wxString& used : aInUse )
+        {
+            wxULongLong_t value = 0;
+
+            if( used.StartsWith( stem ) && used.length() > stem.length()
+                    && splitTail( used, isDigit ) == stem.length()
+                    && used.Mid( stem.length() ).ToULongLong( &value ) )
+            {
+                highest = std::max( highest, value );
+            }
+        }
+
+        // A wrapped counter restarts at zero, so it still needs the in-use check
+        for( wxULongLong_t next = highest + 1; ; ++next )
+        {
+            wxString candidate = stem + wxString::Format( wxS( "%0*" wxLongLongFmtSpec "u" ), (int) width, next );
+
+            if( !taken( candidate ) )
+                return candidate;
+        }
+    }
+
+    // Longer letter runs are words such as _LEFT, not a series
+    auto letterSeries =
+            [&]( auto aIsLetter, bool aLower ) -> std::optional<wxString>
+            {
+                static const wxString alphabet = wxS( "ABCDEFGHIJKLMNOPQRSTUVWXYZ" );
+
+                size_t stem = splitTail( aSuffix, aIsLetter );
+                size_t run = aSuffix.length() - stem;
+
+                if( run == 0 || run > 2 )
+                    return std::nullopt;
+
+                wxString prefix = aSuffix.Left( stem );
+                int      highest = -1;
+
+                for( const wxString& used : aInUse )
+                {
+                    size_t usedStem = splitTail( used, aIsLetter );
+
+                    if( usedStem == stem && used.length() - usedStem <= 2 && used.StartsWith( prefix ) )
+                        highest = std::max( highest, IndexFromAlphabetic( used.Mid( stem ).Upper(), alphabet ) );
+                }
+
+                // Overflow such as _ZZ to _AAA leaves the series, so skip what it already holds
+                for( int next = highest + 1; ; ++next )
+                {
+                    wxString letters = AlphabeticFromIndex( next, alphabet, true );
+
+                    if( aLower )
+                        letters.MakeLower();
+
+                    if( !taken( prefix + letters ) )
+                        return prefix + letters;
+                }
+            };
+
+    if( std::optional<wxString> next = letterSeries( isUpper, false ) )
+        return *next;
+
+    if( std::optional<wxString> next = letterSeries( isLower, true ) )
+        return *next;
+
+    return aSuffix;
+}
+
+
+wxString SCH_SHEET::GetFullRefSuffixProp() const
+{
+    const SCHEMATIC* schematic = Schematic();
+
+    if( !schematic )
+        return wxEmptyString;
+
+    SCH_SHEET_PATH path = schematic->CurrentSheet();
+    path.push_back( const_cast<SCH_SHEET*>( this ) );
+    return schematic->GetRefSuffix( path );
+}
+
+
 SCH_FIELD* SCH_SHEET::GetField( const wxString& aFieldName )
 {
     return FindField( m_fields, aFieldName );
@@ -688,16 +921,10 @@ SCH_FIELD* SCH_SHEET::AddField( const SCH_FIELD& aField )
 }
 
 
-void SCH_SHEET::SetFieldText( const wxString& aFieldName, const wxString& aFieldText, const SCH_SHEET_PATH* aPath,
-                              const wxString& aVariantName )
+void SCH_SHEET::SetFieldText( SCH_FIELD* aField, const wxString& aFieldName, const wxString& aFieldText,
+                              const SCH_SHEET_PATH* aPath, const wxString& aVariantName )
 {
-    wxCHECK_MSG( !aFieldName.IsEmpty(), /* void */, wxT( "Can't set text on a field with no name!" ) );
-
-    SCH_FIELD* field = GetField( aFieldName );
-
-    wxCHECK_MSG( field, /* void */, wxT( "Can't set text on a field not yet added to the sheet!" ) );
-
-    switch( field->GetId() )
+    switch( aField->GetId() )
     {
     case FIELD_T::SHEET_FILENAME:
     {
@@ -709,17 +936,18 @@ void SCH_SHEET::SetFieldText( const wxString& aFieldName, const wxString& aField
     }
 
     case FIELD_T::SHEET_NAME:
-        field->SetText( aFieldText );
+    case FIELD_T::SHEET_REF_SUFFIX:
+        aField->SetText( aFieldText );
         break;
 
     default:
     {
-        wxString defaultText = field->GetText( aPath );
+        wxString defaultText = aField->GetText( aPath );
 
         if( aVariantName.IsEmpty() )
         {
             if( aFieldText != defaultText )
-                field->SetText( aFieldText );
+                aField->SetText( aFieldText );
         }
         else
         {
@@ -763,26 +991,34 @@ void SCH_SHEET::SetFieldText( const wxString& aFieldName, const wxString& aField
 }
 
 
-wxString SCH_SHEET::GetFieldText( const wxString& aFieldName, const SCH_SHEET_PATH* aPath,
+void SCH_SHEET::SetFieldText( const wxString& aFieldName, const wxString& aFieldText, const SCH_SHEET_PATH* aPath,
+                              const wxString& aVariantName )
+{
+    wxCHECK_MSG( !aFieldName.IsEmpty(), /* void */, wxT( "Can't set text on a field with no name!" ) );
+
+    SCH_FIELD* field = GetField( aFieldName );
+
+    wxCHECK_MSG( field, /* void */, wxT( "Can't set text on a field not yet added to the sheet!" ) );
+
+    SetFieldText( field, aFieldName, aFieldText, aPath, aVariantName );
+}
+
+
+wxString SCH_SHEET::GetFieldText( const SCH_FIELD* aField, const wxString& aFieldName, const SCH_SHEET_PATH* aPath,
                                   const wxString& aVariantName ) const
 {
-    wxCHECK( !aFieldName.IsEmpty(), wxEmptyString );
-
-    const SCH_FIELD* field = GetField( aFieldName );
-
-    wxCHECK( field, wxEmptyString );
-
-    switch( field->GetId() )
+    switch( aField->GetId() )
     {
     case FIELD_T::REFERENCE:
     case FIELD_T::FOOTPRINT:
-        return field->GetText();
+    case FIELD_T::SHEET_REF_SUFFIX:
+        return aField->GetText();
         break;
 
     default:
         if( aVariantName.IsEmpty() )
         {
-            return field->GetText();
+            return aField->GetText();
         }
         else
         {
@@ -798,13 +1034,26 @@ wxString SCH_SHEET::GetFieldText( const wxString& aFieldName, const SCH_SHEET_PA
         break;
     }
 
-    return field->GetText();
+    return aField->GetText();
+}
+
+
+wxString SCH_SHEET::GetFieldText( const wxString& aFieldName, const SCH_SHEET_PATH* aPath,
+                                  const wxString& aVariantName ) const
+{
+    wxCHECK_MSG( !aFieldName.IsEmpty(), wxEmptyString, wxT( "Can't get text from a field with no name!" ) );
+
+    const SCH_FIELD* field = GetField( aFieldName );
+
+    wxCHECK_MSG( field, wxEmptyString, wxT( "Can't get text from a field not yet added to the sheet!" ) );
+
+    return GetFieldText( field, aFieldName, aPath, aVariantName );
 }
 
 
 void SCH_SHEET::AddPin( SCH_SHEET_PIN* aSheetPin )
 {
-    wxASSERT( aSheetPin != nullptr );
+    wxCHECK2( aSheetPin != nullptr, return );
     wxASSERT( aSheetPin->Type() == SCH_SHEET_PIN_T );
 
     if( SCH_SCREEN* screen = GetParentScreen() )
@@ -818,7 +1067,7 @@ void SCH_SHEET::AddPin( SCH_SHEET_PIN* aSheetPin )
 
 void SCH_SHEET::RemovePin( const SCH_SHEET_PIN* aSheetPin )
 {
-    wxASSERT( aSheetPin != nullptr );
+    wxCHECK2( aSheetPin != nullptr, return );
     wxASSERT( aSheetPin->Type() == SCH_SHEET_PIN_T );
 
     for( auto i = m_pins.begin(); i < m_pins.end(); ++i )
@@ -1839,7 +2088,8 @@ bool SCH_SHEET::operator <( const SCH_ITEM& aItem ) const
 }
 
 
-void SCH_SHEET::RemoveInstance( const KIID_PATH& aInstancePath )
+// By value, so a path taken from m_instances survives the erase
+void SCH_SHEET::RemoveInstance( KIID_PATH aInstancePath )
 {
     // Search for an existing path and remove it if found (should not occur)
     // (search from back to avoid invalidating iterator on remove)
@@ -1860,14 +2110,13 @@ void SCH_SHEET::RemoveInstance( const KIID_PATH& aInstancePath )
 }
 
 
-void SCH_SHEET::AddInstance( const SCH_SHEET_INSTANCE& aInstance )
+// By value, so an argument taken from m_instances survives the removal
+void SCH_SHEET::AddInstance( SCH_SHEET_INSTANCE aInstance )
 {
-    SCH_SHEET_INSTANCE oldInstance;
-
-    if( getInstance( oldInstance, aInstance.m_Path ) )
+    if( getInstance( aInstance.m_Path ) )
         RemoveInstance( aInstance.m_Path );
 
-    m_instances.emplace_back( aInstance );
+    m_instances.emplace_back( std::move( aInstance ) );
 
 }
 
@@ -2004,7 +2253,36 @@ bool SCH_SHEET::HasHierarchyChanges( const SCH_SHEET& aOther ) const
     return GetName() != aOther.GetName()
             || GetFileName() != aOther.GetFileName()
             || GetScreen() != aOther.GetScreen()
-            || HasPageNumberChanges( aOther );
+            || HasPageNumberChanges( aOther )
+            || HasRefSuffixChanges( aOther );
+}
+
+
+bool SCH_SHEET::HasRefSuffixChanges( const SCH_SHEET& aOther ) const
+{
+    const SCHEMATIC* schematic = Schematic() ? Schematic() : aOther.Schematic();
+
+    if( !GetField( FIELD_T::SHEET_REF_SUFFIX ) && !aOther.GetField( FIELD_T::SHEET_REF_SUFFIX )
+        && !( schematic && schematic->HasRefSuffixFields() ) )
+    {
+        return false;
+    }
+
+    // A suffix can resolve any sheet field on its path, so every field edit may move one
+    return !std::ranges::equal( m_fields, aOther.m_fields,
+                                []( const SCH_FIELD& a, const SCH_FIELD& b )
+                                {
+                                    return a.GetName() == b.GetName() && a.GetText() == b.GetText();
+                                } );
+}
+
+
+void SCH_SHEET::SetDescendantsModified()
+{
+    SCH_SCREENS screens( this );
+
+    for( SCH_SCREEN* screen = screens.GetFirst(); screen; screen = screens.GetNext() )
+        screen->SetContentModified();
 }
 
 
@@ -2079,27 +2357,29 @@ int SCH_SHEET::ComparePageNum( const wxString& aPageNumberA, const wxString& aPa
 
     if( isIntegerPageA && isIntegerPageB )
     {
-        if( pageA < pageB )
-            return -1; //A < B
-        else
-            return 1; // A > B
+        if( pageA != pageB )
+            return pageA < pageB ? -1 : 1;
+    }
+    else if( isIntegerPageA )
+    {
+        // Numerical page numbers always before strings
+        return -1; //A < B
+    }
+    else if( isIntegerPageB )
+    {
+        return 1; // A > B
+    }
+    else
+    {
+        // If not numeric, then sort as strings using natural sort
+        int result = StrNumCmp( aPageNumberA, aPageNumberB );
+
+        if( result != 0 )
+            return result / std::abs( result );
     }
 
-    // Numerical page numbers always before strings
-    if( isIntegerPageA )
-        return -1; //A < B
-    else if( isIntegerPageB )
-        return 1; // A > B
-
-    // If not numeric, then sort as strings using natural sort
-    int result = StrNumCmp( aPageNumberA, aPageNumberB );
-
-    // Divide by zero bad.
-    wxCHECK( result != 0, 0 );
-
-    result = result / std::abs( result );
-
-    return result;
+    // Spellings of one number such as "1" and "01" still need an antisymmetric order
+    return aPageNumberA.Cmp( aPageNumberB ) < 0 ? -1 : 1;
 }
 
 
@@ -2225,7 +2505,9 @@ void SCH_SHEET::RenameVariant( const KIID_PATH& aPath, const wxString& aOldName,
     SCH_SHEET_VARIANT variant = instance->m_Variants[aOldName];
     variant.m_Name = aNewName;
     instance->m_Variants.erase( aOldName );
-    instance->m_Variants.insert( std::make_pair( aNewName, variant ) );
+
+    // Key on the copy, aNewName may live in the erased variant
+    instance->m_Variants.emplace( variant.m_Name, variant );
 
     invalidateConnectivity();
 }
@@ -2297,13 +2579,13 @@ bool SCH_SHEET::GetDNP( const SCH_SHEET_PATH* aInstance, const wxString& aVarian
     if( !aInstance || aVariantName.IsEmpty() )
         return m_DNP;
 
-    SCH_SHEET_INSTANCE instance;
+    const SCH_SHEET_INSTANCE* instance = getInstance( aInstance->Path() );
 
-    if( !getInstance( instance, aInstance->Path() ) )
+    if( !instance )
         return m_DNP;
 
-    if( instance.m_Variants.contains( aVariantName ) )
-        return instance.m_Variants[aVariantName].m_DNP;
+    if( auto it = instance->m_Variants.find( aVariantName ); it != instance->m_Variants.end() )
+        return it->second.m_DNP;
 
     // If the variant has not been defined, return the default DNP setting.
     return m_DNP;
@@ -2334,13 +2616,13 @@ bool SCH_SHEET::GetExcludedFromSim( const SCH_SHEET_PATH* aInstance, const wxStr
     if( !aInstance || aVariantName.IsEmpty() )
         return m_excludedFromSim;
 
-    SCH_SHEET_INSTANCE instance;
+    const SCH_SHEET_INSTANCE* instance = getInstance( aInstance->Path() );
 
-    if( !getInstance( instance, aInstance->Path() ) )
+    if( !instance )
         return m_excludedFromSim;
 
-    if( instance.m_Variants.contains( aVariantName ) )
-        return instance.m_Variants[aVariantName].m_ExcludedFromSim;
+    if( auto it = instance->m_Variants.find( aVariantName ); it != instance->m_Variants.end() )
+        return it->second.m_ExcludedFromSim;
 
     // If the variant has not been defined, return the default DNP setting.
     return m_excludedFromSim;
@@ -2371,13 +2653,13 @@ bool SCH_SHEET::GetExcludedFromBOM( const SCH_SHEET_PATH* aInstance, const wxStr
     if( !aInstance || aVariantName.IsEmpty() )
         return m_excludedFromBOM;
 
-    SCH_SHEET_INSTANCE instance;
+    const SCH_SHEET_INSTANCE* instance = getInstance( aInstance->Path() );
 
-    if( !getInstance( instance, aInstance->Path() ) )
+    if( !instance )
         return m_excludedFromBOM;
 
-    if( instance.m_Variants.contains( aVariantName ) )
-        return instance.m_Variants[aVariantName].m_ExcludedFromBOM;
+    if( auto it = instance->m_Variants.find( aVariantName ); it != instance->m_Variants.end() )
+        return it->second.m_ExcludedFromBOM;
 
     // If the variant has not been defined, return the default DNP setting.
     return m_excludedFromBOM;
@@ -2439,6 +2721,14 @@ static struct SCH_SHEET_DESC
 
                                     return std::make_unique<VALIDATION_ERROR_MSG>( msg );
                                 } );
+
+        propMgr.AddProperty( new PROPERTY<SCH_SHEET, wxString>( _HKI( "Full Suffix" ),
+                    NO_SETTER( SCH_SHEET, wxString ), &SCH_SHEET::GetFullRefSuffixProp ) )
+                .SetAvailableFunc( []( INSPECTABLE* aObject )
+                                   {
+                                       SCH_SHEET* sheet = dynamic_cast<SCH_SHEET*>( aObject );
+                                       return sheet && !sheet->GetFullRefSuffixProp().IsEmpty();
+                                   } );
 
         propMgr.AddProperty( new PROPERTY<SCH_SHEET, int>( _HKI( "Border Width" ),
                     &SCH_SHEET::SetBorderWidth, &SCH_SHEET::GetBorderWidth, PROPERTY_DISPLAY::PT_SIZE ) );

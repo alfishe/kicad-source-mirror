@@ -30,6 +30,7 @@
 #include <board.h>
 #include <board_commit.h>
 #include <board_design_settings.h>
+#include <board_design_settings_defaults.h>
 #include <footprint.h>
 #include <layer_range.h>
 #include <netinfo.h>
@@ -145,6 +146,9 @@ void PCB_VIA_STACK::SetNetCode( int aNet )
 
 bool PCB_VIA_STACK::IsSpanValid( BOARD* aBoard, PCB_LAYER_ID aStart, PCB_LAYER_ID aEnd )
 {
+    if( !aBoard )
+        return false;
+
     LSET enabled = LSET::AllCuMask( aBoard->GetCopperLayerCount() );
 
     auto present = [&]( PCB_LAYER_ID aLayer )
@@ -181,8 +185,8 @@ void PCB_VIA_STACK::Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection
     if( m_hops )
         m_hops->Mirror( aCentre, aFlipDirection );
 
-    m_startLayer = GetBoard()->FlipLayer( m_startLayer );
-    m_endLayer = GetBoard()->FlipLayer( m_endLayer );
+    m_startLayer = GetFlippedLayer( m_startLayer );
+    m_endLayer = GetFlippedLayer( m_endLayer );
 }
 
 
@@ -191,7 +195,16 @@ void PCB_VIA_STACK::Mirror( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirecti
     PCB_GENERATOR::Mirror( aCentre, aFlipDirection );
 
     if( m_hops )
-        m_hops->Mirror( aCentre, aFlipDirection );
+        m_hops->Mirror( MIRROR_AXIS( aCentre, aFlipDirection ) );
+}
+
+
+void PCB_VIA_STACK::Mirror( const SEG& aAxis )
+{
+    PCB_GENERATOR::Mirror( aAxis );
+
+    if( m_hops )
+        m_hops->Mirror( aAxis );
 }
 
 
@@ -962,8 +975,20 @@ void PCB_VIA_STACK::ApplySettings( const VIA_STACK_PRESET& aSettings, GENERATOR_
 std::optional<wxString> PCB_VIA_STACK::CheckSettings( BOARD* aBoard, const VIA_STACK_PRESET& aSettings,
                                                       EDA_UNITS aUnits )
 {
-    if( aSettings.m_StartLayer == aSettings.m_EndLayer )
-        return _( "The start and end layers must be different." );
+    std::optional<int> size;
+    std::optional<int> drill;
+
+    if( !aSettings.m_UseNetclass )
+    {
+        size = aSettings.m_ViaSize;
+        drill = aSettings.m_ViaDrill;
+    }
+
+    if( std::optional<PCB_VIA::VIA_PARAMETER_ERROR> error =
+                PCB_VIA::ValidateViaParameters( size, drill, aSettings.m_StartLayer, aSettings.m_EndLayer ) )
+    {
+        return error->m_Message;
+    }
 
     if( !IsSpanValid( aBoard, aSettings.m_StartLayer, aSettings.m_EndLayer ) )
         return _( "Select a start and an end layer present on this board." );
@@ -971,20 +996,11 @@ std::optional<wxString> PCB_VIA_STACK::CheckSettings( BOARD* aBoard, const VIA_S
     if( aSettings.m_Staggered && aSettings.m_Pitch <= 0 )
         return _( "Staggered stacks need a pitch greater than zero." );
 
-    if( aSettings.m_Pitch > pcbIUScale.mmToIU( MAX_MICROVIA_STACK_PITCH_MM ) )
+    if( aSettings.m_Staggered && aSettings.m_Pitch > pcbIUScale.mmToIU( MAX_MICROVIA_STACK_PITCH_MM ) )
     {
         return wxString::Format( _( "The pitch must be %s or less." ),
                                  EDA_UNIT_UTILS::UI::MessageTextFromValue( pcbIUScale, aUnits,
                                                                            pcbIUScale.mmToIU( MAX_MICROVIA_STACK_PITCH_MM ) ) );
-    }
-
-    if( !aSettings.m_UseNetclass )
-    {
-        if( std::optional<PCB_VIA::VIA_PARAMETER_ERROR> error = PCB_VIA::ValidateViaParameters(
-                    aSettings.m_ViaSize, aSettings.m_ViaDrill, aSettings.m_StartLayer, aSettings.m_EndLayer ) )
-        {
-            return error->m_Message;
-        }
     }
 
     return std::nullopt;
@@ -1218,7 +1234,9 @@ void PCB_VIA_STACK::Serialize( google::protobuf::Any& aContainer ) const
         stack.add_members()->set_value( member->m_Uuid.AsStdString() );
 
     kiapi::common::PackCustomProperties( stack.mutable_custom_properties(), *this );
-    aContainer.PackFrom( stack );
+
+    if( !aContainer.PackFrom( stack ) )
+        wxFAIL_MSG( wxT( "Failed to pack PCB_VIA_STACK" ) );
 }
 
 
@@ -1395,126 +1413,134 @@ int DRAWING_TOOL::PlaceMicroviaStack( const TOOL_EVENT& aEvent )
 
     // DRC context, shared with the plain via tool so a stack is refused over foreign copper the
     // same way (unless "Allow DRC violations" is enabled in the router settings).
-    std::shared_ptr<DRC_ENGINE> drcEngine = board->GetDesignSettings().m_DRCEngine;
-    int                         drcEpsilon = board->GetDesignSettings().GetDRCEpsilon();
-    int                         worstClearance = ComputeWorstViaClearance( m_frame, drcEngine.get() );
-    bool                        allowDRCViolations = false;
+    DRC_ENGINE* drcEngine = board->GetDesignSettings().m_DRCEngine.get();
+    int         drcEpsilon = board->GetDesignSettings().GetDRCEpsilon();
+    int         worstClearance = ComputeWorstViaClearance( m_frame, drcEngine );
+    bool        allowDRCViolations = false;
 
     if( ROUTER_TOOL* router = m_toolMgr->GetTool<ROUTER_TOOL>() )
         allowDRCViolations = router->Router()->Settings().AllowDRCViolations();
 
-    auto updatePreview = [&]( const VECTOR2I& aCursor )
-    {
-        clearPreview();
-
-        if( staggered )
-        {
-            SHAPE_LINE_CHAIN chain;
-
-            for( const VECTOR2I& p : hops )
-                chain.Append( p, true );
-
-            chain.Append( aCursor, true );
-            settings.SetHops( chain );
-            settings.SetPosition( hops.empty() ? aCursor : hops.front() );
-
-            // Only preview the placed hops plus the one being steered, not the
-            // rest of the span extrapolated in a straight line.
-            int previewHops = std::min( (int) hops.size() + 1, nHops );
-            settings.SetEndLayer( spanLayers[previewHops] );
-        }
-        else
-        {
-            settings.SetPosition( aCursor );
-        }
-
-        previewItems = settings.BuildMembers( board, 0 );
-
-        for( BOARD_ITEM* item : previewItems )
-            preview.Add( item );
-
-        m_view->Update( &preview );
-    };
-
-    auto placeStack = [&]( const VECTOR2I& aCursor ) -> bool
-    {
-        BOARD_COMMIT commit( m_frame );
-
-        // The preview may have truncated the span, place the full one.
-        settings.SetEndLayer( spanLayers.back() );
-
-        PCB_VIA_STACK* stack = PCB_VIA_STACK::Place(
-                board, settings, aCursor, staggered ? hops : std::vector<VECTOR2I>(),
-                m_toolMgr->GetTool<GENERATOR_TOOL>(), commit,
-                [&]( BOARD_CONNECTED_ITEM* aItem )
-                {
-                    return CheckItemDRCViolation( aItem, m_frame, drcEngine.get(), worstClearance, drcEpsilon );
-                },
-                allowDRCViolations );
-
-        if( !stack )
-        {
-            m_frame->ShowInfoBarError( _( "Microvia stack location violates DRC." ), true,
-                                       WX_INFOBAR::MESSAGE_TYPE::DRC_VIOLATION );
-            return false;
-        }
-
-        // Only the last hop reaches the end layer, and a staggered one is not at the cursor.
-        for( BOARD_ITEM* item : stack->GetBoardItems() )
-        {
-            PCB_VIA* via = dynamic_cast<PCB_VIA*>( item );
-
-            if( via && via->IsOnLayer( stack->GetEndLayer() ) )
+    auto updatePreview =
+            [&]( const VECTOR2I& aCursor )
             {
-                lastViaPos = via->GetPosition();
-                break;
-            }
-        }
+                clearPreview();
 
-        commit.Push( _( "Place Microvia Stack" ) );
-        return true;
-    };
+                if( staggered )
+                {
+                    SHAPE_LINE_CHAIN chain;
+
+                    for( const VECTOR2I& p : hops )
+                        chain.Append( p, true );
+
+                    chain.Append( aCursor, true );
+                    settings.SetHops( chain );
+                    settings.SetPosition( hops.empty() ? aCursor : hops.front() );
+
+                    // Only preview the placed hops plus the one being steered, not the
+                    // rest of the span extrapolated in a straight line.
+                    int previewHops = std::min( (int) hops.size() + 1, nHops );
+                    settings.SetEndLayer( spanLayers[previewHops] );
+                }
+                else
+                {
+                    settings.SetPosition( aCursor );
+                }
+
+                previewItems = settings.BuildMembers( board, 0 );
+
+                for( BOARD_ITEM* item : previewItems )
+                    preview.Add( item );
+
+                m_view->Update( &preview );
+            };
+
+    auto placeStack =
+            [&]( const VECTOR2I& aCursor ) -> bool
+            {
+                BOARD_COMMIT commit( m_frame );
+
+                // The preview may have truncated the span, place the full one.
+                settings.SetEndLayer( spanLayers.back() );
+
+                PCB_VIA_STACK* stack = PCB_VIA_STACK::Place(
+                        board, settings, aCursor, staggered ? hops : std::vector<VECTOR2I>(),
+                        m_toolMgr->GetTool<GENERATOR_TOOL>(), commit,
+                        [&]( BOARD_CONNECTED_ITEM* aItem )
+                        {
+                            return CheckItemDRCViolation( aItem, m_frame, drcEngine, worstClearance, drcEpsilon );
+                        },
+                        allowDRCViolations );
+
+                if( !stack )
+                {
+                    m_frame->ShowInfoBarError( _( "Microvia stack location violates DRC." ), true,
+                                               WX_INFOBAR::MESSAGE_TYPE::DRC_VIOLATION );
+                    return false;
+                }
+
+                // Only the last hop reaches the end layer, and a staggered one is not at the cursor.
+                for( BOARD_ITEM* item : stack->GetBoardItems() )
+                {
+                    PCB_VIA* via = dynamic_cast<PCB_VIA*>( item );
+
+                    if( via && via->IsOnLayer( stack->GetEndLayer() ) )
+                    {
+                        lastViaPos = via->GetPosition();
+                        break;
+                    }
+                }
+
+                commit.Push( _( "Place Microvia Stack" ) );
+                return true;
+            };
 
     // Snap the anchor onto nearby copper, using the plain via tool's routines so tracks,
     // arcs and pads all behave the same. A stack may land on any layer it spans, so the
     // probe carries the whole span rather than a single layer.
-    int snapViaDia = settings.GetViaSize() > 0 ? settings.GetViaSize() : board->GetDesignSettings().GetCurrentViaSize();
+    int snapViaDia = settings.GetViaSize() > 0 ? settings.GetViaSize()
+                                               : board->GetDesignSettings().GetCurrentViaSize();
 
     PCB_VIA probe( board );
     probe.SetViaType( VIATYPE::MICROVIA );
     probe.SetWidth( PADSTACK::ALL_LAYERS, snapViaDia );
     probe.SetLayerPair( settings.GetStartLayer(), settings.GetEndLayer() );
 
-    auto snapToCopper = [&]( const VECTOR2I& aCursor, bool aItemSnap ) -> VECTOR2I
-    {
-        MAGNETIC_SETTINGS* mag = m_frame->GetMagneticItemsSettings();
-
-        // The loop clears grid snap for the ResolveSnap base, re-enable it here so
-        // AlignToSegment actually aligns, matching VIA_PLACER::SnapItem.
-        grid.SetSnap( aItemSnap );
-
-        if( aItemSnap && mag )
-        {
-            if( mag->tracks != MAGNETIC_OPTIONS::NO_EFFECT )
+    auto snapToCopper =
+            [&]( const VECTOR2I& aCursor, bool aItemSnap ) -> VECTOR2I
             {
-                if( PCB_TRACK* track = FindSnapTrack( m_frame, &probe, aCursor, spanSet, ViaSnapRange( m_frame ) ) )
-                    return grid.AlignToSegment( aCursor, SEG( track->GetStart(), track->GetEnd() ) );
-            }
+                MAGNETIC_SETTINGS* mag = m_frame->GetMagneticItemsSettings();
 
-            if( mag->pads != MAGNETIC_OPTIONS::NO_EFFECT )
+                // The loop clears grid snap for the ResolveSnap base, re-enable it here so
+                // AlignToSegment actually aligns, matching VIA_PLACER::SnapItem.
+                grid.SetSnap( aItemSnap );
+
+                if( aItemSnap && mag )
+                {
+                    if( mag->tracks != MAGNETIC_OPTIONS::NO_EFFECT )
+                    {
+                        if( PCB_TRACK* track = FindSnapTrack( m_frame, &probe, aCursor, spanSet,
+                                                              ViaSnapRange( m_frame ) ) )
+                        {
+                            return grid.AlignToSegment( aCursor, SEG( track->GetStart(), track->GetEnd() ) );
+                        }
+                    }
+
+                    if( mag->pads != MAGNETIC_OPTIONS::NO_EFFECT )
+                    {
+                        if( PAD* pad = FindSnapPad( m_frame, &probe, aCursor, spanSet, ViaSnapRange( m_frame ) ) )
+                            return pad->GetPosition();
+                    }
+                }
+
+                return grid.ResolveSnap( aCursor, nullptr ).position;
+            };
+
+    auto setCursor =
+            [&]()
             {
-                if( PAD* pad = FindSnapPad( m_frame, &probe, aCursor, spanSet, ViaSnapRange( m_frame ) ) )
-                    return pad->GetPosition();
-            }
-        }
-
-        return grid.ResolveSnap( aCursor, nullptr ).position;
-    };
-
-    auto setCursor = [&]()
-    {
-        m_frame->GetCanvas()->SetCurrentCursor( KICURSOR::BULLSEYE );
-    };
+                m_frame->GetCanvas()->SetCurrentCursor( KICURSOR::BULLSEYE );
+            };
 
     m_controls->ShowCursor( true );
     m_controls->SetAutoPan( true );

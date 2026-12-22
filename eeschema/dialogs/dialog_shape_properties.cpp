@@ -17,6 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <bitmaps.h>
 #include <widgets/color_swatch.h>
 #include <widgets/line_ending_bitmap.h>
 #include <stroke_params.h>
@@ -95,28 +96,8 @@ void DIALOG_SHAPE_PROPERTIES::createLineEndingControls( SCH_BASE_FRAME* aParent 
     m_endingsHelpLabel = new wxStaticText( this, wxID_ANY, wxEmptyString );
     m_endingsSizer->Add( m_endingsHelpLabel, 0, wxLEFT | wxRIGHT, 20 );
 
-    wxColour fg = wxSystemSettings::GetColour( wxSYS_COLOUR_WINDOWTEXT );
-    wxSize   iconSize = GetTextExtent( wxT( "XXXXXX" ) );
-
-    struct
-    {
-        wxString          name;
-        LINE_ENDING_STYLE style;
-    } shapeItems[] = {
-        { _( "None" ),       LINE_ENDING_STYLE::NONE       },
-        { _( "Arrow" ),      LINE_ENDING_STYLE::ARROW      },
-        { _( "Open Arrow" ), LINE_ENDING_STYLE::ARROW_OPEN },
-        { _( "Circle" ),     LINE_ENDING_STYLE::CIRCLE     },
-        { _( "Square" ),     LINE_ENDING_STYLE::SQUARE     },
-    };
-
-    for( const auto& item : shapeItems )
-    {
-        wxBitmap startBmp = MakeLineEndingBitmap( item.style, iconSize, fg, this, false );
-        wxBitmap endBmp = MakeLineEndingBitmap( item.style, iconSize, fg, this, true );
-        m_startShapeChoice->Append( item.name, startBmp );
-        m_endShapeChoice->Append( item.name, endBmp );
-    }
+    FillLineEndingChoice( m_startShapeChoice, false );
+    FillLineEndingChoice( m_endShapeChoice, true );
 
     m_startShapeChoice->SetSelection( 0 );
     m_endShapeChoice->SetSelection( 0 );
@@ -226,10 +207,10 @@ bool DIALOG_SHAPE_PROPERTIES::TransferDataToWindow()
 
     if( SCH_RULE_AREA* ruleArea = dynamic_cast<SCH_RULE_AREA*>( m_shape ) )
     {
-        m_cbExcludeFromSim->SetValue( ruleArea->GetExcludedFromSim() );
-        m_cbExcludeFromBom->SetValue( ruleArea->GetExcludedFromBOM() );
+        m_cbExcludeFromSim->SetValue( ruleArea->GetExcludedFromSimProp() );
+        m_cbExcludeFromBom->SetValue( ruleArea->GetExcludedFromBOMProp() );
         m_cbExcludeFromBoard->SetValue( ruleArea->GetExcludedFromBoard() );
-        m_cbDNP->SetValue( ruleArea->GetDNP() );
+        m_cbDNP->SetValue( ruleArea->GetDNPProp() );
     }
 
     if( m_shape->GetWidth() >= 0 )
@@ -432,10 +413,10 @@ bool DIALOG_SHAPE_PROPERTIES::TransferDataFromWindow()
 
     if( SCH_RULE_AREA* ruleArea = dynamic_cast<SCH_RULE_AREA*>( m_shape ) )
     {
-        ruleArea->SetExcludedFromSim( m_cbExcludeFromSim->GetValue() );
-        ruleArea->SetExcludedFromBOM( m_cbExcludeFromBom->GetValue() );
+        ruleArea->SetExcludedFromSimProp( m_cbExcludeFromSim->GetValue() );
+        ruleArea->SetExcludedFromBOMProp( m_cbExcludeFromBom->GetValue() );
         ruleArea->SetExcludedFromBoard( m_cbExcludeFromBoard->GetValue() );
-        ruleArea->SetDNP( m_cbDNP->GetValue() );
+        ruleArea->SetDNPProp( m_cbDNP->GetValue() );
     }
 
     STROKE_PARAMS stroke = m_shape->GetStroke();

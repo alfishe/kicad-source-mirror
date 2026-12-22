@@ -43,6 +43,19 @@ public:
     wxString GetExpression() const { return m_expression; }
 
     bool HasGeometryDependentFunctions() const;
+
+    /**
+     * @return true if the result can change when only the position or shape of an item changes,
+     *         through a geometry function or a property such as A.Start_X.
+     */
+    bool DependsOnItemGeometry() const;
+
+    /// @return true if the condition reads a geometry property of an item, such as A.Start_X.
+    bool ReadsItemGeometry() const;
+
+    /// @return true if placeholder items on the same nets and layer evaluate the condition exactly.
+    bool DependsOnlyOnNets() const;
+
     bool RequiresPairItems() const;
     bool ReferencesItemB() const;
 

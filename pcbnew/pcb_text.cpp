@@ -140,7 +140,9 @@ void PCB_TEXT::Serialize( google::protobuf::Any& aContainer ) const
 {
     kiapi::board::types::BoardText boardText;
     Serialize( boardText );
-    aContainer.PackFrom( boardText );
+
+    if( !aContainer.PackFrom( boardText ) )
+        wxFAIL_MSG( wxT( "Failed to pack PCB_TEXT" ) );
 }
 
 
@@ -153,9 +155,13 @@ bool PCB_TEXT::Deserialize( const kiapi::board::types::BoardText& boardText )
     SetIsKnockout( boardText.knockout() );
     SetLocked( boardText.locked() == types::LockedState::LS_LOCKED );
 
-    EDA_TEXT::Deserialize( boardText.text(), pcbIUScale );
-
     const types::Text& text = boardText.text();
+
+    EDA_TEXT::Deserialize( text, pcbIUScale );
+
+    // GetTextAngle() reads the footprint-relative angle, which EDA_TEXT::Deserialize leaves stale
+    if( text.has_attributes() )
+        SetTextAngle( EDA_TEXT::GetTextAngle() );
 
     SetPosition( UnpackVector2( text.position() ) );
     kiapi::common::UnpackCustomProperties( boardText.custom_properties(), *this );
@@ -368,14 +374,14 @@ int PCB_TEXT::getKnockoutMargin() const
 }
 
 
-void PCB_TEXT::StyleFromSettings( const BOARD_DESIGN_SETTINGS& settings, bool aCheckSide )
+void PCB_TEXT::StyleFromSettings( const BOARD_DESIGN_SETTINGS& aSettings, bool aCheckSide )
 {
-    SetTextSize( settings.GetTextSize( GetLayer() ) );
-    SetTextThickness( settings.GetTextThickness( GetLayer() ) );
-    SetItalic( settings.GetTextItalic( GetLayer() ) );
+    SetTextSize( aSettings.GetTextSize( GetLayer() ) );
+    SetTextThickness( aSettings.GetTextThickness( GetLayer() ) );
+    SetItalic( aSettings.GetTextItalic( GetLayer() ) );
 
     if( GetParentFootprint() )
-        SetKeepUpright( settings.GetTextUpright( GetLayer() ) );
+        SetKeepUpright( aSettings.GetTextUpright( GetLayer() ) );
 
     if( aCheckSide )
     {
@@ -594,22 +600,32 @@ void PCB_TEXT::Rotate( const VECTOR2I& aRotCentre, const EDA_ANGLE& aAngle )
 
 void PCB_TEXT::Mirror( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
 {
+    Mirror( MIRROR_AXIS( aCentre, aFlipDirection ) );
+}
+
+
+void PCB_TEXT::Mirror( const SEG& aAxis )
+{
     // the position and justification are mirrored, but not the text itself
 
-    if( aFlipDirection == FLIP_DIRECTION::TOP_BOTTOM )
-    {
-        if( GetTextAngle() == ANGLE_VERTICAL )
-            SetHorizJustify( (GR_TEXT_H_ALIGN_T) -GetHorizJustify() );
+    const VECTOR2I newPos = aAxis.ReflectPoint( GetTextPos() );
 
-        SetTextY( MIRRORVAL( GetTextPos().y, aCentre.y ) );
-    }
+    if( const FOOTPRINT* fp = GetParentFootprint() )
+        SetLibTextPos( fp->GetTransform().InverseApply( newPos ) );
     else
-    {
-        if( GetTextAngle() == ANGLE_HORIZONTAL )
-            SetHorizJustify( (GR_TEXT_H_ALIGN_T) -GetHorizJustify() );
+        SetTextPos( newPos );
 
-        SetTextX( MIRRORVAL( GetTextPos().x, aCentre.x ) );
+    const EDA_ANGLE axisAngle = -EDA_ANGLE( aAxis.B - aAxis.A );
+    EDA_ANGLE       newAngle = GetTextAngle().Reflect( axisAngle ).Normalized();
+
+    // If we're mirroring "left-right-ish", swap the justification and fix the text orientation.
+    if( newAngle > ANGLE_90 && newAngle <= ANGLE_270 )
+    {
+        newAngle -= ANGLE_180;
+        SetHorizJustify( (GR_TEXT_H_ALIGN_T) -GetHorizJustify() );
     }
+
+    SetTextAngle( newAngle );
 }
 
 
@@ -630,36 +646,21 @@ void PCB_TEXT::OnFootprintTransformed()
 
 void PCB_TEXT::Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
 {
-    if( const FOOTPRINT* fp = GetParentFootprint() )
-    {
-        // Mirror the library-frame position (rotation-independent).
-        const VECTOR2I libAxis = fp->GetTransform().InverseApply( aCentre );
-        VECTOR2I       libPos = EDA_TEXT::GetTextPos();
+    // The position mirrors in the library or board frame depending on if this is in a FP.
+    const FOOTPRINT* fp = GetParentFootprint();
+    const VECTOR2I   libCentre = fp ? fp->GetTransform().InverseApply( aCentre ) : aCentre;
+    const EDA_ANGLE  axis = MIRROR_AXIS( aFlipDirection );
 
-        if( aFlipDirection == FLIP_DIRECTION::LEFT_RIGHT )
-            libPos.x = 2 * libAxis.x - libPos.x;
-        else
-            libPos.y = 2 * libAxis.y - libPos.y;
+    VECTOR2I libPos = EDA_TEXT::GetTextPos();
+    MIRROR( libPos, libCentre, aFlipDirection );
+    SetLibTextPos( libPos );
 
-        SetLibTextPos( libPos );
-    }
-    else if( aFlipDirection == FLIP_DIRECTION::LEFT_RIGHT )
-    {
-        SetTextX( MIRRORVAL( GetTextPos().x, aCentre.x ) );
-    }
-    else
-    {
-        SetTextY( MIRRORVAL( GetTextPos().y, aCentre.y ) );
-    }
-
-    if( aFlipDirection == FLIP_DIRECTION::LEFT_RIGHT )
-        m_libTextAngle = -m_libTextAngle;
-    else
-        m_libTextAngle = ANGLE_180 - m_libTextAngle;
+    // A flip changes the side it is read from, so add a half turn on top of the reflection.
+    m_libTextAngle = m_libTextAngle.Reflect( axis ) + ANGLE_180;
 
     EDA_TEXT::SetTextAngle( GetTextAngle() );
 
-    SetLayer( GetBoard()->FlipLayer( GetLayer() ) );
+    SetLayer( GetFlippedLayer( GetLayer() ) );
 
     if( IsSideSpecific() )
         SetMirrored( !IsMirrored() );
@@ -995,11 +996,13 @@ static struct PCB_TEXT_DESC
 
         propMgr.AddProperty( new PROPERTY<PCB_TEXT, bool, BOARD_ITEM>( _HKI( "Knockout" ),
                     &BOARD_ITEM::SetIsKnockout, &BOARD_ITEM::IsKnockout ),
-                    _HKI( "Text Properties" ) ).SetIsCopyable();
+                    _HKI( "Text Properties" ) )
+                .SetIsCopyable();
 
         propMgr.AddProperty( new PROPERTY<PCB_TEXT, bool, EDA_TEXT>( _HKI( "Keep Upright" ),
                     &PCB_TEXT::SetKeepUpright, &PCB_TEXT::IsKeepUpright ),
-                    _HKI( "Text Properties" ) ).SetIsCopyable();
+                    _HKI( "Text Properties" ) )
+                .SetIsCopyable();
 
         auto isFootprintText =
                 []( INSPECTABLE* aItem ) -> bool

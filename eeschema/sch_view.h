@@ -38,9 +38,6 @@ class SCHEMATIC_TEXT_VAR_ADAPTER;
 class TEXT_VAR_TRACKER;
 
 
-// Eeschema 100nm as the internal units
-constexpr double SCH_WORLD_UNIT ( 1e-7 / 0.0254 );
-
 static const int SCH_LAYER_ORDER[] = { LAYER_GP_OVERLAY,
                                        LAYER_SELECT_OVERLAY,
                                        LAYER_ERC_ERR,
@@ -80,6 +77,11 @@ static const int SCH_LAYER_ORDER[] = { LAYER_GP_OVERLAY,
                                        LAYER_SHEET_BACKGROUND,
                                        LAYER_NOTES_BACKGROUND,
                                        LAYER_DRAWINGSHEET };
+
+/**
+ * Stack the view's layers as the schematic canvas does.
+ */
+void ApplySchLayerOrder( KIGFX::VIEW& aView );
 
 
 namespace KIGFX

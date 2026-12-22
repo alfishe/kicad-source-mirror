@@ -69,7 +69,7 @@ wxString COMMON_CONTROL::m_bugReportTemplate = wxS(
         "```" );
 
 
-/// The frame's infobar; a frame without one (the project manager) shows a message box
+/// The frame's infobar; a frame without one shows a message box
 static void showError( EDA_BASE_FRAME* aFrame, const wxString& aMessage )
 {
     if( aFrame->GetInfoBar() )
@@ -215,8 +215,9 @@ int COMMON_CONTROL::ShowPlayer( const TOOL_EVENT& aEvent )
     FRAME_T       playerType = aEvent.Parameter<FRAME_T>();
     KIWAY_PLAYER* editor = m_frame->Kiway().Player( playerType, true );
 
-    // editor can be null if Player() fails:
-    wxCHECK_MSG( editor != nullptr, 0, wxT( "Cannot open/create the editor frame" ) );
+    // Player() reports its own failure
+    if( !editor )
+        return 0;
 
     showFrame( editor );
 
@@ -255,8 +256,7 @@ int COMMON_CONTROL::Execute( const wxString& aExecutible, const wxString& aParam
 
     bool isKicadBinary = false;
 
-    if( aExecutible == GERBVIEW_EXE || aExecutible == BITMAPCONVERTER_EXE
-        || aExecutible == PCB_CALCULATOR_EXE || aExecutible == PL_EDITOR_EXE
+    if( aExecutible == GERBVIEW_EXE || aExecutible == PCB_CALCULATOR_EXE || aExecutible == PL_EDITOR_EXE
         || aExecutible == EESCHEMA_EXE || aExecutible == PCBNEW_EXE )
     {
         isKicadBinary = true;
@@ -476,9 +476,6 @@ int COMMON_CONTROL::Donate( const TOOL_EVENT& aEvent )
 
 int COMMON_CONTROL::ReportBug( const TOOL_EVENT& aEvent )
 {
-    if( WarnUserIfOperatingSystemUnsupported() )
-        return 0;
-
     wxString version = GetVersionInfoData( m_frame->GetUntranslatedAboutTitle(), false, true );
 
     wxString message;

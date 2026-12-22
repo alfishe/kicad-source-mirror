@@ -25,6 +25,8 @@
 #include <list>
 #include <memory>
 #include <optional>
+#include <set>
+#include <tuple>
 #include <math/box2.h>
 
 #include "pns_routing_settings.h"
@@ -70,7 +72,8 @@ enum ROUTER_MODE {
     PNS_MODE_ROUTE_DIFF_PAIR,
     PNS_MODE_TUNE_SINGLE,
     PNS_MODE_TUNE_DIFF_PAIR,
-    PNS_MODE_TUNE_DIFF_PAIR_SKEW
+    PNS_MODE_TUNE_DIFF_PAIR_SKEW,
+    PNS_MODE_SPREAD_TRACKS
 };
 
 enum DRAG_MODE
@@ -81,7 +84,8 @@ enum DRAG_MODE
     DM_FREE_ANGLE = 0x8,
     DM_ARC = 0x10,
     DM_ANY = 0x17,
-    DM_COMPONENT = 0x20
+    DM_COMPONENT = 0x20,
+    DM_BLOCK = 0x40
 };
 /**
  * ROUTER
@@ -110,7 +114,8 @@ enum DRAG_MODE
     virtual void DisplayRatline( const SHAPE_LINE_CHAIN& aRatline, NET_HANDLE aNetCode ) = 0;
     virtual void HideItem( ITEM* aItem ) = 0;
     virtual void Commit() = 0;
-    virtual bool ImportSizes( SIZES_SETTINGS& aSizes, ITEM* aStartItem, NET_HANDLE aNet, VECTOR2D aStartPosition ) = 0;
+    virtual bool ImportSizes( SIZES_SETTINGS& aSizes, ITEM* aStartItem, int aLayer, NET_HANDLE aNet,
+                              VECTOR2D aStartPosition ) = 0;
     virtual int  StackupHeight( int aFirstLayer, int aSecondLayer ) const = 0;
     virtual void EraseView() = 0;
     virtual int GetNetCode( NET_HANDLE aNet ) const = 0;
@@ -143,6 +148,9 @@ enum DRAG_MODE
      * objects the router does not model, such as zones.
      */
     virtual void RemoveBoardConnected( const std::vector<const ITEM*>& aJoined, std::set<ITEM*>& aItems ) const {}
+
+    /** Copper zones are absent from NODE joints, so tail pruning must keep items that touch one. */
+    virtual bool TouchesCopperZone( const ITEM* aItem ) const { return true; }
 
     /**
      * Return the layer span a via placed with @a aSizes occupies.  A through via always spans
@@ -211,8 +219,11 @@ public:
     /// call), so editors that never route do not pay for it
     void SyncWorldOnUse();
 
+    /// @return true while the world waits for its first use (SyncWorldOnUse())
+    bool IsWorldPending() const { return m_worldPending; }
+
     bool RoutingInProgress() const;
-    bool StartRouting( const VECTOR2I& aP, ITEM* aItem, int aLayer );
+    bool StartRouting( const VECTOR2I& aP, ITEM* aItem, int aLayer, const ITEM_SET& aAuxItems = ITEM_SET() );
     bool Move( const VECTOR2I& aP, ITEM* aItem );
     bool Finish();
     bool ContinueFromEnd( ITEM** aNewStartItem );
@@ -297,6 +308,24 @@ public:
     bool GetNearestRatnestAnchor( VECTOR2I& aOtherEnd, PNS_LAYER_RANGE& aOtherEndLayers,
                                   ITEM*& aOtherEndItem );
 
+    /// Walkaround margin clusters that overflowed, keyed by obstacle, layer, net and margin
+    using CLUSTER_OVERFLOW_SET = std::set<std::tuple<const ITEM*, int, NET_HANDLE, int>>;
+
+    /**
+     * Margin clusters that overflowed on root world items alone, kept for the routing session so
+     * each move does not rebuild the same oversized cluster.  Cleared at session start and
+     * whenever the world changes, since its keys are root item pointers.
+     */
+    CLUSTER_OVERFLOW_SET& ClusterOverflowCache() { return m_clusterOverflowCache; }
+
+    /**
+     * Walk around whole clusters: no item limit, and same-net neighbours extend them.  Slower on
+     * dense boards, so it is for routing without a cursor to follow; it finds ways the bounded
+     * clusters miss.
+     */
+    void SetWholeClusters( bool aEnabled ) { m_wholeClusters = aEnabled; }
+    bool WholeClusters() const { return m_wholeClusters; }
+
 
 private:
 
@@ -350,6 +379,9 @@ private:
 
     wxString          m_toolStatusbarName;
     wxString          m_failureReason;
+
+    CLUSTER_OVERFLOW_SET m_clusterOverflowCache;
+    bool                 m_wholeClusters = false;
 };
 
 }

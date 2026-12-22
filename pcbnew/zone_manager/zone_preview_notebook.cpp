@@ -21,6 +21,7 @@
 #include "zone_preview_notebook.h"
 #include <memory>
 #include <wx/debug.h>
+#include <wx/event.h>
 #include <wx/imaglist.h>
 #include <wx/panel.h>
 #include <wx/gdicmn.h>
@@ -29,6 +30,7 @@
 #include <wx/dcbuffer.h>
 #include <board.h>
 #include <zone.h>
+#include <lseq.h>
 #include <gal/color4d.h>
 #include <view/view.h>
 #include <widgets/color_swatch.h>
@@ -48,26 +50,36 @@ enum LAYER_ICON_SIZE
 class ZONE_PREVIEW_NOTEBOOK_PAGE : public wxPanel
 {
 public:
-    ZONE_PREVIEW_NOTEBOOK_PAGE( wxWindow* aParent, BOARD* aBoard, ZONE* aZone, PCB_LAYER_ID aLayer,
-                                GAL_DISPLAY_OPTIONS_IMPL& aOpts, EDA_DRAW_PANEL_GAL::GAL_TYPE aGalType ) :
+    ZONE_PREVIEW_NOTEBOOK_PAGE( wxWindow* aParent, PCB_LAYER_ID aLayer ) :
             wxPanel( aParent ),
             m_layer( aLayer ),
             m_canvas( nullptr )
     {
         SetSizer( new wxBoxSizer( wxHORIZONTAL ) );
+    }
 
-        m_canvas = new ZONE_PREVIEW_CANVAS( aBoard, std::unique_ptr<ZONE>( aZone->Clone( aLayer ) ), aLayer, this,
+    // Only once the page is in the notebook, as adding it reparents the page and strands an EGL surface
+    void CreateCanvas( BOARD* aBoard, ZONE* aZone, GAL_DISPLAY_OPTIONS_IMPL& aOpts,
+                       EDA_DRAW_PANEL_GAL::GAL_TYPE aGalType )
+    {
+        m_canvas = new ZONE_PREVIEW_CANVAS( aBoard, std::unique_ptr<ZONE>( aZone->Clone( m_layer ) ), m_layer, this,
                                             aOpts, aGalType );
         GetSizer()->Add( m_canvas, 1, wxEXPAND );
         Layout();
         GetSizer()->Fit( this );
     }
 
-    int  GetLayer() const { return m_layer; }
+    void SetZone( ZONE* aZone, PCB_LAYER_ID aLayer )
+    {
+        m_layer = aLayer;
+        m_canvas->SetZone( std::unique_ptr<ZONE>( aZone->Clone( aLayer ) ), aLayer );
+    }
+
+    PCB_LAYER_ID GetLayer() const { return m_layer; }
     ZONE_PREVIEW_CANVAS* GetCanvas() const { return m_canvas; }
 
 private:
-    int                  m_layer;
+    PCB_LAYER_ID         m_layer;
     ZONE_PREVIEW_CANVAS* m_canvas;
 };
 
@@ -125,26 +137,58 @@ void ZONE_PREVIEW_NOTEBOOK::OnZoneSelectionChanged( ZONE* aZone )
         }
     }
 
+    const LSEQ layers = aZone ? aZone->GetLayerSet().UIOrder() : LSEQ();
+
     // Detaching a page destroys the native window under its GAL canvas but leaves the canvas
     // repainting into it, so the pages have to be destroyed outright
-    DeleteAllPages();
+    {
+        // The page that inherits the selection must not drive the board layer
+        wxEventBlocker blocker( this, wxEVT_BOOKCTRL_PAGE_CHANGED );
 
-    if( !aZone )
+        while( GetPageCount() > layers.size() )
+        {
+            wxWindow* surplus = GetPage( GetPageCount() - 1 );
+
+            RemovePage( GetPageCount() - 1 );
+            delete surplus;
+        }
+    }
+
+    // A zone on a rescue layer has no UI order, so it yields no pages and nothing to select
+    if( layers.empty() )
         return;
 
+    BOARD*                      board = m_pcbFrame->GetBoard();
     ZONE_PREVIEW_NOTEBOOK_PAGE* preferredPage = nullptr;
 
-    for( PCB_LAYER_ID layer : aZone->GetLayerSet().UIOrder() )
+    for( size_t ii = 0; ii < layers.size(); ++ii )
     {
-        BOARD*                      board = m_pcbFrame->GetBoard();
+        PCB_LAYER_ID                layer = layers[ii];
         wxString                    layerName = board->GetLayerName( layer );
-        ZONE_PREVIEW_NOTEBOOK_PAGE* page =
-                new ZONE_PREVIEW_NOTEBOOK_PAGE( this, board, aZone, layer,
-                                               m_pcbFrame->GetGalDisplayOptions(),
-                                               m_pcbFrame->GetCanvas()->GetBackend() );
+        ZONE_PREVIEW_NOTEBOOK_PAGE* page = nullptr;
 
-        AddPage( page, layerName, false, layer );
-        page->Layout();
+        // Churning GL contexts on key repeat crashes macOS, so existing canvases are reused
+        if( ii < GetPageCount() )
+        {
+            page = static_cast<ZONE_PREVIEW_NOTEBOOK_PAGE*>( GetPage( ii ) );
+
+            if( page->GetLayer() != layer )
+            {
+                SetPageText( ii, layerName );
+                SetPageImage( ii, layer );
+            }
+
+            page->SetZone( aZone, layer );
+        }
+        else
+        {
+            page = new ZONE_PREVIEW_NOTEBOOK_PAGE( this, layer );
+
+            AddPage( page, layerName, false, layer );
+            page->CreateCanvas( board, aZone, m_pcbFrame->GetGalDisplayOptions(),
+                                m_pcbFrame->GetCanvas()->GetBackend() );
+            page->Layout();
+        }
 
         if( m_hasSavedZoom )
             page->GetCanvas()->LockZoom( m_savedScale, m_savedCenter );
@@ -154,10 +198,6 @@ void ZONE_PREVIEW_NOTEBOOK::OnZoneSelectionChanged( ZONE* aZone )
         if( layer == preferredLayer )
             preferredPage = page;
     }
-
-    // A zone on a rescue layer has no UI order, so it yields no pages and nothing to select
-    if( GetPageCount() == 0 )
-        return;
 
     if( !preferredPage )
         preferredPage = static_cast<ZONE_PREVIEW_NOTEBOOK_PAGE*>( GetPage( 0 ) );
@@ -185,7 +225,7 @@ PCB_LAYER_ID ZONE_PREVIEW_NOTEBOOK::GetCurrentLayer() const
     if( !page )
         return UNDEFINED_LAYER;
 
-    return static_cast<PCB_LAYER_ID>( static_cast<const ZONE_PREVIEW_NOTEBOOK_PAGE*>( page )->GetLayer() );
+    return static_cast<const ZONE_PREVIEW_NOTEBOOK_PAGE*>( page )->GetLayer();
 }
 
 

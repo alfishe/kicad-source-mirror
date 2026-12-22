@@ -19,10 +19,13 @@
 
 #include "project_tree_traverser.h"
 #include "kicad_manager_frame.h"
+#include "project_template.h"
 #include <kiway.h>
 #include <kiway_mail.h>
+#include <pgm_base.h>
 #include <project/project_file.h>
 #include <project/project_local_settings.h>
+#include <settings/common_settings.h>
 #include <settings/settings_manager.h>
 #include <gestfich.h>
 #include <confirm.h>
@@ -30,6 +33,8 @@
 #include <richio.h>
 #include <ki_exception.h>
 #include <wildcards_and_files_ext.h>
+
+#include <filesystem>
 
 
 PROJECT_TREE_TRAVERSER::PROJECT_TREE_TRAVERSER( KICAD_MANAGER_FRAME* aFrame,
@@ -41,7 +46,8 @@ PROJECT_TREE_TRAVERSER::PROJECT_TREE_TRAVERSER( KICAD_MANAGER_FRAME* aFrame,
         m_projectDirPath( aSrcProjectDirPath ),
         m_projectName( aSrcProjectName ),
         m_newProjectDirPath( aNewProjectDirPath ),
-        m_newProjectName( aNewProjectName )
+        m_newProjectName( aNewProjectName ),
+        m_newProjectDirPrefix( wxFileName::DirName( aNewProjectDirPath ).GetPathWithSep() )
 {
 }
 
@@ -76,12 +82,32 @@ void PROJECT_TREE_TRAVERSER::saveWith( int aFace, const wxString& aSrcFilePath )
 wxDirTraverseResult PROJECT_TREE_TRAVERSER::OnFile( const wxString& aSrcFilePath )
 {
     // Recursion guard for a Save As to a location inside the source project.
-    if( aSrcFilePath.StartsWith( m_newProjectDirPath ) )
+    if( aSrcFilePath.StartsWith( m_newProjectDirPrefix ) )
         return wxDIR_CONTINUE;
 
     wxFileName destFile( aSrcFilePath );
     wxString   ext = destFile.GetExt();
     bool       atRoot = destFile.GetPath() == m_projectDirPath;
+
+    auto copyFile =
+            [&]( const wxString& aDestFilePath )
+            {
+                if( !KiCopyFile( aSrcFilePath, aDestFilePath, m_errors ) || m_frame )
+                    return;
+
+                // wxCopyFile keeps the source mode, which leaves a read-only template's duplicate read-only
+                std::error_code ec;
+                std::filesystem::permissions( ToFsPath( aDestFilePath ), std::filesystem::perms::owner_write,
+                                              std::filesystem::perm_options::add, ec );
+
+                if( ec )
+                {
+                    if( !m_errors.empty() )
+                        m_errors += "\n";
+
+                    m_errors += wxString::Format( _( "Cannot make file '%s' writable." ), aDestFilePath );
+                }
+            };
 
     if( ext == FILEEXT::LegacyProjectFileExtension
       || ext == FILEEXT::ProjectFileExtension
@@ -106,7 +132,7 @@ wxDirTraverseResult PROJECT_TREE_TRAVERSER::OnFile( const wxString& aSrcFilePath
         if( ext == FILEEXT::LegacyProjectFileExtension )
         {
             // All paths in the settings file are relative so we can just do a straight copy
-            KiCopyFile( aSrcFilePath, destFile.GetFullPath(), m_errors );
+            copyFile( destFile.GetFullPath() );
         }
         else if( ext == FILEEXT::ProjectFileExtension )
         {
@@ -116,7 +142,8 @@ wxDirTraverseResult PROJECT_TREE_TRAVERSER::OnFile( const wxString& aSrcFilePath
         }
         else if( ext == FILEEXT::ProjectLocalSettingsFileExtension )
         {
-            PROJECT_LOCAL_SETTINGS projectLocalSettings( nullptr, aSrcFilePath );
+            PROJECT_LOCAL_SETTINGS projectLocalSettings( nullptr, aSrcFilePath,
+                                                         Pgm().GetCommonSettings()->m_BoardOpacityDefaults );
             projectLocalSettings.LoadFromFile();
             projectLocalSettings.SaveAs( destFile.GetPath(), destFile.GetName() );
         }
@@ -175,11 +202,24 @@ wxDirTraverseResult PROJECT_TREE_TRAVERSER::OnFile( const wxString& aSrcFilePath
         destPath.Replace( srcProjectFootprintLib, newProjectFootprintLib, true );
 
         if( destName == m_projectName && ext != wxT( "zip" ) /* don't rename archives */ )
-            destFile.SetName( m_newProjectName );
+        {
+            // Template duplication has no frame and must keep the fixed names of its meta files
+            wxFileName metaDir = wxFileName::DirName( m_newProjectDirPath );
+            metaDir.AppendDir( METADIR );
+
+            wxString        metaPath = metaDir.GetPathWithSep();
+            std::error_code ec;
+            bool            templateMeta = !m_frame
+                                && ( destPath == metaPath
+                                     || std::filesystem::equivalent( ToFsPath( destPath ), ToFsPath( metaPath ), ec ) );
+
+            if( !templateMeta )
+                destFile.SetName( m_newProjectName );
+        }
 
         destFile.SetPath( destPath );
 
-        KiCopyFile( aSrcFilePath, destFile.GetFullPath(), m_errors );
+        copyFile( destFile.GetFullPath() );
     }
 
     return wxDIR_CONTINUE;
@@ -198,7 +238,7 @@ wxDirTraverseResult PROJECT_TREE_TRAVERSER::OnDir( const wxString& aSrcDirPath )
         return wxDIR_IGNORE;
 
     // Recursion guard for a Save As to a location inside the source project.
-    if( ( aSrcDirPath + pathSep ).StartsWith( m_newProjectDirPath ) )
+    if( ( aSrcDirPath + pathSep ).StartsWith( m_newProjectDirPrefix ) )
         return wxDIR_IGNORE;
 
     wxFileName destDir( aSrcDirPath );

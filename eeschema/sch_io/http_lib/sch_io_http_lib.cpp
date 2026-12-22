@@ -76,7 +76,12 @@ SCH_IO_HTTP_LIB::SCH_IO_HTTP_LIB() :
 
 void SCH_IO_HTTP_LIB::stopBackgroundRefresh()
 {
-    m_refreshRunning = false;
+    // The wait predicate and shutdown need the same mutex to avoid a lost wakeup.
+    {
+        std::lock_guard lock( m_refreshMutex );
+        m_refreshRunning = false;
+    }
+
     m_refreshCV.notify_all();
 
     if( m_refreshThread.joinable() )
@@ -632,10 +637,8 @@ void SCH_IO_HTTP_LIB::connect()
 }
 
 
-LIB_SYMBOL* SCH_IO_HTTP_LIB::loadSymbolFromPart( const wxString& aLibraryPath,
-                                                 const wxString& aSymbolName,
-                                                 const HTTP_LIB_CATEGORY& aCategory,
-                                                 const HTTP_LIB_PART& aPart,
+LIB_SYMBOL* SCH_IO_HTTP_LIB::loadSymbolFromPart( const wxString& aLibraryPath, const wxString& aSymbolName,
+                                                 const HTTP_LIB_CATEGORY& aCategory, const HTTP_LIB_PART& aPart,
                                                  std::set<wxString>& aCustomFields )
 {
     LIB_SYMBOL* symbol = nullptr;
@@ -680,10 +683,8 @@ LIB_SYMBOL* SCH_IO_HTTP_LIB::loadSymbolFromPart( const wxString& aLibraryPath,
 
             if( cycle )
             {
-                wxLogTrace( traceHTTPLib,
-                            wxT( "loadSymbolFromPart: cycle detected resolving '%s' "
-                                 "(part '%s'); skipping recursive load" ),
-                            symbolIdStr, aSymbolName );
+                wxLogTrace( traceHTTPLib, wxT( "loadSymbolFromPart: cycle detected resolving '%s' (part '%s'); "
+                                               "skipping recursive load" ), symbolIdStr, aSymbolName );
             }
             else
             {
@@ -693,33 +694,31 @@ LIB_SYMBOL* SCH_IO_HTTP_LIB::loadSymbolFromPart( const wxString& aLibraryPath,
 
         if( originalSymbol )
         {
-            wxLogTrace( traceHTTPLib, wxT( "loadSymbolFromPart: found original symbol '%s'" ),
-                        symbolIdStr );
+            wxLogTrace( traceHTTPLib, wxT( "loadSymbolFromPart: found original symbol '%s'" ), symbolIdStr );
 
             symbol = originalSymbol->Duplicate();
             symbol->SetSourceLibId( symbolId );
             symbol->SetName( aSymbolName );
 
             LIB_ID libId = symbol->GetLibId();
-            libId.SetLibNickname( libNickname );
+            libId.SetLibNickname( LIB_ID::FixIllegalLibNicknameChars( libNickname ) );
             libId.SetSubLibraryName( aCategory.name );
             symbol->SetLibId( libId );
         }
         else if( cycle )
         {
-            wxLogTrace( traceHTTPLib, wxT( "loadSymbolFromPart: source symbol '%s' is a "
-                                           "self-reference, will create empty symbol" ),
-                        symbolIdStr );
+            wxLogTrace( traceHTTPLib, wxT( "loadSymbolFromPart: source symbol '%s' is a self-reference, will "
+                                           "create empty symbol" ), symbolIdStr );
         }
         else if( !symbolId.IsValid() )
         {
-            wxLogTrace( traceHTTPLib, wxT( "loadSymbolFromPart: source symbol id '%s' is invalid, "
-                                           "will create empty symbol" ), symbolIdStr );
+            wxLogTrace( traceHTTPLib, wxT( "loadSymbolFromPart: source symbol id '%s' is invalid, will create "
+                                           "empty symbol" ), symbolIdStr );
         }
         else
         {
-            wxLogTrace( traceHTTPLib, wxT( "loadSymbolFromPart: source symbol '%s' not found, "
-                                           "will create empty symbol" ), symbolIdStr );
+            wxLogTrace( traceHTTPLib, wxT( "loadSymbolFromPart: source symbol '%s' not found, will create empty "
+                                           "symbol" ), symbolIdStr );
         }
     }
 
@@ -732,7 +731,7 @@ LIB_SYMBOL* SCH_IO_HTTP_LIB::loadSymbolFromPart( const wxString& aLibraryPath,
         symbol = new LIB_SYMBOL( aSymbolName );
 
         LIB_ID libId = symbol->GetLibId();
-        libId.SetLibNickname( libNickname );
+        libId.SetLibNickname( LIB_ID::FixIllegalLibNicknameChars( libNickname ) );
         libId.SetSubLibraryName( aCategory.name );
         symbol->SetLibId( libId );
     }

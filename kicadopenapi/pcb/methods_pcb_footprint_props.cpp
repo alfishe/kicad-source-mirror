@@ -315,9 +315,9 @@ struct EXCHANGE_OPTIONS
     void Exchange( BOARD* aBoard, FOOTPRINT* aOld, FOOTPRINT* aNew, BOARD_COMMIT& aCommit, bool* aUpdated,
                    bool* aShifted ) const
     {
-        aBoard->ExchangeFootprint( aOld, aNew, aCommit, matchPads, removeExtraTexts, textLayers, textEffects,
-                                   textPositions, textContent, fabAttrs, clearances, models, transform, aUpdated,
-                                   aShifted );
+        aBoard->ExchangeFootprint( aOld, aNew, aCommit, FLIP_DIRECTION::TOP_BOTTOM, matchPads, removeExtraTexts,
+                                   textLayers, textEffects, textPositions, textContent, fabAttrs, clearances,
+                                   models, transform, aUpdated, aShifted );
     }
 };
 

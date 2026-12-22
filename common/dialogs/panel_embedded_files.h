@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <functional>
 #include <set>
 #include <vector>
 
@@ -58,7 +59,7 @@ class PANEL_EMBEDDED_FILES : public PANEL_EMBEDDED_FILES_BASE
 {
 public:
     PANEL_EMBEDDED_FILES( wxWindow* aParent, EMBEDDED_FILES* aFiles, int aFlags = 0,
-                          std::vector<const EMBEDDED_FILES*> aInheritedFiles = {} );
+                          const std::vector<EMBEDDED_FILES*>& aInheritedFiles = {} );
     ~PANEL_EMBEDDED_FILES() override;
 
     bool TransferDataFromWindow() override;
@@ -75,6 +76,12 @@ public:
     EMBEDDED_FILES::EMBEDDED_FILE* AddEmbeddedFile( const wxString& aFileName );
     bool RemoveEmbeddedFile( const wxString& aFileName );
 
+    /**
+     * Look up the target files on every use instead of keeping the pointer given at construction,
+     * for an owner that can be replaced while the panel is open.
+     */
+    void SetFilesResolver( std::function<EMBEDDED_FILES*()> aResolver ) { m_filesResolver = std::move( aResolver ); }
+
 protected:
     void onFontEmbedClick( wxCommandEvent& event ) override;
     void onAddEmbeddedFiles( wxCommandEvent& event ) override;
@@ -82,8 +89,11 @@ protected:
     void onExportFiles( wxCommandEvent& event ) override;
 
 private:
-    EMBEDDED_FILES*                    m_files;
-    EMBEDDED_FILES*                    m_localFiles;
-    std::vector<const EMBEDDED_FILES*> m_inheritedFiles;
-    std::set<wxString>                 m_inheritedFileNames;
+    EMBEDDED_FILES* files() const { return m_filesResolver ? m_filesResolver() : m_files; }
+
+    EMBEDDED_FILES*                  m_files;
+    std::function<EMBEDDED_FILES*()> m_filesResolver;
+    EMBEDDED_FILES*                  m_localFiles;
+    std::vector<EMBEDDED_FILES*>     m_inheritedFiles;
+    std::set<wxString>               m_inheritedFileNames;
 };

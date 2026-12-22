@@ -102,15 +102,19 @@ wxString JOB::ResolveOutputPath( const wxString& aPath, bool aPathIsDirectory, P
     std::function<bool( wxString* )> textResolver =
             [&]( wxString* token ) -> bool
             {
+                if( TextVarOverrideResolver( token ) )
+                    return true;
+
                 if( m_titleBlock.TextVarResolver( token, aProject, INTERNAL ) )
                     return true;
+
                 if( aProject )
                     return aProject->TextVarResolver( token );
+
                 return false;
             };
 
-    wxString outPath = ExpandTextVars( NormalizeFilePathForTextVars( aPath ), &textResolver, INTERNAL );
-    outPath = ExpandEnvVarSubstitutions( outPath, aProject );
+    wxString outPath = ExpandPathVariables( aPath, aProject, &textResolver );
 
     if( !m_tempOutputDirectory.IsEmpty() )
     {
@@ -118,8 +122,11 @@ wxString JOB::ResolveOutputPath( const wxString& aPath, bool aPathIsDirectory, P
         {
             wxFileName fn( outPath );
 
-            if( fn.IsAbsolute() || outPath.IsEmpty() )
+            // Absolute directories are used as given, like absolute file paths
+            if( outPath.IsEmpty() )
                 fn.AssignDir( m_tempOutputDirectory );
+            else if( fn.IsAbsolute() )
+                fn.AssignDir( outPath );
             else
                 PrependDirectoryToPath( fn, m_tempOutputDirectory );
 
@@ -147,6 +154,28 @@ wxString JOB::ResolveOutputPath( const wxString& aPath, bool aPathIsDirectory, P
 }
 
 
+wxString JOB::AppendDefaultFileName( const wxString& aPath, const wxString& aDefaultName )
+{
+    if( aPath.IsEmpty() )
+        return aPath;
+
+    wxFileName fn( aPath );
+
+    if( !fn.GetFullName().IsEmpty() )
+    {
+        if( !wxFileName::DirExists( aPath ) )
+            return aPath;
+
+        // An existing folder without a trailing separator parses as a file name
+        fn.AssignDir( aPath );
+    }
+
+    fn.SetFullName( aDefaultName );
+
+    return fn.GetFullPath();
+}
+
+
 wxString JOB::GetFullOutputPath( PROJECT* aProject ) const
 {
     return ResolveOutputPath( m_workingOutputPath.IsEmpty() ? m_outputPath : m_workingOutputPath,
@@ -162,6 +191,35 @@ void JOB::SetConfiguredOutputPath( const wxString& aPath )
     // from a prior run that fell back to a generated filename.
     m_workingOutputPath.clear();
 }
+
+
+std::map<wxString, wxString> JOB::GetVarOverrides() const
+{
+    std::map<wxString, wxString> overrides = m_varOverrides;
+
+    // Read live, so a job edited after loading expands to the variant it now holds
+    if( std::optional<wxString> variant = GetVariantName(); variant && !variant->IsEmpty() )
+        overrides[wxS( "VARIANT" )] = *variant;
+
+    return overrides;
+}
+
+
+bool JOB::TextVarOverrideResolver( wxString* aToken ) const
+{
+    wxCHECK( aToken, false );
+
+    const std::map<wxString, wxString> overrides = GetVarOverrides();
+
+    if( auto it = overrides.find( *aToken ); it != overrides.end() )
+    {
+        *aToken = it->second;
+        return true;
+    }
+
+    return false;
+}
+
 
 
 KICOMMON_API void to_json( nlohmann::json& j, const JOB& f )

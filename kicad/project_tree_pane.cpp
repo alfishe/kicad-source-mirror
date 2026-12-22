@@ -20,6 +20,8 @@
  */
 
 #include <stack>
+#include <dialogs/git/git_status_entries.h>
+#include <dialogs/git/git_transfer.h>
 #include <git/git_backend.h>
 
 #include <wx/regex.h>
@@ -34,8 +36,10 @@
 #include <wx/dcclient.h>
 #include <wx/progdlg.h>
 #include <wx/settings.h>
+#include <wx/weakref.h>
 
 #include <frame_type.h>
+#include <kicadopenapi_service.h>
 #include <kiway.h>
 #include <mail_type.h>
 #include <settings/settings_manager.h>
@@ -45,9 +49,14 @@
 #include <bitmaps.h>
 #include <bitmap_store.h>
 #include <confirm.h>
-#include <dialogs/git/dialog_git_commit.h>
 #include <dialogs/git/dialog_git_credentials.h>
+#include <dialogs/git/git_credentials_prompt.h>
+#include <dialogs/git/git_ui_utils.h>
+#include <widgets/wx_progress_reporters.h>
 #include <dialogs/git/dialog_git_switch.h>
+#include <mdw/client/mdw_capabilities.h>
+#include <mdw/client/mdw_client.h>
+#include <mdw/client/mdw_source.h>
 #include <gestfich.h>
 #include <macros.h>
 #include <trace_helpers.h>
@@ -55,6 +64,7 @@
 #include <kiplatform/environment.h>
 #include <core/kicad_algo.h>
 #include <paths.h>
+#include <project/project_file.h>
 #include <project/project_local_settings.h>
 #include <scoped_set_reset.h>
 #include <string_utils.h>
@@ -62,21 +72,16 @@
 #include <launch_ext.h>
 #include <wx_log_utils.h>
 
-#include <git/git_commit_handler.h>
-#include <git/git_config_handler.h>
 #include <git/git_pull_handler.h>
-#include <git/git_push_handler.h>
-#include <git/git_resolve_conflict_handler.h>
-#include <git/git_revert_handler.h>
-#include <git/git_remove_from_index_handler.h>
-#include <git/git_sync_handler.h>
-#include <git/git_clone_handler.h>
 #include <git/kicad_git_compat.h>
 #include <git/git_init_handler.h>
-#include <git/git_branch_handler.h>
 #include <git/git_status_handler.h>
 #include <git/kicad_git_common.h>
 #include <git/kicad_git_memory.h>
+#include <git/kigit_platform.h>
+#include <git/kigit_remote_url.h>
+#include <mdw/client/mdw_library_sources.h>
+#include <git/kigit_ignore.h>
 #include <git/project_git_utils.h>
 
 #include <dialogs/git/dialog_git_repository.h>
@@ -89,6 +94,7 @@
 
 #include "project_tree_pane.h"
 #include <widgets/kistatusbar.h>
+#include <widgets/mdw_editing.h>
 
 #include <kiplatform/io.h>
 #include <kiplatform/secrets.h>
@@ -104,6 +110,109 @@
  *   > When expanding a subdir, each subdir contains is read, and the corresponding sub tree is
  *     populated on the fly.
  */
+
+// The pool's future does not block on destruction, so replacing one still running would abandon
+// the task rather than wait for it.
+static bool gitTaskStillRunning( const std::future<void>& aTask )
+{
+    return aTask.valid() && aTask.wait_for( std::chrono::seconds( 0 ) ) != std::future_status::ready;
+}
+
+
+// A slow item lookup opens the menu without its workspace entries rather than holding it back
+static constexpr int MDW_MENU_LOCATE_WAIT_MS = 300;
+
+
+namespace
+{
+
+// What the Ignore submenu can offer. A selection whose paths disagree offers nothing.
+struct IGNORE_SELECTION
+{
+    std::vector<GIT_IGNORE_TARGET> targets;
+
+    /// The rule for the extension every target shares, when they are all files sharing one.
+    wxString extensionRule;
+
+    /// None of them is tracked or already ignored, so a rule would take effect.
+    bool canIgnore = false;
+
+    /// All of them are ignored, so the menu offers taking that back.
+    bool ignored = false;
+
+    /// The project's own ignore file holds the rule, so it can be taken out again.
+    bool canKeepPath = false;
+    bool canKeepExtension = false;
+};
+
+
+// Reads the repository, so the caller holds the action lock.
+IGNORE_SELECTION gitIgnoreSelection( KIGIT_COMMON& aCommon, const wxString& aProjectPath,
+                                     const std::vector<PROJECT_TREE_ITEM*>& aSelection )
+{
+    const std::vector<wxString> rules = KIGIT::ReadIgnoreRules( KIGIT::ProjectIgnoreFile( aProjectPath ) );
+
+    IGNORE_SELECTION selection;
+    bool             allIgnored = true;
+    bool             allNamed = true;
+    bool             allFiles = true;
+    bool             anyTracked = false;
+
+    for( PROJECT_TREE_ITEM* item : aSelection )
+    {
+        if( !item )
+            return IGNORE_SELECTION();
+
+        wxString path = item->GetFileName();
+
+        if( !path.StartsWith( aProjectPath ) )
+            return IGNORE_SELECTION();
+
+        path = path.Mid( aProjectPath.length() );
+
+#ifdef __WINDOWS__
+        path.Replace( wxS( "\\" ), wxS( "/" ) );
+#endif
+
+        // The project folder holds the ignore file, so it cannot be one of its rules.
+        if( path.IsEmpty() )
+            return IGNORE_SELECTION();
+
+        const bool                isDirectory = item->GetType() == TREE_FILE_TYPE::DIRECTORY;
+        const KIGIT::IGNORE_STATE state = KIGIT::IgnoreState( aCommon, path, isDirectory );
+
+        allIgnored &= state.ignored;
+        anyTracked |= state.tracked;
+        allNamed &= alg::contains( rules, KIGIT::PathIgnoreRule( path, isDirectory ) );
+        allFiles &= !isDirectory;
+
+        const wxString extensionRule = KIGIT::ExtensionIgnoreRule( path );
+
+        if( selection.targets.empty() )
+            selection.extensionRule = extensionRule;
+        else if( selection.extensionRule != extensionRule )
+            selection.extensionRule.Clear();
+
+        selection.targets.push_back( { path, isDirectory } );
+    }
+
+    if( selection.targets.empty() )
+        return selection;
+
+    if( !allFiles )
+        selection.extensionRule.Clear();
+
+    selection.canIgnore = !anyTracked && !allIgnored;
+    selection.ignored = allIgnored;
+    selection.canKeepPath = allIgnored && allNamed;
+    selection.canKeepExtension =
+            allIgnored && !selection.extensionRule.IsEmpty() && alg::contains( rules, selection.extensionRule );
+
+    return selection;
+}
+
+} // namespace
+
 
 // list of files extensions listed in the tree project window
 // Add extensions in a compatible regex format to see others files types
@@ -169,26 +278,23 @@ enum project_tree_ids
 
     ID_GIT_INITIALIZE_PROJECT, // Initialize a new git repository in an existing project
     ID_GIT_REMOTE_SETTINGS,    // Configure (or set) the default remote on an existing repo
-    ID_GIT_CLONE_PROJECT,      // Clone a project from a remote repository
-    ID_GIT_COMMIT_PROJECT,     // Commit all files in the project
-    ID_GIT_COMMIT_FILE,        // Commit a single file
-    ID_GIT_AMEND_COMMIT,       // Amend the last commit on HEAD
-    ID_GIT_SYNC_PROJECT,       // Sync the project with the remote repository (pull and push -- same as Update)
-    ID_GIT_FETCH,              // Fetch the remote repository (without merging -- this is the same as Refresh)
-    ID_GIT_PUSH,               // Push the local repository to the remote repository
-    ID_GIT_PULL,               // Pull the remote repository to the local repository
-    ID_GIT_RESOLVE_CONFLICT,   // Present the user with a resolve conflicts dialog (ours/theirs/merge)
-    ID_GIT_REVERT_LOCAL,       // Revert the local repository to the last commit
-    ID_GIT_COMPARE,            // Compare the current project to a different branch or commit in the git repository
+    ID_GIT_HISTORY,            // Show the commit history in the advanced Git window
     ID_GIT_REMOVE_VCS,         // Toggle Git integration for this project (preference in kicad_prl)
-    ID_GIT_ADD_TO_INDEX,       // Add a file to the git index
-    ID_GIT_REMOVE_FROM_INDEX,  // Remove a file from the git index
     ID_GIT_SWITCH_BRANCH,      // Switch the local repository to a different branch
     ID_GIT_SWITCH_QUICK1,      // Switch the local repository to the first quick branch
     ID_GIT_SWITCH_QUICK2,      // Switch the local repository to the second quick branch
     ID_GIT_SWITCH_QUICK3,      // Switch the local repository to the third quick branch
     ID_GIT_SWITCH_QUICK4,      // Switch the local repository to the fourth quick branch
     ID_GIT_SWITCH_QUICK5,      // Switch the local repository to the fifth quick branch
+    ID_GIT_IGNORE_PATH,        // Add the selected paths to the project's ignored files
+    ID_GIT_IGNORE_EXTENSION,   // Ignore every file sharing the selection's extension
+    ID_GIT_KEEP_PATH,          // Take the selected paths out of the ignored files
+    ID_GIT_KEEP_EXTENSION,     // Stop ignoring every file sharing the selection's extension
+    ID_GIT_EDIT_IGNORE_FILE,   // Open the project's ignore file in a text editor
+
+    ID_MDW_SHOW_IN_WORKSPACE,  // Show the selected file in the Design Workspace
+    ID_MDW_CLAIM_ACTION,       // The claim actions on the selected file, in menu order
+    ID_MDW_CLAIM_ACTION_LAST = ID_MDW_CLAIM_ACTION + 1,
 
     ID_JOBS_RUN,
 };
@@ -207,21 +313,15 @@ BEGIN_EVENT_TABLE( PROJECT_TREE_PANE, wxSashLayoutWindow )
 
     EVT_MENU( ID_GIT_INITIALIZE_PROJECT, PROJECT_TREE_PANE::onGitInitializeProject )
     EVT_MENU( ID_GIT_REMOTE_SETTINGS, PROJECT_TREE_PANE::onGitRemoteSettings )
-    EVT_MENU( ID_GIT_COMMIT_PROJECT, PROJECT_TREE_PANE::onGitCommit )
-    EVT_MENU( ID_GIT_COMMIT_FILE, PROJECT_TREE_PANE::onGitCommit )
-    EVT_MENU( ID_GIT_AMEND_COMMIT, PROJECT_TREE_PANE::onGitAmendCommit )
-    EVT_MENU( ID_GIT_SYNC_PROJECT, PROJECT_TREE_PANE::onGitSyncProject )
-    EVT_MENU( ID_GIT_FETCH, PROJECT_TREE_PANE::onGitFetch )
-    EVT_MENU( ID_GIT_PUSH, PROJECT_TREE_PANE::onGitPushProject )
-    EVT_MENU( ID_GIT_PULL, PROJECT_TREE_PANE::onGitPullProject )
-    EVT_MENU( ID_GIT_RESOLVE_CONFLICT, PROJECT_TREE_PANE::onGitResolveConflict )
-    EVT_MENU( ID_GIT_REVERT_LOCAL, PROJECT_TREE_PANE::onGitRevertLocal )
+    EVT_MENU( ID_GIT_HISTORY, PROJECT_TREE_PANE::onGitHistory )
     EVT_MENU( ID_GIT_SWITCH_BRANCH, PROJECT_TREE_PANE::onGitSwitchBranch )
-    EVT_MENU_RANGE( ID_GIT_SWITCH_QUICK1, ID_GIT_SWITCH_QUICK5 + 1, PROJECT_TREE_PANE::onGitSwitchBranch )
-    EVT_MENU( ID_GIT_COMPARE, PROJECT_TREE_PANE::onGitCompare )
+    EVT_MENU_RANGE( ID_GIT_SWITCH_QUICK1, ID_GIT_SWITCH_QUICK5, PROJECT_TREE_PANE::onGitSwitchBranch )
+    EVT_MENU_RANGE( ID_GIT_IGNORE_PATH, ID_GIT_KEEP_EXTENSION, PROJECT_TREE_PANE::onGitIgnore )
+    EVT_MENU( ID_GIT_EDIT_IGNORE_FILE, PROJECT_TREE_PANE::onGitEditIgnoreFile )
     EVT_MENU( ID_GIT_REMOVE_VCS, PROJECT_TREE_PANE::onGitRemoveVCS )
-    EVT_MENU( ID_GIT_ADD_TO_INDEX, PROJECT_TREE_PANE::onGitAddToIndex )
-    EVT_MENU( ID_GIT_REMOVE_FROM_INDEX, PROJECT_TREE_PANE::onGitRemoveFromIndex )
+
+    EVT_MENU( ID_MDW_SHOW_IN_WORKSPACE, PROJECT_TREE_PANE::onShowInWorkspace )
+    EVT_MENU_RANGE( ID_MDW_CLAIM_ACTION, ID_MDW_CLAIM_ACTION_LAST, PROJECT_TREE_PANE::onWorkspaceEditing )
 
     EVT_MENU( ID_JOBS_RUN, PROJECT_TREE_PANE::onRunSelectedJobsFile )
 
@@ -233,14 +333,15 @@ END_EVENT_TABLE()
 wxDECLARE_EVENT( UPDATE_ICONS, wxCommandEvent );
 
 PROJECT_TREE_PANE::PROJECT_TREE_PANE( KICAD_MANAGER_FRAME* parent ) :
-        wxSashLayoutWindow( parent, ID_LEFT_FRAME, wxDefaultPosition, wxDefaultSize, wxNO_BORDER | wxTAB_TRAVERSAL )
+        wxSashLayoutWindow( parent, ID_LEFT_FRAME, wxDefaultPosition, wxDefaultSize, wxNO_BORDER | wxTAB_TRAVERSAL ),
+        m_gitSync( std::make_unique<KIGIT_TRANSFER>() ),
+        m_branchQuery( std::make_unique<KIGIT_QUERY>() )
 {
     m_Parent = parent;
     m_TreeProject = nullptr;
     m_isRenaming = false;
     m_selectedItem = nullptr;
     m_watcherNeedReset = false;
-    m_gitLastError = GIT_ERROR_NONE;
     m_watcher = nullptr;
     m_gitIconsInitialized = false;
 
@@ -252,10 +353,10 @@ PROJECT_TREE_PANE::PROJECT_TREE_PANE( KICAD_MANAGER_FRAME* parent ) :
 
     m_gitSyncTimer.SetOwner( this );
     m_gitStatusTimer.SetOwner( this );
-    m_gitFeedbackTimer.SetOwner( this );
+    m_menuLocateWait.SetOwner( this );
+    Bind( wxEVT_TIMER, &PROJECT_TREE_PANE::onMenuLocateTimeout, this, m_menuLocateWait.GetId() );
     Bind( wxEVT_TIMER, wxTimerEventHandler( PROJECT_TREE_PANE::onGitSyncTimer ), this, m_gitSyncTimer.GetId() );
     Bind( wxEVT_TIMER, wxTimerEventHandler( PROJECT_TREE_PANE::onGitStatusTimer ), this, m_gitStatusTimer.GetId() );
-    Bind( wxEVT_TIMER, wxTimerEventHandler( PROJECT_TREE_PANE::onGitFeedbackTimer ), this, m_gitFeedbackTimer.GetId() );
     /*
      * Filtering is now inverted: the filters are actually used to _enable_ support
      * for a given file type.
@@ -271,6 +372,8 @@ PROJECT_TREE_PANE::PROJECT_TREE_PANE( KICAD_MANAGER_FRAME* parent ) :
 
 PROJECT_TREE_PANE::~PROJECT_TREE_PANE()
 {
+    m_branchQuery->Cancel();
+
     Unbind( wxEVT_FSWATCHER,
             wxFileSystemWatcherEventHandler( PROJECT_TREE_PANE::onFileSystemEvent ), this );
     Unbind( wxEVT_SYS_COLOUR_CHANGED,
@@ -278,15 +381,15 @@ PROJECT_TREE_PANE::~PROJECT_TREE_PANE()
 
     m_gitSyncTimer.Stop();
     m_gitStatusTimer.Stop();
-    m_gitFeedbackTimer.Stop();
+    m_menuLocateWait.Stop();
+    m_menuItemOp.Cancel();
+    Unbind( wxEVT_TIMER, &PROJECT_TREE_PANE::onMenuLocateTimeout, this, m_menuLocateWait.GetId() );
     Unbind( wxEVT_TIMER, wxTimerEventHandler( PROJECT_TREE_PANE::onGitSyncTimer ), this, m_gitSyncTimer.GetId() );
     Unbind( wxEVT_TIMER, wxTimerEventHandler( PROJECT_TREE_PANE::onGitStatusTimer ), this, m_gitStatusTimer.GetId() );
-    Unbind( wxEVT_TIMER, wxTimerEventHandler( PROJECT_TREE_PANE::onGitFeedbackTimer ), this,
-            m_gitFeedbackTimer.GetId() );
     shutdownFileWatcher();
 
-    if( m_gitSyncTask.valid() )
-        m_gitSyncTask.wait();
+    if( std::shared_ptr<KIGIT_COMMON> common = m_gitListenerSession.lock() )
+        common->RemoveRefreshListener( this );
 
     if( m_gitStatusIconTask.valid() )
         m_gitStatusIconTask.wait();
@@ -441,7 +544,26 @@ std::vector<wxString> getProjects( const wxDir& dir )
 }
 
 
+TREE_FILE_TYPE PROJECT_TREE_PANE::FileType( const wxString& aPath )
+{
+    wxRegEx reg;
 
+    for( int i = static_cast<int>( TREE_FILE_TYPE::LEGACY_PROJECT ); i < static_cast<int>( TREE_FILE_TYPE::MAX ); i++ )
+    {
+        wxString ext = GetFileExt( (TREE_FILE_TYPE) i );
+
+        if( ext == wxT( "" ) )
+            continue;
+
+        if( reg.Compile( wxString::FromAscii( "^.*\\." ) + ext + wxString::FromAscii( "$" ), wxRE_ICASE )
+            && reg.Matches( aPath ) )
+        {
+            return (TREE_FILE_TYPE) i;
+        }
+    }
+
+    return TREE_FILE_TYPE::UNKNOWN;
+}
 
 
 wxTreeItemId PROJECT_TREE_PANE::addItemToProjectTree( const wxString& aName,
@@ -453,6 +575,10 @@ wxTreeItemId PROJECT_TREE_PANE::addItemToProjectTree( const wxString& aName,
     wxFileName     fn( aName );
 
     if( KIPLATFORM::IO::IsFileHidden( aName ) )
+        return wxTreeItemId();
+
+    // Windows only hides .git when it carries the hidden attribute
+    if( fn.GetFullName().IsSameAs( wxS( ".git" ), false ) )
         return wxTreeItemId();
 
     if( wxDirExists( aName ) )
@@ -480,27 +606,13 @@ wxTreeItemId PROJECT_TREE_PANE::addItemToProjectTree( const wxString& aName,
         if( !addFile )
             return wxTreeItemId();
 
-        for( int i = static_cast<int>( TREE_FILE_TYPE::LEGACY_PROJECT );
-                i < static_cast<int>( TREE_FILE_TYPE::MAX ); i++ )
-        {
-            wxString ext = GetFileExt( (TREE_FILE_TYPE) i );
-
-            if( ext == wxT( "" ) )
-                continue;
-
-            if( reg.Compile( wxString::FromAscii( "^.*\\." ) + ext + wxString::FromAscii( "$" ), wxRE_ICASE )
-                    && reg.Matches( aName ) )
-            {
-                type = (TREE_FILE_TYPE) i;
-                break;
-            }
-        }
+        type = FileType( aName );
     }
 
     wxString   file = wxFileNameFromPath( aName );
     wxFileName currfile( file );
     wxFileName project( m_Parent->GetProjectFileName() );
-    bool       showAllSchematics = m_TreeProject->GetGitRepo() != nullptr;
+    bool       showAllSchematics = gitRepo() != nullptr;
 
     // Ignore legacy projects with the same name as the current project
     if( ( type == TREE_FILE_TYPE::LEGACY_PROJECT )
@@ -607,6 +719,9 @@ wxTreeItemId PROJECT_TREE_PANE::addItemToProjectTree( const wxString& aName,
     m_TreeProject->SetItemData( newItemId, data );
     data->SetState( 0 );
 
+    // No status pass has painted the row, and an unchanged pass would leave it alone
+    m_gitIconsInitialized = false;
+
     // Mark root files (files which have the same aName as the project)
     wxString fileName = currfile.GetName().Lower();
     wxString projName = project.GetName().Lower();
@@ -667,11 +782,9 @@ void PROJECT_TREE_PANE::ReCreateTreePrj()
     m_gitStatusTimer.Stop();
     m_gitSyncTimer.Stop();
 
-    if( m_TreeProject && m_TreeProject->GetGitRepo() )
-        m_TreeProject->GitCommon()->SetCancelled( true );
-
     m_gitTreeCache.clear();
     m_gitStatusIcons.clear();
+    m_gitLastStatus.clear();
 
     wxString pro_dir = m_Parent->GetProjectFileName();
 
@@ -683,9 +796,13 @@ void PROJECT_TREE_PANE::ReCreateTreePrj()
     if( !pro_dir )  // This is empty from PROJECT_TREE_PANE constructor
         return;
 
-    if( m_TreeProject->GetGitRepo() )
+    // Releasing here would cancel a push or pull running from an editor panel on every tree
+    // refresh, and a project switch already disposes of the session.
+    if( gitRepo() )
     {
-        releaseGitRepo();
+        if( !Pgm().GetCommonSettings()->m_Git.enableGit )
+            releaseGitRepo();
+
         m_gitIconsInitialized = false;
     }
 
@@ -703,31 +820,10 @@ void PROJECT_TREE_PANE::ReCreateTreePrj()
 
     bool prjOpened = fn.FileExists();
 
-    // Bind the git repository to the project tree (if it exists and not disabled for this project)
-    if( Pgm().GetCommonSettings()->m_Git.enableGit
-        && !Prj().GetLocalSettings().m_GitIntegrationDisabled )
+    if( Pgm().GetCommonSettings()->m_Git.enableGit )
     {
-        m_TreeProject->SetGitRepo( KIGIT::PROJECT_GIT_UTILS::GetRepositoryForFile( fn.GetPath().c_str() ) );
-
-        if( m_TreeProject->GetGitRepo() )
-        {
-            // Reset the cancel flag so git operations work after project switches.
-            // EmptyTreePrj() sets this to true during shutdown.
-            m_TreeProject->GitCommon()->SetCancelled( false );
-
-            const char* canonicalWorkDir = git_repository_workdir( m_TreeProject->GetGitRepo() );
-
-            if( canonicalWorkDir )
-            {
-                wxString symlinkWorkDir = KIGIT::PROJECT_GIT_UTILS::ComputeSymlinkPreservingWorkDir(
-                        fn.GetPath(), wxString::FromUTF8( canonicalWorkDir ) );
-                m_TreeProject->GitCommon()->SetProjectDir( symlinkWorkDir );
-            }
-
-            m_TreeProject->GitCommon()->SetUsername( Prj().GetLocalSettings().m_GitRepoUsername );
-            m_TreeProject->GitCommon()->SetSSHKey( Prj().GetLocalSettings().m_GitSSHKey );
-            m_TreeProject->GitCommon()->UpdateCurrentBranchInfo();
-        }
+        Prj().AttachGitRepository();
+        syncGitListener();
     }
 
     // We may have opened a legacy project, in which case GetProjectFileName will return the
@@ -799,16 +895,6 @@ void PROJECT_TREE_PANE::ReCreateTreePrj()
 }
 
 
-bool PROJECT_TREE_PANE::hasChangedFiles()
-{
-    if( !m_TreeProject->GetGitRepo() )
-        return false;
-
-    GIT_STATUS_HANDLER statusHandler( m_TreeProject->GitCommon() );
-    return statusHandler.HasChangedFiles();
-}
-
-
 void PROJECT_TREE_PANE::onRight( wxTreeEvent& Event )
 {
     wxTreeItemId curr_item = Event.GetItem();
@@ -816,8 +902,74 @@ void PROJECT_TREE_PANE::onRight( wxTreeEvent& Event )
     // Ensure item is selected (Under Windows right click does not select the item)
     m_TreeProject->SelectItem( curr_item );
 
+    // The tree control still uses the clicked item after this returns, so a menu command
+    // that closes the project must not run inside the click.
+    CallAfter(
+            [this]
+            {
+                resolveContextMenu();
+            } );
+}
+
+
+void PROJECT_TREE_PANE::resolveContextMenu()
+{
     std::vector<PROJECT_TREE_ITEM*> selection = GetSelectedData();
-    KIGIT_COMMON* git = m_TreeProject->GitCommon();
+
+    ++m_menuGeneration;
+    m_menuLocateWait.Stop();
+    m_menuItemOp.Cancel();
+    m_menuItem = MDW_ITEM_REF();
+    m_menuClaimActions.clear();
+    m_menuItemPath = selection.size() == 1 ? selection[0]->GetFileName() : wxString();
+
+    if( m_menuItemPath.IsEmpty() || !MDW_CLIENT::Get().ProjectSource() )
+    {
+        showContextMenu();
+        return;
+    }
+
+    m_menuItemOp = MDW_CLIENT::Get().ItemRef( Prj(), m_menuItemPath,
+                                              [this]( const MDW_RESULT& aResult, const MDW_ITEM_REF& aItem )
+                                              {
+                                                  if( aResult.IsOk() )
+                                                      m_menuItem = aItem;
+
+                                                  openResolvedMenu();
+                                              } );
+
+    m_menuLocateWait.StartOnce( MDW_MENU_LOCATE_WAIT_MS );
+}
+
+
+void PROJECT_TREE_PANE::openResolvedMenu()
+{
+    m_menuLocateWait.Stop();
+
+    // The menu's event loop must not run inside the completion, and a later right-click may own the state by then
+    CallAfter(
+            [this, generation = m_menuGeneration]
+            {
+                if( generation == m_menuGeneration )
+                    showContextMenu();
+            } );
+}
+
+
+void PROJECT_TREE_PANE::onMenuLocateTimeout( wxTimerEvent& aEvent )
+{
+    // An answer that beat a tick already queued has opened the menu
+    if( m_menuItemOp.IsDone() )
+        return;
+
+    m_menuItemOp.Cancel();
+    showContextMenu();
+}
+
+
+void PROJECT_TREE_PANE::showContextMenu()
+{
+    std::vector<PROJECT_TREE_ITEM*> selection = GetSelectedData();
 
     bool can_switch_to_project = true;
     bool can_create_new_directory = true;
@@ -827,25 +979,22 @@ void PROJECT_TREE_PANE::onRight( wxTreeEvent& Event )
     bool can_delete = true;
     bool run_jobs = false;
 
-    bool vcs_has_repo    = m_TreeProject->GetGitRepo() != nullptr;
-    bool vcs_can_commit  = hasChangedFiles();
-    bool vcs_can_init    = !vcs_has_repo;
-    bool vcs_can_set_remote = vcs_has_repo;
-    bool vcs_can_amend = vcs_has_repo && git_repository_head_unborn( m_TreeProject->GetGitRepo() ) == 0;
     bool gitIntegrationDisabled = Prj().GetLocalSettings().m_GitIntegrationDisabled;
+    bool vcs_enabled = !gitIntegrationDisabled;
+    bool vcs_has_repo = gitRepo() != nullptr;
+    bool vcs_can_init = vcs_enabled && !vcs_has_repo;
+    bool vcs_can_set_remote = vcs_enabled && vcs_has_repo;
     // Disable/Enable is a per-project preference toggle, so it's available whenever we
     // detected a repository for this project or integration is currently disabled.
     bool vcs_can_remove = vcs_has_repo || gitIntegrationDisabled;
-    bool vcs_can_fetch   = vcs_has_repo && git->HasPushAndPullRemote();
-    bool vcs_can_push    = vcs_can_fetch && git->HasLocalCommits();
-    bool vcs_can_pull    = vcs_can_fetch;
-    bool vcs_can_switch  = vcs_has_repo;
-    bool vcs_menu        = Pgm().GetCommonSettings()->m_Git.enableGit;
-
+    bool vcs_can_switch = vcs_enabled && vcs_has_repo;
+    bool vcs_can_show_history = vcs_enabled && vcs_has_repo;
     // Check if the libgit2 library is available via backend
     bool libgit_init = GetGitBackend() && GetGitBackend()->IsLibraryAvailable();
 
-    vcs_menu &= libgit_init;
+    // A design workspace reached without git still lives under Version Control
+    bool git_actions = Pgm().GetCommonSettings()->m_Git.enableGit && libgit_init;
+    bool vcs_menu = git_actions || Pgm().MdwFrameworkOrNull();
 
     if( selection.size() == 0 )
         return;
@@ -928,14 +1077,14 @@ void PROJECT_TREE_PANE::onRight( wxTreeEvent& Event )
     {
         KIUI::AddMenuItem( &popup_menu, ID_PROJECT_SWITCH_TO_OTHER, _( "Switch to this Project" ),
                            _( "Close all editors, and switch to the selected project" ),
-                           KiBitmap( BITMAPS::open_project ) );
+                           KiBitmapBundle( BITMAPS::open_project ) );
         popup_menu.AppendSeparator();
     }
 
     if( can_create_new_directory )
     {
         KIUI::AddMenuItem( &popup_menu, ID_PROJECT_NEWDIR, _( "New Directory..." ),
-                           _( "Create a New Directory" ), KiBitmap( BITMAPS::directory ) );
+                           _( "Create a New Directory" ), KiBitmapBundle( BITMAPS::directory ) );
     }
 
     if( can_open_this_directory )
@@ -962,7 +1111,7 @@ void PROJECT_TREE_PANE::onRight( wxTreeEvent& Event )
         }
 
         KIUI::AddMenuItem( &popup_menu, ID_PROJECT_OPEN_DIR, text, help_text,
-                           KiBitmap( BITMAPS::directory_browser ) );
+                           KiBitmapBundle( BITMAPS::directory_browser ) );
     }
 
     if( can_edit )
@@ -973,13 +1122,13 @@ void PROJECT_TREE_PANE::onRight( wxTreeEvent& Event )
             help_text = _( "Open files in a Text Editor" );
 
         KIUI::AddMenuItem( &popup_menu, ID_PROJECT_TXTEDIT, _( "Edit in a Text Editor" ), help_text,
-                           KiBitmap( BITMAPS::editor ) );
+                           KiBitmapBundle( BITMAPS::editor ) );
     }
 
     if( run_jobs && selection.size() == 1 )
     {
         KIUI::AddMenuItem( &popup_menu, ID_JOBS_RUN, _( "Run Jobs" ), help_text,
-                           KiBitmap( BITMAPS::exchange ) );
+                           KiBitmapBundle( BITMAPS::exchange ) );
     }
 
     if( can_rename )
@@ -996,7 +1145,7 @@ void PROJECT_TREE_PANE::onRight( wxTreeEvent& Event )
         }
 
         KIUI::AddMenuItem( &popup_menu, ID_PROJECT_RENAME, text, help_text,
-                           KiBitmap( BITMAPS::right ) );
+                           KiBitmapBundle( BITMAPS::right ) );
     }
 
     if( can_delete )
@@ -1017,98 +1166,161 @@ void PROJECT_TREE_PANE::onRight( wxTreeEvent& Event )
 
 #ifdef __WINDOWS__
         KIUI::AddMenuItem( &popup_menu, ID_PROJECT_DELETE, _( "Delete" ), help_text,
-                           KiBitmap( BITMAPS::trash ) );
+                           KiBitmapBundle( BITMAPS::trash ) );
 #else
         KIUI::AddMenuItem( &popup_menu, ID_PROJECT_DELETE, _( "Move to Trash" ), help_text,
-                           KiBitmap( BITMAPS::trash ) );
+                           KiBitmapBundle( BITMAPS::trash ) );
 #endif
     }
 
     if( vcs_menu )
     {
+        // Setting up the repository, its history, its branch and whether git is used at all
+        // apply to the whole project, so they are offered on the project file and nowhere else.
+        // Ignore and the workspace entries act on the item clicked.
+        const bool repoWide =
+                selection.size() == 1 && selection[0] && selection[0]->GetId() == m_TreeProject->GetRootItem();
         wxMenu*     vcs_submenu = new wxMenu();
-        wxMenu*     branch_submenu = new wxMenu();
         wxMenuItem* vcs_menuitem = nullptr;
 
-        vcs_menuitem = vcs_submenu->Append( ID_GIT_INITIALIZE_PROJECT,
-                                            _( "Add Project to Version Control..." ),
-                                            _( "Initialize a new repository" ) );
-        vcs_menuitem->Enable( vcs_can_init );
+        m_gitMenuBranches.clear();
 
-        vcs_menuitem = vcs_submenu->Append( ID_GIT_REMOTE_SETTINGS, _( "Configure Default Remote..." ),
-                                            _( "Set or change the default remote URL and credentials" ) );
-        vcs_menuitem->Enable( vcs_can_set_remote );
-
-        vcs_menuitem = vcs_submenu->Append( ID_GIT_COMMIT_PROJECT, _( "Commit Project..." ),
-                                            _( "Commit changes to the local repository" ) );
-        vcs_menuitem->Enable( vcs_can_commit );
-
-        vcs_menuitem = vcs_submenu->Append( ID_GIT_AMEND_COMMIT, _( "Amend Last Commit..." ),
-                                            _( "Rewrite the most recent commit on the current branch" ) );
-        vcs_menuitem->Enable( vcs_can_amend );
-
-        wxString pushLabel = _( "Push" );
-        wxString pullLabel = _( "Pull" );
-
-        if( !m_gitCurrentUpstream.empty() && !m_gitCurrentBranchName.empty() )
+        if( git_actions && repoWide )
         {
-            pushLabel = wxString::Format( _( "Push %s to %s" ), m_gitCurrentBranchName, m_gitCurrentUpstream );
-            pullLabel = wxString::Format( _( "Pull from %s" ), m_gitCurrentUpstream );
-        }
+            vcs_menuitem = vcs_submenu->Append( ID_GIT_INITIALIZE_PROJECT, _( "Add Project to Version Control..." ),
+                                                _( "Initialize a new repository" ) );
+            vcs_menuitem->Enable( vcs_can_init );
 
-        vcs_menuitem =
-                vcs_submenu->Append( ID_GIT_PUSH, pushLabel, _( "Push committed local changes to remote repository" ) );
-        vcs_menuitem->Enable( vcs_can_push );
+            vcs_menuitem = vcs_submenu->Append( ID_GIT_REMOTE_SETTINGS, _( "Configure Default Remote..." ),
+                                                _( "Set or change the default remote URL and credentials" ) );
+            vcs_menuitem->Enable( vcs_can_set_remote );
 
-        vcs_menuitem =
-                vcs_submenu->Append( ID_GIT_PULL, pullLabel, _( "Pull changes from remote repository into local" ) );
-        vcs_menuitem->Enable( vcs_can_pull );
+            // Committing, pushing and pulling are done from the docked Version Control panel, so
+            // the version-control submenu keeps only repository setup, history and branch operations
+            vcs_submenu->AppendSeparator();
 
-        vcs_submenu->AppendSeparator();
+            vcs_menuitem = vcs_submenu->Append( ID_GIT_HISTORY, _( "Version History..." ),
+                                                _( "Show the commits made to this project" ) );
+            vcs_menuitem->Enable( vcs_can_show_history );
 
-        vcs_menuitem = vcs_submenu->Append( ID_GIT_COMMIT_FILE, _( "Commit File..." ),
-                                            _( "Commit changes to the local repository" ) );
-        vcs_menuitem->Enable( vcs_can_commit );
+            // Reading the branch list walks the repository. On contention the submenu is built
+            // without the shortcuts rather than reading it concurrently
+            std::shared_ptr<KIGIT_COMMON>  common = gitCommon();
+            std::vector<KIGIT_BRANCH_INFO> branches;
 
-        vcs_submenu->AppendSeparator();
+            m_gitMenuSession = common;
 
-        // vcs_menuitem = vcs_submenu->Append( ID_GIT_COMPARE, _( "Diff" ),
-        //                              _( "Show changes between the repository and working tree" ) );
-        // vcs_menuitem->Enable( vcs_can_diff );
+            {
+                KIGIT::ACTION_LOCK branchLock = common->TryLockActionLocal();
 
-        std::vector<wxString> branchNames = m_TreeProject->GitCommon()->GetBranchNames();
+                if( branchLock.owns_lock() )
+                    branches = common->GetBranches();
+            }
 
-        // Skip the first one (that is the current branch)
-        for( size_t ii = 1; ii < branchNames.size() && ii < 6; ++ii )
-        {
-            wxString msg = _( "Switch to branch " ) + branchNames[ii];
-            vcs_menuitem = branch_submenu->Append( ID_GIT_SWITCH_BRANCH + ii, branchNames[ii], msg );
+            KIGIT::SortBranchesForDisplay( branches );
+
+            for( const KIGIT_BRANCH_INFO& branch : branches )
+            {
+                if( branch.isRemote || branch.isCurrent )
+                    continue;
+
+                m_gitMenuBranches.push_back( branch.name );
+
+                if( m_gitMenuBranches.size() == 5 )
+                    break;
+            }
+
+            wxMenu* branch_submenu = new wxMenu();
+
+            for( size_t ii = 0; ii < m_gitMenuBranches.size(); ++ii )
+            {
+                wxString msg = _( "Switch to branch " ) + m_gitMenuBranches[ii];
+                vcs_menuitem = branch_submenu->Append( ID_GIT_SWITCH_QUICK1 + ii, m_gitMenuBranches[ii], msg );
+                vcs_menuitem->Enable( vcs_can_switch );
+            }
+
+            vcs_menuitem = branch_submenu->Append( ID_GIT_SWITCH_BRANCH, _( "Other..." ),
+                                                   _( "Switch to a different branch" ) );
+            vcs_menuitem->Enable( vcs_can_switch );
+
+            vcs_menuitem = vcs_submenu->Append( ID_GIT_SWITCH_BRANCH, _( "Switch to Branch" ), branch_submenu );
             vcs_menuitem->Enable( vcs_can_switch );
         }
 
-        vcs_menuitem = branch_submenu->Append( ID_GIT_SWITCH_BRANCH, _( "Other..." ),
-                                     _( "Switch to a different branch" ) );
-        vcs_menuitem->Enable( vcs_can_switch );
-
-        vcs_submenu->Append( ID_GIT_SWITCH_BRANCH, _( "Switch to Branch" ), branch_submenu );
-
-        vcs_submenu->AppendSeparator();
-
-        if( gitIntegrationDisabled )
+        if( git_actions )
         {
-            vcs_menuitem = vcs_submenu->Append( ID_GIT_REMOVE_VCS, _( "Enable Git Integration" ),
-                                 _( "Re-enable Git integration for this project" ) );
+            bool    ignore_usable = false;
+            wxMenu* ignore_submenu = buildIgnoreSubmenu( selection, ignore_usable );
+
+            vcs_menuitem = vcs_submenu->AppendSubMenu( ignore_submenu, _( "Ignore" ) );
+            vcs_menuitem->Enable( ignore_usable );
+        }
+
+        // Not managed, unknown and not answered in time all leave the id empty and hide the item's entries
+        wxString itemId;
+
+        if( selection.size() == 1 && selection[0]->GetFileName() == m_menuItemPath )
+            itemId = m_menuItem.item_id;
+
+        std::shared_ptr<MDW_SOURCE> claimSource = itemId.IsEmpty() ? nullptr : menuItemSource();
+
+        if( claimSource && claimSource->Has( MDW_CAPABILITY_GROUP::LOCKING ) )
+            m_menuClaimActions = MdwClaimActions( claimSource->Claim( m_menuItem ) );
+
+        const bool showEditing = !m_menuClaimActions.empty();
+
+        if( showEditing )
+        {
+            if( vcs_submenu->GetMenuItemCount() > 0 )
+                vcs_submenu->AppendSeparator();
+
+            for( size_t ii = 0; ii < m_menuClaimActions.size(); ++ii )
+            {
+                vcs_menuitem = vcs_submenu->Append( ID_MDW_CLAIM_ACTION + static_cast<int>( ii ),
+                                                    m_menuClaimActions[ii].label );
+                vcs_menuitem->Enable( m_menuClaimActions[ii].enabled );
+            }
+        }
+
+        if( MDW_CLIENT::Get().ProjectSource() )
+        {
+            if( !itemId.IsEmpty() )
+            {
+                if( !showEditing && vcs_submenu->GetMenuItemCount() > 0 )
+                    vcs_submenu->AppendSeparator();
+
+                vcs_submenu->Append( ID_MDW_SHOW_IN_WORKSPACE, _( "Show in Design Workspace..." ),
+                                     _( "Show the file's versions and who is editing it" ) );
+            }
+        }
+
+        if( git_actions && repoWide )
+        {
+            vcs_submenu->AppendSeparator();
+
+            if( gitIntegrationDisabled )
+            {
+                vcs_menuitem = vcs_submenu->Append( ID_GIT_REMOVE_VCS, _( "Enable Git Integration" ),
+                                                    _( "Re-enable Git integration for this project" ) );
+            }
+            else
+            {
+                vcs_menuitem = vcs_submenu->Append( ID_GIT_REMOVE_VCS, _( "Disable Git Integration" ),
+                                                    _( "Disable Git integration for this project" ) );
+            }
+
+            vcs_menuitem->Enable( vcs_can_remove );
+        }
+
+        if( vcs_submenu->GetMenuItemCount() == 0 )
+        {
+            delete vcs_submenu;
         }
         else
         {
-            vcs_menuitem = vcs_submenu->Append( ID_GIT_REMOVE_VCS, _( "Disable Git Integration" ),
-                                 _( "Disable Git integration for this project" ) );
+            popup_menu.AppendSeparator();
+            popup_menu.AppendSubMenu( vcs_submenu, _( "Version Control" ) );
         }
-
-        vcs_menuitem->Enable( vcs_can_remove );
-
-        popup_menu.AppendSeparator();
-        popup_menu.AppendSubMenu( vcs_submenu, _( "Version Control" ) );
     }
 
     if( popup_menu.GetMenuItemCount() > 0 )
@@ -1116,7 +1328,7 @@ void PROJECT_TREE_PANE::onRight( wxTreeEvent& Event )
 }
 
 
-void PROJECT_TREE_PANE::onOpenSelectedFileWithTextEditor( wxCommandEvent& event )
+void PROJECT_TREE_PANE::openInTextEditor( const std::vector<wxString>& aFileNames )
 {
     wxString editorname = Pgm().GetTextEditor();
 
@@ -1126,17 +1338,22 @@ void PROJECT_TREE_PANE::onOpenSelectedFileWithTextEditor( wxCommandEvent& event 
         return;
     }
 
-    std::vector<PROJECT_TREE_ITEM*> tree_data = GetSelectedData();
-
-    for( PROJECT_TREE_ITEM* item_data : tree_data )
+    for( const wxString& fullFileName : aFileNames )
     {
-        wxString fullFileName = item_data->GetFileName();
-
         if( !fullFileName.IsEmpty() )
-        {
             ExecuteFile( editorname, fullFileName.wc_str(), nullptr, false );
-        }
     }
+}
+
+
+void PROJECT_TREE_PANE::onOpenSelectedFileWithTextEditor( wxCommandEvent& event )
+{
+    std::vector<wxString> fileNames;
+
+    for( PROJECT_TREE_ITEM* item_data : GetSelectedData() )
+        fileNames.push_back( item_data->GetFileName() );
+
+    openInTextEditor( fileNames );
 }
 
 
@@ -1240,9 +1457,7 @@ void PROJECT_TREE_PANE::onExpand( wxTreeEvent& Event )
     wxTreeItemIdValue   cookie;
     wxTreeItemId        kid = m_TreeProject->GetFirstChild( itemId, cookie );
 
-#ifndef __WINDOWS__
     bool subdir_populated = false;
-#endif
 
     for( ; kid.IsOk(); kid = m_TreeProject->GetNextChild( itemId, cookie ) )
     {
@@ -1273,20 +1488,22 @@ void PROJECT_TREE_PANE::onExpand( wxTreeEvent& Event )
             }
 
             itemData->SetPopulated( true );       // set state to populated
-
-#ifndef __WINDOWS__
             subdir_populated = true;
-#endif
         }
 
         // Sort filenames by alphabetic order
         m_TreeProject->SortChildren( kid );
     }
 
-#ifndef __WINDOWS__
     if( subdir_populated )
+    {
+#ifndef __WINDOWS__
         m_watcherNeedReset = true;
 #endif
+
+        // Nothing else asks for a status pass when a folder is first expanded
+        m_gitStatusTimer.Start( 500, wxTIMER_ONE_SHOT );
+    }
 }
 
 
@@ -1520,13 +1737,13 @@ void PROJECT_TREE_PANE::FileWatcherReset()
         // avoid spawning a filewatcher. Unfortunately this punishes corporate environments with
         // Windows Server shares :/
         m_Parent->m_FileWatcherInfo = _( "Network path: not monitoring folder changes" );
-        m_Parent->SetStatusText( m_Parent->m_FileWatcherInfo, 1 );
+        m_Parent->SetStatusText( m_Parent->m_FileWatcherInfo, 2 );
         return;
     }
     else
     {
         m_Parent->m_FileWatcherInfo = _( "Local path: monitoring folder changes" );
-        m_Parent->SetStatusText( m_Parent->m_FileWatcherInfo, 1 );
+        m_Parent->SetStatusText( m_Parent->m_FileWatcherInfo, 2 );
     }
 #endif
 
@@ -1693,30 +1910,44 @@ void PROJECT_TREE_PANE::FileWatcherReset()
 
 void PROJECT_TREE_PANE::EmptyTreePrj()
 {
+    m_branchQuery->Cancel();
+    m_gitMenuBranches.clear();
+    m_gitMenuIgnoreTargets.clear();
+    m_gitMenuSession.reset();
+    KIGIT::ClearSyncWarnings( m_Parent );
+
     // Make sure we don't try to inspect the tree after we've deleted its items.
     shutdownFileWatcher();
 
     m_TreeProject->DeleteAllItems();
+}
 
-    if( m_TreeProject->GetGitRepo() )
+
+void PROJECT_TREE_PANE::WaitForGitOperations()
+{
+    m_branchQuery->Cancel();
+    m_gitSync->Cancel();
+
+    if( gitRepo() )
     {
-        KIGIT_COMMON* common = m_TreeProject->GitCommon();
-        common->SetCancelled( true );
+        std::shared_ptr<KIGIT_COMMON> common = gitCommon();
+        common->SetShuttingDown( true );
 
-        std::unique_lock<std::mutex> lock( common->m_gitActionMutex, std::try_to_lock );
+        // Freeing the repository waits only for this process, never for another one's git action
+        KIGIT::ACTION_LOCK lock = common->TryLockActionLocal();
 
         constexpr auto kGraceMs = std::chrono::seconds( 2 );
         auto           graceEnd = std::chrono::steady_clock::now() + kGraceMs;
 
         while( !lock.owns_lock() && std::chrono::steady_clock::now() < graceEnd )
         {
-            if( lock.try_lock() )
-                break;
             std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) );
+            lock = common->TryLockActionLocal();
         }
 
         constexpr auto kCheckInterval = std::chrono::seconds( 30 );
-        bool           userAbandoned  = false;
+        // Nobody to ask while an agent works: the grace above is all the wait there is
+        bool           userAbandoned  = !lock.owns_lock() && KICAD_OPENAPI_SERVICE::NoModalUi();
 
         while( !lock.owns_lock() && !userAbandoned )
         {
@@ -1728,7 +1959,7 @@ void PROJECT_TREE_PANE::EmptyTreePrj()
                                            100, this,
                                            wxPD_APP_MODAL | wxPD_SMOOTH );
 
-                while( !lock.try_lock()
+                while( !( lock = common->TryLockActionLocal() ).owns_lock()
                        && std::chrono::steady_clock::now() < intervalEnd )
                 {
                     progress.Pulse();
@@ -1753,49 +1984,16 @@ void PROJECT_TREE_PANE::EmptyTreePrj()
 
         if( userAbandoned )
         {
-            git_repository*               orphan    = m_TreeProject->GetGitRepo();
-            std::shared_ptr<KIGIT_COMMON> oldCommon = m_TreeProject->TakeGitCommon();
-            m_TreeProject->SetGitRepo( nullptr );
-
-            // Register the cleanup thread with the orphan registry so the
-            // shutdown path can wait for it before tearing down libgit2.
-            // Cancellation has already been requested via SetCancelled() above,
-            // and progress_cb/transfer_progress_cb honour it so long-running
-            // fetches will exit with GIT_EUSER as soon as they hit a callback.
-
-            GIT_BACKEND* backend = GetGitBackend();
-            wxString     projectDir = oldCommon ? oldCommon->GetProjectDir() : wxString();
-
-            auto cleanup = [orphan, old = std::move( oldCommon )]() mutable
-                           {
-                               std::lock_guard<std::mutex> g( old->m_gitActionMutex );
-                               git_repository_free( orphan );
-                           };
-
-            bool registered = false;
-
-            if( backend )
-            {
-                std::string label = "abandon close " + projectDir.ToStdString();
-                registered = backend->OrphanRegistry().Register( label, std::move( cleanup ) );
-            }
-
-            if( !registered )
-            {
-                // Either no backend is available, or the registry has already
-                // entered shutdown.  Fall back to freeing synchronously so the
-                // repository handle is not leaked; this blocks on the git
-                // action mutex but is safe because libgit2 shutdown is gated
-                // on the same registry.
-
-                cleanup();
-            }
+            // Cancellation was requested above, so a running fetch exits at its next
+            // callback. The release defers the actual free to the orphan registry.
+            common.reset();
+            Prj().ReleaseGitCommon();
         }
         else
         {
-            git_repository* repo = m_TreeProject->GetGitRepo();
+            git_repository* repo = common->GetRepo();
             KIGIT::PROJECT_GIT_UTILS::RemoveVCS( repo );
-            m_TreeProject->SetGitRepo( nullptr );
+            common->SetRepo( nullptr );
         }
     }
 }
@@ -1803,58 +2001,58 @@ void PROJECT_TREE_PANE::EmptyTreePrj()
 
 void PROJECT_TREE_PANE::releaseGitRepo()
 {
-    git_repository* repo = m_TreeProject ? m_TreeProject->GetGitRepo() : nullptr;
+    m_branchQuery->Cancel();
+    m_gitMenuBranches.clear();
+    m_gitMenuIgnoreTargets.clear();
+    m_gitMenuSession.reset();
+    Prj().ReleaseGitCommon();
+}
 
-    if( !repo )
+
+std::shared_ptr<KIGIT_COMMON> PROJECT_TREE_PANE::gitCommon() const
+{
+    return Prj().GetGitCommon();
+}
+
+
+void PROJECT_TREE_PANE::syncGitListener()
+{
+    std::shared_ptr<KIGIT_COMMON> common = gitCommon();
+
+    if( m_gitListenerSession.lock() == common )
         return;
 
-    KIGIT_COMMON* common = m_TreeProject->GitCommon();
-    common->SetCancelled( true );
+    // A read stuck behind an abandoned fetch would queue this session's reads behind it forever
+    m_branchQuery = std::make_unique<KIGIT_QUERY>();
+    m_gitMenuBranches.clear();
+    m_gitMenuIgnoreTargets.clear();
+    m_gitMenuSession.reset();
+    KIGIT::ClearSyncWarnings( m_Parent );
 
-    std::unique_lock<std::mutex> gitLock( common->m_gitActionMutex, std::try_to_lock );
+    if( std::shared_ptr<KIGIT_COMMON> previous = m_gitListenerSession.lock() )
+        previous->RemoveRefreshListener( this );
 
-    if( gitLock.owns_lock() )
-    {
-        m_TreeProject->SetGitRepo( nullptr );
-        git_repository_free( repo );
-        return;
-    }
+    // The status timer coalesces several notifications into one pass, and reads the repository
+    // locally without fetching.
+    common->AddRefreshListener( this,
+                                [this]()
+                                {
+                                    if( m_TreeProject )
+                                        m_gitStatusTimer.Start( 500, wxTIMER_ONE_SHOT );
+                                } );
 
-    // A background fetch or status update still holds the git action mutex, so freeing the
-    // repository here would pull it out from under a running libgit2 call.  Hand the handle
-    // and its KIGIT_COMMON to the orphan registry, which frees it once the mutex is released.
-    // Any worker pinning the common keeps it alive until it drops its own shared handle.
-    std::shared_ptr<KIGIT_COMMON> oldCommon = m_TreeProject->TakeGitCommon();
+    m_gitListenerSession = common;
+}
 
-    GIT_BACKEND* backend = GetGitBackend();
-    wxString     projectDir = oldCommon ? oldCommon->GetProjectDir() : wxString();
 
-    auto cleanup = [repo, old = std::move( oldCommon )]() mutable
-                   {
-                       std::lock_guard<std::mutex> g( old->m_gitActionMutex );
-                       git_repository_free( repo );
-                   };
-
-    bool registered = false;
-
-    if( backend )
-    {
-        std::string label = "release repo " + projectDir.ToStdString();
-        registered = backend->OrphanRegistry().Register( label, std::move( cleanup ) );
-    }
-
-    if( !registered )
-    {
-        // The registry is unavailable or shutting down, so block on the mutex here rather
-        // than leak the handle.
-        cleanup();
-    }
+git_repository* PROJECT_TREE_PANE::gitRepo() const
+{
+    return gitCommon()->GetRepo();
 }
 
 
 void PROJECT_TREE_PANE::onThemeChanged( wxSysColourChangedEvent &aEvent )
 {
-    GetBitmapStore()->ThemeChanged();
     m_TreeProject->LoadIcons();
     m_TreeProject->Refresh();
 
@@ -1882,31 +2080,46 @@ void KICAD_MANAGER_FRAME::OnChangeWatchedPaths( wxCommandEvent& aEvent )
 
 
 // Prompts for git credentials after an auth failure. Returns false if cancelled.
-static bool promptForGitCredentials( wxWindow* aParent, KIGIT_COMMON* aCommon )
+static bool promptForGitCredentials( wxWindow* aParent, KIGIT_COMMON* aCommon, const wxString& aExplanation )
 {
-    DIALOG_GIT_CREDENTIALS dlg( aParent, aCommon->GetRemote(), aCommon->GetConnType(), aCommon->GetUsername(),
-                                wxEmptyString );
+    return KIGIT::PromptForCredentials( aParent, aCommon, &Prj(), aExplanation ) == KIGIT::PROMPT_ANSWER::ACCEPTED;
+}
 
-    if( dlg.ShowModal() != wxID_OK )
-        return false;
 
-    aCommon->SetUsername( dlg.GetUsername() );
-    aCommon->SetPassword( dlg.GetPassword() );
+// Persist a remote configuration the user accepted, to the secret store and the project
+// local settings. Runs only after the remote itself was set up successfully.
+static void saveAcceptedRemoteSettings( PROJECT& aProject, KIGIT_COMMON& aCommon, const RemoteConfig& aConfig )
+{
+    // Only once a server accepts the password, so a typo never reaches the keychain
+    aCommon.SaveWhenAccepted(
+            []( const wxString& aUrl, const wxString& aUsername, const wxString& aPassword )
+            {
+                KIGIT::SaveCredentialAsync( aUrl, aUsername, aPassword );
+            } );
+    aProject.GetLocalSettings().m_GitRepoUsername = aConfig.username;
+    aProject.GetLocalSettings().m_GitSSHKey = aConfig.sshKey;
 
-    if( dlg.GetConnType() == KIGIT_COMMON::GIT_CONN_TYPE::GIT_CONN_SSH && !dlg.GetSSHKey().IsEmpty() )
+    // The login entered with this remote is for its server, so a workspace session sends it nowhere else
+    const wxString endpoint = KIGIT::RemoteEndpoint( aConfig.url );
+
+    if( endpoint != aProject.GetLocalSettings().m_WorkspaceLoginEndpoint )
     {
-        aCommon->SetSSHKey( dlg.GetSSHKey() );
+        aProject.GetLocalSettings().m_WorkspaceLoginEndpoint = endpoint;
+
+        const std::optional<MDW_BACKEND_CHOICE> backend =
+                MDW_SETUP::Backend( aProject.GetProjectFile().WorkspaceBinding().backend_id );
+
+        // An open session on the repository keeps the server its Hello named until it reopens
+        if( backend && backend->binds_project_repository )
+            MDW_SETUP::CloseProjectSession( aProject.GetProjectFullName(), false );
     }
 
-    if( dlg.SaveCredentials() )
-    {
-        KIPLATFORM::SECRETS::StoreSecret( aCommon->GetRemote(), aCommon->GetUsername(), dlg.GetPassword() );
-    }
-
-    aCommon->ClearAuthFailure();
-    aCommon->TestedTypes() = 0;
-    aCommon->ResetNextKey();
-    return true;
+    if( aConfig.connType == KIGIT_COMMON::GIT_CONN_TYPE::GIT_CONN_SSH )
+        aProject.GetLocalSettings().m_GitRepoType = "ssh";
+    else if( aConfig.connType == KIGIT_COMMON::GIT_CONN_TYPE::GIT_CONN_HTTPS )
+        aProject.GetLocalSettings().m_GitRepoType = "https";
+    else
+        aProject.GetLocalSettings().m_GitRepoType = "local";
 }
 
 
@@ -1922,7 +2135,7 @@ void PROJECT_TREE_PANE::onGitInitializeProject( wxCommandEvent& aEvent )
         return;
     }
 
-    GIT_INIT_HANDLER initHandler( m_TreeProject->GitCommon() );
+    GIT_INIT_HANDLER initHandler( gitCommon().get() );
     wxWindow*        topLevelParent = wxGetTopLevelParent( this );
 
     if( initHandler.IsRepository( dir ) )
@@ -1935,14 +2148,14 @@ void PROJECT_TREE_PANE::onGitInitializeProject( wxCommandEvent& aEvent )
     InitResult result = initHandler.InitializeRepository( dir );
     if( result != InitResult::Success )
     {
-        DisplayErrorMessage( m_parent, _( "Failed to initialize Git project." ),
-                             initHandler.GetErrorString() );
+        KIGIT_ERROR_MESSAGE error = initHandler.PopError();
+        DisplayErrorMessage( m_parent, error.summary, error.details );
         return;
     }
 
-    m_gitLastError = GIT_ERROR_NONE;
+    KIGIT::ClearSyncWarnings( m_Parent );
 
-    m_TreeProject->GitCommon()->SetCancelled( false );
+    gitCommon()->SetShuttingDown( false );
 
     const char* canonicalWorkDir = git_repository_workdir( initHandler.GetRepo() );
 
@@ -1950,7 +2163,7 @@ void PROJECT_TREE_PANE::onGitInitializeProject( wxCommandEvent& aEvent )
     {
         wxString symlinkWorkDir = KIGIT::PROJECT_GIT_UTILS::ComputeSymlinkPreservingWorkDir(
                 dir, wxString::FromUTF8( canonicalWorkDir ) );
-        m_TreeProject->GitCommon()->SetProjectDir( symlinkWorkDir );
+        gitCommon()->SetProjectDir( symlinkWorkDir );
     }
 
     DIALOG_GIT_REPOSITORY dlg( topLevelParent, initHandler.GetRepo() );
@@ -1970,67 +2183,137 @@ void PROJECT_TREE_PANE::onGitInitializeProject( wxCommandEvent& aEvent )
 
     if( !initHandler.SetupRemote( remoteConfig ) )
     {
-        DisplayErrorMessage( m_parent, _( "Failed to set default remote." ),
-                             initHandler.GetErrorString() );
+        KIGIT_ERROR_MESSAGE error = initHandler.PopError();
+        DisplayErrorMessage( m_parent, error.summary, error.details );
         return;
     }
 
-    m_gitLastError = GIT_ERROR_NONE;
+    KIGIT::ClearSyncWarnings( m_Parent );
 
-    KIGIT_COMMON* common = m_TreeProject->GitCommon();
+    KIGIT_COMMON* common = gitCommon().get();
+    bool          retriedAfterTrust = false;
+
+    // Before the fetch, so a corrected login from the prompt below is the one that stays saved
+    saveAcceptedRemoteSettings( Prj(), *common, remoteConfig );
 
     while( true )
     {
-        common->ClearAuthFailure();
-
         GIT_PULL_HANDLER handler( common );
         handler.SetProgressReporter(
                 std::make_unique<WX_PROGRESS_REPORTER>( this, _( "Fetch Remote" ), 1, PR_NO_ABORT ) );
 
+        // A status read can hold the lock briefly, and the login or key just confirmed must not be dropped
+        handler.SetActionLockWait( KIGIT_COMMON::ACTION_LOCK_WAIT );
+
         if( handler.PerformFetch() )
             break;
 
-        if( common->WasAuthFailure() && promptForGitCredentials( m_parent, common ) )
+        if( std::optional<KIGIT::HOST_KEY_FAILURE> hostKey = handler.GetHostKeyFailure() )
+        {
+            if( KIGIT::PromptToTrustHost( m_parent, *hostKey, retriedAfterTrust ) != KIGIT::PROMPT_ANSWER::ACCEPTED )
+                break;
+
+            retriedAfterTrust = true;
             continue;
+        }
+
+        KIGIT_ERROR_MESSAGE error = handler.PopError();
+
+        if( handler.WasAuthFailure() )
+        {
+            if( promptForGitCredentials( m_parent, common, error.summary ) )
+                continue;
+
+            break;
+        }
+
+        // The remote is saved either way, so this only says why its first fetch did not happen. A cancelled
+        // fetch needs no dialog
+        if( !error.summary.IsEmpty() && handler.GetFailureKind() != KIGIT_FAILURE::CANCELLED )
+            DisplayErrorMessage( m_parent, error.summary, error.details );
 
         break;
     }
+}
 
-    KIPLATFORM::SECRETS::StoreSecret( dlg.GetRepoURL(), dlg.GetUsername(), dlg.GetPassword() );
-    Prj().GetLocalSettings().m_GitRepoUsername = dlg.GetUsername();
-    Prj().GetLocalSettings().m_GitSSHKey = dlg.GetRepoSSHPath();
 
-    if( dlg.GetRepoType() == KIGIT_COMMON::GIT_CONN_TYPE::GIT_CONN_SSH )
-        Prj().GetLocalSettings().m_GitRepoType = "ssh";
-    else if( dlg.GetRepoType() == KIGIT_COMMON::GIT_CONN_TYPE::GIT_CONN_HTTPS )
-        Prj().GetLocalSettings().m_GitRepoType = "https";
-    else
-        Prj().GetLocalSettings().m_GitRepoType = "local";
+void PROJECT_TREE_PANE::onGitHistory( wxCommandEvent& aEvent )
+{
+    m_Parent->ShowGitHistory();
 }
 
 
 void PROJECT_TREE_PANE::onGitRemoteSettings( wxCommandEvent& aEvent )
 {
-    KIGIT_COMMON*   common = m_TreeProject->GitCommon();
+    KIGIT_COMMON*   common = gitCommon().get();
     git_repository* repo = common ? common->GetRepo() : nullptr;
 
     if( !repo )
         return;
 
-    wxString    existingURL;
-    git_remote* remote = nullptr;
+    wxString existingURL;
 
-    if( git_remote_lookup( &remote, repo, "origin" ) == GIT_OK )
     {
-        KIGIT::GitRemotePtr remotePtr( remote );
+        // Read the remote under the lock, then release it before opening the dialog.
+        KIGIT::ACTION_LOCK lock = KIGIT::TryLockAction( *common, this );
 
-        if( const char* url = git_remote_url( remote ) )
-            existingURL = wxString::FromUTF8( url );
+        if( !lock.owns_lock() )
+            return;
+
+        git_remote* remote = nullptr;
+
+        if( git_remote_lookup( &remote, repo, "origin" ) == GIT_OK )
+        {
+            KIGIT::GitRemotePtr remotePtr( remote );
+
+            if( const char* url = git_remote_url( remote ) )
+                existingURL = wxString::FromUTF8( url );
+        }
     }
 
+    // Credentials are stored separately from the remote URL.
+    KIGIT_COMMON credentials( nullptr );
+    credentials.SetUsername( common->GetUsername() );
+    credentials.SetRemote( existingURL );
+
+    if( credentials.SecretRead() )
+    {
+        showGitRemoteSettings( existingURL, credentials.GetUsername(), credentials.GetPassword() );
+        return;
+    }
+
+    wxWeakRef<PROJECT_TREE_PANE>  self( this );
+    std::shared_ptr<KIGIT_COMMON> session = gitCommon();
+    wxString                      username = credentials.GetUsername();
+
+    // Saving the dialog stores its password, so a locked keyring must unlock rather than read as empty
+    KIGIT_COMMON::ReadSecretAsync(
+            credentials.GetRemote(), username,
+            [self, session, existingURL, username]( bool aFound, const wxString& aSecret )
+            {
+                if( !self || self->gitCommon() != session || session->IsShuttingDown() || !session->GetRepo() )
+                    return;
+
+                self->showGitRemoteSettings( existingURL, username, aFound ? aSecret : wxString() );
+            } );
+}
+
+
+void PROJECT_TREE_PANE::showGitRemoteSettings( const wxString& aExistingURL, const wxString& aUsername,
+                                               const wxString& aPassword )
+{
+    KIGIT_COMMON*   common = gitCommon().get();
+    git_repository* repo = common ? common->GetRepo() : nullptr;
+
+    if( !repo )
+        return;
+
     wxWindow*             topLevelParent = wxGetTopLevelParent( this );
-    DIALOG_GIT_REPOSITORY dlg( topLevelParent, repo, existingURL );
+    DIALOG_GIT_REPOSITORY dlg( topLevelParent, repo, aExistingURL );
     dlg.SetTitle( _( "Configure Default Remote" ) );
+    dlg.SetUsername( aUsername );
+    dlg.SetPassword( aPassword );
+    dlg.SetRepoSSHPath( Prj().GetLocalSettings().m_GitSSHKey );
 
     if( dlg.ShowModal() != wxID_OK )
         return;
@@ -2044,238 +2327,275 @@ void PROJECT_TREE_PANE::onGitRemoteSettings( wxCommandEvent& aEvent )
     remoteConfig.sshKey = dlg.GetRepoSSHPath();
     remoteConfig.connType = dlg.GetRepoType();
 
-    if( !initHandler.SetupRemote( remoteConfig ) )
+    bool     setupOk = false;
+    wxString setupError;
+    wxString setupDetails;
+
     {
-        DisplayErrorMessage( topLevelParent, _( "Failed to configure remote." ), initHandler.GetErrorString() );
+        // Update the remote config and cached branch info under the same lock.
+        KIGIT::ACTION_LOCK lock = KIGIT::WaitForActionLock( *common, this );
+
+        if( !lock.owns_lock() )
+            return;
+
+        setupOk = initHandler.SetupRemote( remoteConfig );
+        KIGIT_ERROR_MESSAGE error = initHandler.PopError();
+        setupError = error.summary;
+        setupDetails = error.details;
+
+        if( setupOk )
+            common->UpdateCurrentBranchInfo();
+    }
+
+    if( !setupOk )
+    {
+        DisplayErrorMessage( topLevelParent, setupError, setupDetails );
         return;
     }
 
-    KIPLATFORM::SECRETS::StoreSecret( dlg.GetRepoURL(), dlg.GetUsername(), dlg.GetPassword() );
-    Prj().GetLocalSettings().m_GitRepoUsername = dlg.GetUsername();
-    Prj().GetLocalSettings().m_GitSSHKey = dlg.GetRepoSSHPath();
-
-    if( dlg.GetRepoType() == KIGIT_COMMON::GIT_CONN_TYPE::GIT_CONN_SSH )
-        Prj().GetLocalSettings().m_GitRepoType = "ssh";
-    else if( dlg.GetRepoType() == KIGIT_COMMON::GIT_CONN_TYPE::GIT_CONN_HTTPS )
-        Prj().GetLocalSettings().m_GitRepoType = "https";
-    else
-        Prj().GetLocalSettings().m_GitRepoType = "local";
-
-    common->UpdateCurrentBranchInfo();
-    m_gitStatusTimer.Start( 500, wxTIMER_ONE_SHOT );
-}
-
-
-void PROJECT_TREE_PANE::onGitCompare( wxCommandEvent& aEvent )
-{
-
-}
-
-
-void PROJECT_TREE_PANE::onGitPullProject( wxCommandEvent& aEvent )
-{
-    git_repository* repo = m_TreeProject->GetGitRepo();
-
-    if( !repo )
-        return;
-
-    KIGIT_COMMON* common = m_TreeProject->GitCommon();
-
-    while( true )
-    {
-        common->ClearAuthFailure();
-
-        GIT_PULL_HANDLER handler( common );
-        handler.SetProgressReporter(
-                std::make_unique<WX_PROGRESS_REPORTER>( this, _( "Fetch Remote" ), 1, PR_NO_ABORT ) );
-
-        PullResult pullResult = handler.PerformPull();
-
-        if( pullResult >= PullResult::Success )
-        {
-            wxString upstream = common->GetUpstreamShorthand();
-            wxString branch = common->GetCurrentBranchName();
-
-            switch( pullResult )
-            {
-            case PullResult::UpToDate:
-                showGitFeedback( upstream.empty() ? _( "Already up to date." )
-                                                  : wxString::Format( _( "Already up to date with %s." ), upstream ) );
-                break;
-
-            case PullResult::FastForward:
-                showGitFeedback(
-                        upstream.empty() || branch.empty()
-                                ? _( "Pulled changes (fast-forward)." )
-                                : wxString::Format( _( "Pulled %s into %s (fast-forward)." ), upstream, branch ) );
-                break;
-
-            default:
-                showGitFeedback( upstream.empty() || branch.empty()
-                                         ? _( "Pulled changes." )
-                                         : wxString::Format( _( "Pulled %s into %s." ), upstream, branch ) );
-                break;
-            }
-
-            break;
-        }
-
-        if( pullResult == PullResult::Conflict )
-        {
-            wxRichMessageDialog dlg( wxGetTopLevelParent( this ),
-                                     _( "Your local changes and the remote changes conflict, so the pull was "
-                                        "cancelled and nothing was changed.\n\n"
-                                        "You can discard your local commits and use the remote version, or "
-                                        "rebase your commits on top of the remote." ),
-                                     _( "Pull Conflict" ),
-                                     wxYES_NO | wxCANCEL | wxCANCEL_DEFAULT | wxICON_WARNING | wxCENTER );
-
-            dlg.SetYesNoCancelLabels( _( "&Use Remote (discard my changes)" ), _( "&Rebase" ), _( "Cancel" ) );
-
-            int choice = dlg.ShowModal();
-
-            if( choice == wxID_YES )
-            {
-                if( handler.ResetToUpstream() )
-                    showGitFeedback( _( "Reset to the remote version." ) );
-                else
-                    DisplayErrorMessage( m_parent, _( "Failed to reset to remote" ), handler.GetErrorString() );
-            }
-            else if( choice == wxID_NO )
-            {
-                PullResult rebaseResult = handler.RebaseOntoUpstream();
-
-                if( rebaseResult == PullResult::Success )
-                    showGitFeedback( _( "Rebased your changes onto the remote." ) );
-                else
-                    DisplayErrorMessage( m_parent, _( "Could not rebase" ), handler.GetErrorString() );
-            }
-            else
-            {
-                showGitFeedback( _( "Pull cancelled." ) );
-            }
-
-            break;
-        }
-
-        if( common->WasAuthFailure() && promptForGitCredentials( m_parent, common ) )
-            continue;
-
-        showGitFeedback( _( "Pull failed." ) );
-        DisplayErrorMessage( m_parent, _( "Failed to pull project" ), handler.GetErrorString() );
-        break;
-    }
+    saveAcceptedRemoteSettings( Prj(), *common, remoteConfig );
 
     m_gitStatusTimer.Start( 500, wxTIMER_ONE_SHOT );
 }
 
 
-void PROJECT_TREE_PANE::onGitPushProject( wxCommandEvent& aEvent )
+std::shared_ptr<MDW_SOURCE> PROJECT_TREE_PANE::menuItemSource() const
 {
-    git_repository* repo = m_TreeProject->GetGitRepo();
+    // An empty source names the one that answered ItemRef, the project's
+    if( m_menuItem.source.IsEmpty() )
+        return MDW_CLIENT::Get().ProjectSource();
 
-    if( !repo )
+    return MDW_CLIENT::Get().FindSource( m_menuItem.source );
+}
+
+
+void PROJECT_TREE_PANE::onShowInWorkspace( wxCommandEvent& aEvent )
+{
+    if( !m_menuItem.item_id.IsEmpty() )
+        m_Parent->ShowWorkspaceItem( m_menuItem.item_id );
+}
+
+
+void PROJECT_TREE_PANE::onWorkspaceEditing( wxCommandEvent& aEvent )
+{
+    size_t index = static_cast<size_t>( aEvent.GetId() - ID_MDW_CLAIM_ACTION );
+
+    if( m_menuItem.item_id.IsEmpty() || index >= m_menuClaimActions.size() )
         return;
 
-    KIGIT_COMMON* common = m_TreeProject->GitCommon();
-    bool          force = false;
-
-    while( true )
-    {
-        common->ClearAuthFailure();
-
-        GIT_PUSH_HANDLER handler( common );
-        handler.SetProgressReporter(
-                std::make_unique<WX_PROGRESS_REPORTER>( this, _( "Fetch Remote" ), 1, PR_NO_ABORT ) );
-
-        PushResult pushResult = handler.PerformPush( force );
-
-        if( pushResult == PushResult::Success )
-        {
-            wxString upstream = common->GetUpstreamShorthand();
-            wxString branch = common->GetCurrentBranchName();
-
-            showGitFeedback( upstream.empty() || branch.empty()
-                                     ? _( "Pushed to remote." )
-                                     : wxString::Format( _( "Pushed %s to %s." ), branch, upstream ) );
-            break;
-        }
-
-        if( common->WasAuthFailure() && promptForGitCredentials( m_parent, common ) )
-            continue;
-
-        if( pushResult == PushResult::NonFastForward && !force )
-        {
-            wxString upstream = common->GetUpstreamShorthand();
-
-            wxRichMessageDialog dlg(
-                    wxGetTopLevelParent( this ),
-                    wxString::Format( _( "Push rejected: your local branch and %s have diverged.\n\n"
-                                         "This usually happens after amending or rewriting a commit "
-                                         "that was already pushed.  Force push to overwrite the remote?\n\n"
-                                         "Anyone who already pulled the previous version will need to "
-                                         "reset their copy." ),
-                                      upstream.empty() ? wxString( "the remote" ) : upstream ),
-                    _( "Force Push?" ), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING | wxCENTER );
-
-            dlg.SetYesNoLabels( _( "&Force Push" ), _( "Cancel" ) );
-
-            if( dlg.ShowModal() == wxID_YES )
-            {
-                force = true;
-                continue;
-            }
-        }
-
-        showGitFeedback( _( "Push failed." ) );
-        DisplayErrorMessage( m_parent, _( "Failed to push project" ), handler.GetErrorString() );
-        break;
-    }
-
-    m_gitStatusTimer.Start( 500, wxTIMER_ONE_SHOT );
+    MdwRunClaimAction( this, menuItemSource(), m_menuItem, m_menuClaimActions[index] );
 }
 
 
 void PROJECT_TREE_PANE::onGitSwitchBranch( wxCommandEvent& aEvent )
 {
-    if( !m_TreeProject->GetGitRepo() )
-        return;
+    std::shared_ptr<KIGIT_COMMON> common = gitCommon();
 
-    GIT_BRANCH_HANDLER branchHandler( m_TreeProject->GitCommon() );
-    wxString branchName;
+    if( !common->GetRepo() || common->IsShuttingDown() )
+        return;
 
     if( aEvent.GetId() == ID_GIT_SWITCH_BRANCH )
     {
-        DIALOG_GIT_SWITCH dlg( wxGetTopLevelParent( this ), m_TreeProject->GetGitRepo() );
+        struct BRANCHES
+        {
+            std::vector<KIGIT_BRANCH_INFO> entries;
+            bool                           loaded = false;
+        };
 
-        int retval = dlg.ShowModal();
-        branchName = dlg.GetBranchName();
+        auto                         branches = std::make_shared<BRANCHES>();
+        wxWeakRef<PROJECT_TREE_PANE> self( this );
 
-        if( retval == wxID_ADD )
-            KIGIT::PROJECT_GIT_UTILS::CreateBranch( m_TreeProject->GetGitRepo(), branchName );
-        else if( retval != wxID_OK )
-            return;
-    }
-    else
-    {
-        std::vector<wxString> branches = m_TreeProject->GitCommon()->GetBranchNames();
-        int branchIndex = aEvent.GetId() - ID_GIT_SWITCH_BRANCH;
+        m_branchQuery->Run(
+                common,
+                [branches]( KIGIT_COMMON& aCommon )
+                {
+                    branches->entries = aCommon.GetBranches();
+                    branches->loaded = true;
+                },
+                [self, common, branches]()
+                {
+                    if( !branches->loaded || !self || self->IsBeingDeleted() || self->m_Parent->IsBeingDeleted()
+                        || common->IsShuttingDown() || self->gitCommon() != common
+                        || !Pgm().GetCommonSettings()->m_Git.enableGit
+                        || Prj().GetLocalSettings().m_GitIntegrationDisabled )
+                    {
+                        return;
+                    }
 
-        if( branchIndex < 0 || static_cast<size_t>( branchIndex ) >= branches.size() )
-            return;
+                    DIALOG_GIT_SWITCH dlg( wxGetTopLevelParent( self->m_Parent ), std::move( branches->entries ) );
+                    int               retval = dlg.ShowModal();
 
-        branchName = branches[branchIndex];
-    }
+                    if( !self || self->IsBeingDeleted() || common->IsShuttingDown() || self->gitCommon() != common )
+                        return;
 
-    wxLogTrace( traceGit, wxS( "onGitSwitchBranch: Switching to branch '%s'" ), branchName );
-    if( branchHandler.SwitchToBranch( branchName ) != BranchResult::Success )
-    {
-        DisplayError( m_parent, branchHandler.GetErrorString() );
+                    if( retval == wxID_OK || retval == wxID_ADD )
+                        self->switchGitBranch( common, dlg.GetBranchName(), retval == wxID_ADD );
+                } );
+
         return;
     }
 
-    m_TreeProject->GitCommon()->UpdateCurrentBranchInfo();
-    m_gitStatusTimer.Start( 500, wxTIMER_ONE_SHOT );
+    int branchIndex = aEvent.GetId() - ID_GIT_SWITCH_QUICK1;
+
+    if( m_gitMenuSession.lock() != common || branchIndex < 0
+        || static_cast<size_t>( branchIndex ) >= m_gitMenuBranches.size() )
+    {
+        return;
+    }
+
+    switchGitBranch( common, m_gitMenuBranches[branchIndex], false );
+}
+
+
+void PROJECT_TREE_PANE::switchGitBranch( std::shared_ptr<KIGIT_COMMON> aCommon, const wxString& aBranchName,
+                                         bool aCreate )
+{
+    if( IsBeingDeleted() || m_Parent->IsBeingDeleted() || gitCommon() != aCommon || aCommon->IsShuttingDown()
+        || !Pgm().GetCommonSettings()->m_Git.enableGit || Prj().GetLocalSettings().m_GitIntegrationDisabled )
+    {
+        return;
+    }
+
+    if( !aCreate )
+    {
+        SwitchProjectToBranch( m_Parent, this, aBranchName, *m_branchQuery );
+        return;
+    }
+
+    if( wxString nameError = KIGIT::BranchNameError( aBranchName ); !nameError.IsEmpty() )
+    {
+        DisplayErrorMessage( this, nameError );
+        return;
+    }
+
+    // Keep Add subject to the same worktree checks before creating the branch. The shared
+    // switch helper then owns confirmation, editor checks, checkout, and reload.
+    auto createBranch = [this, aCommon, aBranchName]( const GIT_WORKTREE_STATUS& )
+    {
+        if( IsBeingDeleted() || m_Parent->IsBeingDeleted() || gitCommon() != aCommon || aCommon->IsShuttingDown()
+            || !Pgm().GetCommonSettings()->m_Git.enableGit || Prj().GetLocalSettings().m_GitIntegrationDisabled )
+        {
+            return;
+        }
+
+        int      result;
+        wxString error;
+
+        {
+            KIGIT::ACTION_LOCK lock = KIGIT::WaitForActionLock( *aCommon, this );
+
+            if( !lock.owns_lock() )
+                return;
+
+            result = KIGIT::PROJECT_GIT_UTILS::CreateBranch( aCommon->GetRepo(), aBranchName );
+            error = KIGIT_COMMON::GetLastGitError();
+        }
+
+        if( result != GIT_OK )
+        {
+            DisplayErrorMessage( this, _( "Could not create the branch." ), error );
+            return;
+        }
+
+        SwitchProjectToBranch( m_Parent, this, aBranchName, *m_branchQuery );
+        aCommon->NotifyRefreshListeners();
+    };
+
+    ProjectClearOfUncommittedWork( m_Parent, this, *m_branchQuery, std::move( createBranch ) );
+}
+
+
+wxMenu* PROJECT_TREE_PANE::buildIgnoreSubmenu( const std::vector<PROJECT_TREE_ITEM*>& aSelection, bool& aUsable )
+{
+    wxMenu*                       submenu = new wxMenu();
+    std::shared_ptr<KIGIT_COMMON> common = gitCommon();
+    IGNORE_SELECTION              ignore;
+
+    m_gitMenuIgnoreTargets.clear();
+
+    if( !Prj().GetLocalSettings().m_GitIntegrationDisabled && common->GetRepo() )
+    {
+        // Reading the state walks the index, so a busy repository leaves the submenu disabled.
+        KIGIT::ACTION_LOCK lock = common->TryLockActionLocal();
+
+        if( lock.owns_lock() )
+            ignore = gitIgnoreSelection( *common, Prj().GetProjectPath(), aSelection );
+    }
+
+    m_gitMenuIgnoreTargets = ignore.targets;
+
+    const bool single = ignore.targets.size() == 1;
+    const bool folder = single && ignore.targets.front().isDirectory;
+
+    auto append = [submenu]( int aId, const wxString& aLabel, const wxString& aHelp, bool aEnabled )
+    {
+        submenu->Append( aId, aLabel, aHelp )->Enable( aEnabled );
+    };
+
+    if( ignore.ignored )
+    {
+        // Only a rule in the project's own ignore file can be taken out of it.
+        append( ID_GIT_KEEP_PATH,
+                folder   ? _( "Stop Ignoring This Folder" )
+                : single ? _( "Stop Ignoring This File" )
+                         : _( "Stop Ignoring Selected Items" ),
+                _( "Take the rule naming these out of the project's ignored files" ), ignore.canKeepPath );
+
+        if( ignore.canKeepExtension )
+        {
+            append( ID_GIT_KEEP_EXTENSION,
+                    wxString::Format( _( "Stop Ignoring All '%s' Files" ), ignore.extensionRule ),
+                    _( "Take that rule out of the project's ignored files" ), true );
+        }
+    }
+    else
+    {
+        append( ID_GIT_IGNORE_PATH,
+                folder   ? _( "Ignore This Folder" )
+                : single ? _( "Ignore This File" )
+                         : _( "Ignore Selected Items" ),
+                _( "Leave these out of version control" ), ignore.canIgnore );
+
+        if( !ignore.extensionRule.IsEmpty() )
+        {
+            append( ID_GIT_IGNORE_EXTENSION, wxString::Format( _( "Ignore All '%s' Files" ), ignore.extensionRule ),
+                    _( "Leave every file with this extension out of version control" ), ignore.canIgnore );
+        }
+    }
+
+    // A pattern matching nothing on disk has no item to right-click, so the file stays reachable.
+    const bool haveIgnoreFile = KIGIT::ProjectIgnoreFile( Prj().GetProjectPath() ).FileExists();
+
+    submenu->AppendSeparator();
+    append( ID_GIT_EDIT_IGNORE_FILE, _( "Edit Ignore File..." ),
+            _( "Open the project's ignored files in a text editor" ), haveIgnoreFile );
+
+    aUsable = ignore.canIgnore || ignore.canKeepPath || ignore.canKeepExtension || haveIgnoreFile;
+
+    return submenu;
+}
+
+
+void PROJECT_TREE_PANE::onGitIgnore( wxCommandEvent& aEvent )
+{
+    GIT_IGNORE_CHANGE change;
+
+    switch( aEvent.GetId() )
+    {
+    case ID_GIT_IGNORE_PATH: change = GIT_IGNORE_CHANGE::IGNORE_PATH; break;
+    case ID_GIT_IGNORE_EXTENSION: change = GIT_IGNORE_CHANGE::IGNORE_EXTENSION; break;
+    case ID_GIT_KEEP_PATH: change = GIT_IGNORE_CHANGE::KEEP_PATH; break;
+    case ID_GIT_KEEP_EXTENSION: change = GIT_IGNORE_CHANGE::KEEP_EXTENSION; break;
+    default: return;
+    }
+
+    ChangeGitIgnore( m_Parent, this, change, m_gitMenuIgnoreTargets );
+}
+
+
+void PROJECT_TREE_PANE::onGitEditIgnoreFile( wxCommandEvent& aEvent )
+{
+    openInTextEditor( { KIGIT::ProjectIgnoreFile( Prj().GetProjectPath() ).GetFullPath() } );
 }
 
 
@@ -2296,6 +2616,7 @@ void PROJECT_TREE_PANE::onGitRemoveVCS( wxCommandEvent& aEvent )
         m_gitIconsInitialized = false;
 
         // Clear all item states to remove git status icons
+        const wxColour           normal = wxSystemSettings::GetColour( wxSYS_COLOUR_WINDOWTEXT );
         std::stack<wxTreeItemId> items;
         items.push( m_TreeProject->GetRootItem() );
 
@@ -2305,6 +2626,9 @@ void PROJECT_TREE_PANE::onGitRemoveVCS( wxCommandEvent& aEvent )
             items.pop();
 
             m_TreeProject->SetItemState( current, wxTREE_ITEMSTATE_NONE );
+
+            // Without git nothing is ignored, so no name stays dimmed
+            m_TreeProject->SetItemTextColour( current, normal );
 
             wxTreeItemIdValue cookie;
             wxTreeItemId      child = m_TreeProject->GetFirstChild( current, cookie );
@@ -2319,25 +2643,12 @@ void PROJECT_TREE_PANE::onGitRemoveVCS( wxCommandEvent& aEvent )
     else
     {
         // Re-enabling Git integration - try to find and connect to the repository
-        wxFileName fn( Prj().GetProjectPath() );
-        m_TreeProject->SetGitRepo( KIGIT::PROJECT_GIT_UTILS::GetRepositoryForFile( fn.GetPath().c_str() ) );
+        Prj().AttachGitRepository();
 
-        if( m_TreeProject->GetGitRepo() )
-        {
-            m_TreeProject->GitCommon()->SetCancelled( false );
-
-            const char* canonicalWorkDir = git_repository_workdir( m_TreeProject->GetGitRepo() );
-
-            if( canonicalWorkDir )
-            {
-                wxString symlinkWorkDir = KIGIT::PROJECT_GIT_UTILS::ComputeSymlinkPreservingWorkDir(
-                        fn.GetPath(), wxString::FromUTF8( canonicalWorkDir ) );
-                m_TreeProject->GitCommon()->SetProjectDir( symlinkWorkDir );
-            }
-
-            m_TreeProject->GitCommon()->SetUsername( localSettings.m_GitRepoUsername );
-            m_TreeProject->GitCommon()->SetSSHKey( localSettings.m_GitSSHKey );
-        }
+        // The release left a new session that the tree does not listen to, and no pass would repaint it
+        syncGitListener();
+        m_gitIconsInitialized = false;
+        m_gitStatusTimer.Start( 500, wxTIMER_ONE_SHOT );
     }
 
     // Save the preference to the project local settings file
@@ -2353,6 +2664,9 @@ void PROJECT_TREE_PANE::updateGitStatusIcons()
     if( !lock.owns_lock() )
     {
         wxLogTrace( traceGit, wxS( "updateGitStatusIcons: Failed to acquire lock for git status icon update" ) );
+
+        // The pass holding the lock may find nothing new, so the next one has to apply the map
+        m_gitIconsInitialized = false;
         m_gitStatusTimer.Start( 500, wxTIMER_ONE_SHOT );
         return;
     }
@@ -2363,12 +2677,16 @@ void PROJECT_TREE_PANE::updateGitStatusIcons()
         return;
     }
 
-    std::stack<wxTreeItemId> items;
-    items.push(m_TreeProject->GetRootItem());
+    const wxColour normal = wxSystemSettings::GetColour( wxSYS_COLOUR_WINDOWTEXT );
+    const wxColour dimmed = wxSystemSettings::GetColour( wxSYS_COLOUR_GRAYTEXT );
+
+    // Git reports an ignored folder on its own, so the flag travels down to its contents.
+    std::stack<std::pair<wxTreeItemId, bool>> items;
+    items.push( { m_TreeProject->GetRootItem(), false } );
 
     while( !items.empty() )
     {
-        wxTreeItemId current = items.top();
+        auto [current, parentIgnored] = items.top();
         items.pop();
 
         if( current.IsOk() && m_TreeProject->ItemHasChildren( current ) )
@@ -2378,10 +2696,31 @@ void PROJECT_TREE_PANE::updateGitStatusIcons()
 
             while( child.IsOk() )
             {
-                items.push( child );
+                auto       it = m_gitStatusIcons.find( child );
+                const bool known = it != m_gitStatusIcons.end();
+                const bool ignored =
+                        parentIgnored || ( known && it->second == KIGIT_COMMON::GIT_STATUS::GIT_STATUS_IGNORED );
 
-                if( auto it = m_gitStatusIcons.find( child ); it != m_gitStatusIcons.end() )
-                    m_TreeProject->SetItemState( child, static_cast<int>( it->second ) );
+                items.push( { child, ignored } );
+
+                PROJECT_TREE_ITEM* data = GetItemIdData( child );
+                const bool         isFile = data && data->GetType() != TREE_FILE_TYPE::DIRECTORY;
+
+                // A file with no badge takes the blank one, so its icon stays in line with its siblings
+                int state = isFile ? static_cast<int>( KIGIT_COMMON::GIT_STATUS::GIT_STATUS_IGNORED )
+                                   : wxTREE_ITEMSTATE_NONE;
+
+                if( known && !ignored )
+                    state = static_cast<int>( it->second );
+
+                const wxColour colour = ignored ? dimmed : normal;
+
+                // Setting either repaints the row, so only a change is worth writing.
+                if( m_TreeProject->GetItemState( child ) != state )
+                    m_TreeProject->SetItemState( child, state );
+
+                if( m_TreeProject->GetItemTextColour( child ) != colour )
+                    m_TreeProject->SetItemTextColour( child, colour );
 
                 child = m_TreeProject->GetNextChild( current, cookie );
             }
@@ -2397,9 +2736,12 @@ void PROJECT_TREE_PANE::updateGitStatusIcons()
         {
             wxString filename = wxFileNameFromPath( rootItem->GetFileName() );
             m_TreeProject->SetItemText( kid, filename + " [" + m_gitCurrentBranchName + "]" );
-            m_gitIconsInitialized = true;
         }
     }
+
+    // Set even without a branch name, or each pass on an unborn HEAD notifies the panels and their
+    // refresh restarts the status timer
+    m_gitIconsInitialized = true;
 
     wxLogTrace( traceGit, wxS( "updateGitStatusIcons: Git status icons updated" ) );
 }
@@ -2461,14 +2803,14 @@ void PROJECT_TREE_PANE::updateTreeCache()
 }
 
 
-void PROJECT_TREE_PANE::updateGitStatusIconMap()
+void PROJECT_TREE_PANE::updateGitStatusIconMap( std::shared_ptr<KIGIT_COMMON> aGitCommon,
+                                                const wxString&               aProjectFullName )
 {
     wxLogTrace( traceGit, wxS( "updateGitStatusIconMap: Updating git status icons" ) );
 #if defined( _WIN32 )
     int refresh = ADVANCED_CFG::GetCfg().m_GitIconRefreshInterval;
 
-    if( refresh != 0
-        && KIPLATFORM::ENV::IsNetworkPath( wxPathOnly( m_Parent->GetProjectFileName() ) ) )
+    if( refresh != 0 && KIPLATFORM::ENV::IsNetworkPath( wxPathOnly( aProjectFullName ) ) )
     {
         // Need to treat windows network paths special here until we get the samba bug fixed
         // https://github.com/wxWidgets/wxWidgets/issues/18953
@@ -2484,48 +2826,67 @@ void PROJECT_TREE_PANE::updateGitStatusIconMap()
     if( !Pgm().GetCommonSettings()->m_Git.enableGit || !m_TreeProject )
         return;
 
+    // The caller pinned the session on the UI thread, so a concurrent release cannot
+    // free it under us.
+    if( !aGitCommon )
+    {
+        wxLogTrace( traceGit, wxS( "updateGitStatusIconMap: No git repository found" ) );
+        return;
+    }
+
+    // A pass that cannot run has to come back, or the change that asked for it never shows
+    auto retry = [this, aGitCommon]( int aDelayMs )
+    {
+        CallAfter(
+                [this, aGitCommon, aDelayMs]()
+                {
+                    if( !aGitCommon->IsShuttingDown() && aGitCommon == gitCommon() )
+                        m_gitStatusTimer.Start( aDelayMs, wxTIMER_ONE_SHOT );
+                } );
+    };
+
     std::unique_lock<std::mutex> lock1( m_gitStatusMutex, std::try_to_lock );
     std::unique_lock<std::mutex> lock2( m_gitTreeCacheMutex, std::try_to_lock );
 
     if( !lock1.owns_lock() || !lock2.owns_lock() )
     {
         wxLogTrace( traceGit, wxS( "updateGitStatusIconMap: Failed to acquire locks for git status icon update" ) );
-        return;
-    }
-
-    // Pin a shared handle so a concurrent releaseGitRepo()/TakeGitCommon() on the UI thread
-    // cannot free the common while we dereference the repo or hold its action mutex.  The
-    // embedded action mutex can only guard the repo, not the object that owns the mutex, so
-    // ownership has to be pinned before anything else is touched.
-    std::shared_ptr<KIGIT_COMMON> gitCommon = m_TreeProject->GitCommonPtr();
-
-    if( !gitCommon || !gitCommon->GetRepo() )
-    {
-        wxLogTrace( traceGit, wxS( "updateGitStatusIconMap: No git repository found" ) );
+        retry( 500 );
         return;
     }
 
     // Acquire the git action mutex to synchronize with EmptyTreePrj() shutdown.
     // This ensures the repository isn't freed while we're using it.
-    std::unique_lock<std::mutex> gitLock( gitCommon->m_gitActionMutex, std::try_to_lock );
+    KIGIT::ACTION_LOCK gitLock = aGitCommon->TryLockActionLocal();
 
     if( !gitLock.owns_lock() )
     {
         wxLogTrace( traceGit, wxS( "updateGitStatusIconMap: Failed to acquire git action mutex" ) );
+
+        // An action here notifies the tree when it ends, so only another process needs this slower poll
+        retry( 5000 );
         return;
     }
 
     // Check if cancellation was requested (e.g., during shutdown)
-    if( gitCommon->IsCancelled() )
+    if( aGitCommon->IsShuttingDown() )
     {
         wxLogTrace( traceGit, wxS( "updateGitStatusIconMap: Cancelled" ) );
         return;
     }
 
-    GIT_STATUS_HANDLER statusHandler( gitCommon.get() );
+    // A release clears the repository under the action lock, so it is only safe to read here
+    if( !aGitCommon->GetRepo() )
+    {
+        wxLogTrace( traceGit, wxS( "updateGitStatusIconMap: No git repository found" ) );
+        return;
+    }
 
-    // Set up pathspec for project files
-    wxFileName         rootFilename( Prj().GetProjectFullName() );
+    GIT_STATUS_HANDLER statusHandler( aGitCommon.get() );
+
+    // Set up pathspec for project files. The name is passed in from the UI thread
+    // because Prj() must not be read here, the project can be unloaded concurrently.
+    wxFileName         rootFilename( aProjectFullName );
     wxString           repoWorkDir = statusHandler.GetWorkingDirectory();
 
     wxFileName relative = rootFilename;
@@ -2538,26 +2899,38 @@ void PROJECT_TREE_PANE::updateGitStatusIconMap()
 
     // Get file status
     auto fileStatusMap = statusHandler.GetFileStatus( pathspecStr );
-    auto [localChanges, remoteChanges] = gitCommon->GetDifferentFiles();
+    auto [localChanges, remoteChanges] = aGitCommon->GetDifferentFiles();
     statusHandler.UpdateRemoteStatus( localChanges, remoteChanges, fileStatusMap );
 
-    bool updated = false;
+    std::map<wxString, unsigned int> currentStatus;
 
-    // Update status icons based on file status
+    for( const auto& [absPath, fileStatus] : fileStatusMap )
+        currentStatus.emplace( absPath, fileStatus.gitStatus );
+
+    // A file deleted outside KiCad loses its tree item, so no icon changes to say so
+    bool updated = currentStatus != m_gitLastStatus;
+    m_gitLastStatus = std::move( currentStatus );
+
+    // Rebuilt rather than added to, so an item git has stopped reporting on loses its badge.
+    std::map<wxTreeItemId, KIGIT_COMMON::GIT_STATUS> icons;
+
     for( const auto& [absPath, fileStatus] : fileStatusMap )
     {
         auto iter = m_gitTreeCache.find( absPath );
+
         if( iter == m_gitTreeCache.end() )
         {
             wxLogTrace( traceGit, wxS( "File '%s' not found in tree cache" ), absPath );
             continue;
         }
 
-        auto [it, inserted] = m_gitStatusIcons.try_emplace( iter->second, fileStatus.status );
-        if( inserted || it->second != fileStatus.status )
-            updated = true;
-        it->second = fileStatus.status;
+        icons[iter->second] = fileStatus.status;
     }
+
+    if( icons != m_gitStatusIcons )
+        updated = true;
+
+    m_gitStatusIcons = std::move( icons );
 
     // Get the current branch name
     wxString branchName = statusHandler.GetCurrentBranchName();
@@ -2566,643 +2939,38 @@ void PROJECT_TREE_PANE::updateGitStatusIconMap()
         updated = true;
 
     m_gitCurrentBranchName = branchName;
-    m_gitCurrentUpstream = gitCommon->GetUpstreamShorthand();
 
     wxLogTrace( traceGit, wxS( "updateGitStatusIconMap: Updated git status icons" ) );
 
-    // Update UI if icons changed
-    if( updated || !m_gitIconsInitialized )
+    const bool apply = updated || !m_gitIconsInitialized;
+
+    // The UI thread can run the update before this returns, and must find the locks free
+    gitLock.unlock();
+    lock2.unlock();
+    lock1.unlock();
+
+    if( apply )
     {
         CallAfter(
-                [this]()
+                [this, aGitCommon]()
                 {
+                    // Git can be turned off for the project after the pass was queued
+                    if( aGitCommon->IsShuttingDown() || aGitCommon != gitCommon() )
+                        return;
+
                     updateGitStatusIcons();
+
+                    // The docked panels read the same status, so they are stale until they
+                    // are told. Without this a file edited outside KiCad shows as changed in
+                    // the tree while the panel still says there is nothing to commit.
+                    aGitCommon->NotifyRefreshListeners();
                 } );
     }
 }
 
 
-void PROJECT_TREE_PANE::onGitCommit( wxCommandEvent& aEvent )
+void PROJECT_TREE_PANE::onRunSelectedJobsFile( wxCommandEvent& event )
 {
-    std::vector<PROJECT_TREE_ITEM*> tree_data = GetSelectedData();
-
-    git_repository* repo = m_TreeProject->GetGitRepo();
-
-    if( repo == nullptr )
-    {
-        wxMessageBox( _( "The selected directory is not a Git project." ) );
-        return;
-    }
-
-    // Flush in-memory editor and project state so the index snapshots the user's
-    // actual work instead of a stale on-disk version.
-    {
-        struct DirtyEditor
-        {
-            FRAME_T  frameType;
-            MAIL_T   saveMail;
-            wxString label;
-        };
-
-        const DirtyEditor candidates[] = {
-            { FRAME_SCH, MAIL_SCH_SAVE, _( "Schematic Editor" ) },
-            { FRAME_PCB_EDITOR, MAIL_PCB_SAVE, _( "PCB Editor" ) },
-        };
-
-        std::vector<const DirtyEditor*> dirty;
-
-        for( const DirtyEditor& d : candidates )
-        {
-            KIWAY_PLAYER* frame = m_Parent->Kiway().Player( d.frameType, false );
-
-            if( frame && frame->IsContentModified() )
-                dirty.push_back( &d );
-        }
-
-        if( !dirty.empty() )
-        {
-            wxString listed;
-
-            for( const DirtyEditor* d : dirty )
-                listed += wxString::Format( wxS( "\n    • %s" ), d->label );
-
-            wxRichMessageDialog dlg( wxGetTopLevelParent( this ),
-                                     wxString::Format( _( "The following editors have unsaved changes:%s\n\n"
-                                                          "Save them before committing?" ),
-                                                       listed ),
-                                     _( "Unsaved Changes" ),
-                                     wxYES_NO | wxCANCEL | wxYES_DEFAULT | wxICON_WARNING | wxCENTER );
-
-            dlg.SetYesNoCancelLabels( _( "&Save and Commit" ), _( "Commit &Anyway" ), _( "Cancel" ) );
-
-            int answer = dlg.ShowModal();
-
-            if( answer == wxID_CANCEL )
-                return;
-
-            if( answer == wxID_YES )
-            {
-                for( const DirtyEditor* d : dirty )
-                {
-                    std::string payload;
-                    m_Parent->Kiway().ExpressMail( d->frameType, d->saveMail, payload );
-
-                    if( payload != "success" )
-                    {
-                        DisplayErrorMessage( wxGetTopLevelParent( this ),
-                                             wxString::Format( _( "Could not save %s." ), d->label ) );
-                        return;
-                    }
-                }
-            }
-        }
-
-        m_Parent->GetSettingsManager()->SaveProject();
-    }
-
-    // Get git configuration
-    GIT_CONFIG_HANDLER configHandler( m_TreeProject->GitCommon() );
-    GitUserConfig userConfig = configHandler.GetUserConfig();
-
-    // Collect modified files in the repository
-    GIT_STATUS_HANDLER             statusHandler( m_TreeProject->GitCommon() );
-    std::map<wxString, FileStatus> fileStatusMap = statusHandler.GetFileStatus();
-
-    std::map<wxString, int> modifiedFiles;
-    std::set<wxString> selected_files;
-
-    for( PROJECT_TREE_ITEM* item : tree_data )
-    {
-        if( item->GetType() == TREE_FILE_TYPE::DIRECTORY )
-            continue;
-
-        wxString itemPath = item->GetFileName();
-#ifdef _WIN32
-        itemPath.Replace( wxS( "\\" ), wxS( "/" ) );
-#endif
-        selected_files.emplace( itemPath );
-    }
-
-    wxString repoWorkDir = statusHandler.GetWorkingDirectory();
-
-    wxString projectPath = Prj().GetProjectPath();
-#ifdef _WIN32
-    projectPath.Replace( wxS( "\\" ), wxS( "/" ) );
-#endif
-
-    for( const auto& [absPath, fileStatus] : fileStatusMap )
-    {
-        // Skip current, conflicted, or ignored files
-        if( fileStatus.status == KIGIT_COMMON::GIT_STATUS::GIT_STATUS_CURRENT
-            || fileStatus.status == KIGIT_COMMON::GIT_STATUS::GIT_STATUS_CONFLICTED
-            || fileStatus.status == KIGIT_COMMON::GIT_STATUS::GIT_STATUS_IGNORED )
-        {
-            continue;
-        }
-
-        wxFileName fn( absPath );
-
-        // Convert to relative path for the modifiedFiles map
-        wxString relativePath = absPath;
-
-        if( relativePath.StartsWith( repoWorkDir ) )
-        {
-            relativePath = relativePath.Mid( repoWorkDir.length() );
-#ifdef _WIN32
-            relativePath.Replace( wxS( "\\" ), wxS( "/" ) );
-#endif
-        }
-
-        // Do not commit files outside the project directory
-        if( !KIGIT::PROJECT_GIT_UTILS::IsWithinProjectPath( absPath, projectPath ) )
-            continue;
-
-        // Skip lock files
-        if( fn.GetExt().CmpNoCase( FILEEXT::LockFileExtension ) == 0 )
-            continue;
-
-        // Skip autosave, lock, and backup files
-        if( fn.GetName().StartsWith( FILEEXT::LockFilePrefix )
-            || fn.GetName().EndsWith( FILEEXT::BackupFileSuffix ) )
-        {
-            continue;
-        }
-
-        // Skip archived project backups
-        if( fn.GetPath().Contains( Prj().GetProjectName() + wxT( "-backups" ) ) )
-            continue;
-
-        // Skip local project history (which is also a submodule, we don't support for the time)
-        if( fn.IsDir() && fn.GetDirs().Last().StartsWith( wxS( ".history" ) ) )
-        {
-            continue;
-        }
-
-        if( aEvent.GetId() == ID_GIT_COMMIT_PROJECT )
-        {
-            // Don't add an untracked project-local settings file to the repo on its own
-            // Only commit it if it's already tracked, or if the user selects it explicitly.
-            if( fn.GetExt().CmpNoCase( FILEEXT::ProjectLocalSettingsFileExtension ) == 0
-                && fileStatus.status == KIGIT_COMMON::GIT_STATUS::GIT_STATUS_UNTRACKED )
-            {
-                continue;
-            }
-
-            modifiedFiles.emplace( relativePath, fileStatus.gitStatus );
-        }
-        else if( selected_files.count( absPath ) )
-        {
-            modifiedFiles.emplace( relativePath, fileStatus.gitStatus );
-        }
-    }
-
-    // Create a commit dialog
-    DIALOG_GIT_COMMIT dlg( wxGetTopLevelParent( this ), repo, userConfig.authorName, userConfig.authorEmail,
-                           modifiedFiles );
-    int               ret = dlg.ShowModal();
-
-    if( ret != wxID_OK )
-        return;
-
-    std::vector<wxString> files = dlg.GetSelectedFiles();
-
-    if( dlg.GetCommitMessage().IsEmpty() )
-    {
-        wxMessageBox( _( "Discarding commit due to empty commit message." ) );
-        return;
-    }
-
-    if( files.empty() )
-    {
-        wxMessageBox( _( "Discarding commit due to empty file selection." ) );
-        return;
-    }
-
-    GIT_COMMIT_HANDLER commitHandler( repo );
-    CommitResult       result = commitHandler.PerformCommit( files, dlg.GetCommitMessage(), dlg.GetAuthorName(),
-                                                             dlg.GetAuthorEmail() );
-
-    if( result != CommitResult::Success )
-    {
-        wxMessageBox( wxString::Format( _( "Failed to create commit: %s" ), commitHandler.GetErrorString() ) );
-        return;
-    }
-
-    wxLogTrace( traceGit, wxS( "Created commit" ) );
-    m_gitStatusTimer.Start( 500, wxTIMER_ONE_SHOT );
-}
-
-
-void PROJECT_TREE_PANE::onGitAmendCommit( wxCommandEvent& aEvent )
-{
-    git_repository* repo = m_TreeProject->GetGitRepo();
-
-    if( repo == nullptr )
-    {
-        wxMessageBox( _( "The selected directory is not a Git project." ) );
-        return;
-    }
-
-    wxString reopenPath = Prj().GetProjectPath();
-
-    if( git_repository* fresh = KIGIT::PROJECT_GIT_UTILS::GetRepositoryForFile( reopenPath.c_str() ) )
-    {
-        // Swapping the handle is only safe when no background fetch or status update holds
-        // the old one, so keep the existing handle if the mutex is busy.
-        std::unique_lock<std::mutex> gitLock( m_TreeProject->GitCommon()->m_gitActionMutex, std::try_to_lock );
-
-        if( gitLock.owns_lock() )
-        {
-            m_TreeProject->SetGitRepo( fresh );
-            git_repository_free( repo );
-            repo = fresh;
-        }
-        else
-        {
-            git_repository_free( fresh );
-        }
-    }
-
-    if( git_repository_head_unborn( repo ) != 0 )
-    {
-        DisplayErrorMessage( wxGetTopLevelParent( this ), _( "Cannot amend: the branch has no commits yet." ) );
-        return;
-    }
-
-    // Look up HEAD commit so we can pre-fill the message and check whether HEAD has
-    // already been published to the upstream branch.
-    git_reference* headRef = nullptr;
-
-    if( git_repository_head( &headRef, repo ) != GIT_OK )
-        return;
-
-    KIGIT::GitReferencePtr headRefPtr( headRef );
-    git_commit*            headCommit = nullptr;
-
-    if( git_reference_peel( (git_object**) &headCommit, headRef, GIT_OBJECT_COMMIT ) != GIT_OK )
-        return;
-
-    KIGIT::GitCommitPtr headCommitPtr( headCommit );
-    wxString            headMessage = wxString::FromUTF8( git_commit_message( headCommit ) );
-    const git_oid*      headOid = git_commit_id( headCommit );
-
-    // Detect whether HEAD has already been pushed: head is published when it is the
-    // upstream OID or an ancestor of it.
-    bool           headIsPublished = false;
-    git_reference* upstreamRef = nullptr;
-
-    if( git_branch_upstream( &upstreamRef, headRef ) == GIT_OK )
-    {
-        KIGIT::GitReferencePtr upstreamRefPtr( upstreamRef );
-        git_oid                upstreamOid;
-
-        if( git_reference_name_to_id( &upstreamOid, repo, git_reference_name( upstreamRef ) ) == GIT_OK )
-        {
-            headIsPublished = git_oid_equal( headOid, &upstreamOid )
-                              || git_graph_descendant_of( repo, &upstreamOid, headOid ) == 1;
-        }
-    }
-
-    if( headIsPublished )
-    {
-        wxString upstreamName = m_TreeProject->GitCommon()->GetUpstreamShorthand();
-
-        wxRichMessageDialog dlg( wxGetTopLevelParent( this ),
-                                 wxString::Format( _( "The last commit has already been pushed to %s.\n\n"
-                                                      "Amending rewrites public history.  Anyone who pulled "
-                                                      "this commit will need to reset their copy." ),
-                                                   upstreamName ),
-                                 _( "Amend Published Commit?" ), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING | wxCENTER );
-
-        dlg.SetYesNoLabels( _( "Amend &Anyway" ), _( "Cancel" ) );
-
-        if( dlg.ShowModal() != wxID_YES )
-            return;
-    }
-
-    // Flush in-memory editor and project state so the amend captures the user's actual
-    // work instead of a stale on-disk version.
-    {
-        struct DirtyEditor
-        {
-            FRAME_T  frameType;
-            MAIL_T   saveMail;
-            wxString label;
-        };
-
-        const DirtyEditor candidates[] = {
-            { FRAME_SCH, MAIL_SCH_SAVE, _( "Schematic Editor" ) },
-            { FRAME_PCB_EDITOR, MAIL_PCB_SAVE, _( "PCB Editor" ) },
-        };
-
-        std::vector<const DirtyEditor*> dirty;
-
-        for( const DirtyEditor& d : candidates )
-        {
-            KIWAY_PLAYER* frame = m_Parent->Kiway().Player( d.frameType, false );
-
-            if( frame && frame->IsContentModified() )
-                dirty.push_back( &d );
-        }
-
-        if( !dirty.empty() )
-        {
-            wxString listed;
-
-            for( const DirtyEditor* d : dirty )
-                listed += wxString::Format( wxS( "\n    • %s" ), d->label );
-
-            wxRichMessageDialog dlg( wxGetTopLevelParent( this ),
-                                     wxString::Format( _( "The following editors have unsaved changes:%s\n\n"
-                                                          "Save them before amending?" ),
-                                                       listed ),
-                                     _( "Unsaved Changes" ),
-                                     wxYES_NO | wxCANCEL | wxYES_DEFAULT | wxICON_WARNING | wxCENTER );
-
-            dlg.SetYesNoCancelLabels( _( "&Save and Amend" ), _( "Amend &Anyway" ), _( "Cancel" ) );
-
-            int answer = dlg.ShowModal();
-
-            if( answer == wxID_CANCEL )
-                return;
-
-            if( answer == wxID_YES )
-            {
-                for( const DirtyEditor* d : dirty )
-                {
-                    std::string payload;
-                    m_Parent->Kiway().ExpressMail( d->frameType, d->saveMail, payload );
-
-                    if( payload != "success" )
-                    {
-                        DisplayErrorMessage( wxGetTopLevelParent( this ),
-                                             wxString::Format( _( "Could not save %s." ), d->label ) );
-                        return;
-                    }
-                }
-            }
-        }
-
-        m_Parent->GetSettingsManager()->SaveProject();
-    }
-
-    // Collect modified files for the dialog's checklist.
-    GIT_CONFIG_HANDLER configHandler( m_TreeProject->GitCommon() );
-    GitUserConfig      userConfig = configHandler.GetUserConfig();
-
-    GIT_STATUS_HANDLER             statusHandler( m_TreeProject->GitCommon() );
-    std::map<wxString, FileStatus> fileStatusMap = statusHandler.GetFileStatus();
-    wxString                       repoWorkDir = statusHandler.GetWorkingDirectory();
-    wxString                       projectPath = Prj().GetProjectPath();
-
-#ifdef _WIN32
-    projectPath.Replace( wxS( "\\" ), wxS( "/" ) );
-#endif
-
-    std::map<wxString, int> modifiedFiles;
-
-    for( const auto& [absPath, fileStatus] : fileStatusMap )
-    {
-        if( fileStatus.status == KIGIT_COMMON::GIT_STATUS::GIT_STATUS_CURRENT
-            || fileStatus.status == KIGIT_COMMON::GIT_STATUS::GIT_STATUS_CONFLICTED
-            || fileStatus.status == KIGIT_COMMON::GIT_STATUS::GIT_STATUS_IGNORED )
-        {
-            continue;
-        }
-
-        wxFileName fn( absPath );
-        wxString   relativePath = absPath;
-
-        if( relativePath.StartsWith( repoWorkDir ) )
-        {
-            relativePath = relativePath.Mid( repoWorkDir.length() );
-#ifdef _WIN32
-            relativePath.Replace( wxS( "\\" ), wxS( "/" ) );
-#endif
-        }
-
-        if( !KIGIT::PROJECT_GIT_UTILS::IsWithinProjectPath( absPath, projectPath ) )
-            continue;
-
-        if( fn.GetExt().CmpNoCase( FILEEXT::LockFileExtension ) == 0 )
-            continue;
-
-        if( fn.GetName().StartsWith( FILEEXT::LockFilePrefix ) || fn.GetName().EndsWith( FILEEXT::BackupFileSuffix ) )
-            continue;
-
-        if( fn.GetPath().Contains( Prj().GetProjectName() + wxT( "-backups" ) ) )
-            continue;
-
-        modifiedFiles.emplace( relativePath, fileStatus.gitStatus );
-    }
-
-    if( git_reference* headRefForDiff = nullptr; git_repository_head( &headRefForDiff, repo ) == GIT_OK )
-    {
-        KIGIT::GitReferencePtr headRefForDiffPtr( headRefForDiff );
-        git_commit*            lastCommit = nullptr;
-
-        if( git_reference_peel( (git_object**) &lastCommit, headRefForDiff, GIT_OBJECT_COMMIT ) == GIT_OK )
-        {
-            KIGIT::GitCommitPtr lastCommitPtr( lastCommit );
-            git_commit*         parentCommit = nullptr;
-            git_tree*           parentTree = nullptr;
-            git_tree*           lastTree = nullptr;
-
-            if( git_commit_parentcount( lastCommit ) > 0
-                && git_commit_parent( &parentCommit, lastCommit, 0 ) == GIT_OK )
-            {
-                git_commit_tree( &parentTree, parentCommit );
-            }
-
-            KIGIT::GitCommitPtr parentCommitPtr( parentCommit );
-            KIGIT::GitTreePtr   parentTreePtr( parentTree );
-
-            if( git_commit_tree( &lastTree, lastCommit ) == GIT_OK )
-            {
-                KIGIT::GitTreePtr lastTreePtr( lastTree );
-                git_diff*         diff = nullptr;
-
-                if( git_diff_tree_to_tree( &diff, repo, parentTree, lastTree, nullptr ) == GIT_OK )
-                {
-                    KIGIT::GitDiffPtr diffPtr( diff );
-
-                    KIGIT::CollectDiffDeltas( diff,
-                            [&modifiedFiles, &repoWorkDir, &projectPath]( const git_diff_delta& aDelta )
-                            {
-                                const char* path = aDelta.new_file.path ? aDelta.new_file.path
-                                                                        : aDelta.old_file.path;
-
-                                if( !path )
-                                    return;
-
-                                // Skip files from the previous commit that live outside the
-                                // current project directory (issue #15910).
-                                wxString absPath = repoWorkDir + wxString::FromUTF8( path );
-
-                                if( !KIGIT::PROJECT_GIT_UTILS::IsWithinProjectPath( absPath, projectPath ) )
-                                    return;
-
-                                int flag = GIT_STATUS_INDEX_MODIFIED;
-
-                                if( aDelta.status == GIT_DELTA_ADDED )
-                                    flag = GIT_STATUS_INDEX_NEW;
-                                else if( aDelta.status == GIT_DELTA_DELETED )
-                                    flag = GIT_STATUS_INDEX_DELETED;
-
-                                modifiedFiles[wxString::FromUTF8( path )] |= flag;
-                            } );
-                }
-            }
-        }
-    }
-
-    DIALOG_GIT_COMMIT dlg( wxGetTopLevelParent( this ), repo, userConfig.authorName, userConfig.authorEmail,
-                           modifiedFiles );
-    dlg.SetTitle( _( "Amend Last Commit" ) );
-    dlg.SetCommitMessage( headMessage );
-    dlg.SetFileSelectionRequired( false );
-
-    if( dlg.ShowModal() != wxID_OK )
-        return;
-
-    if( dlg.GetCommitMessage().IsEmpty() )
-    {
-        wxMessageBox( _( "Discarding amend due to empty commit message." ) );
-        return;
-    }
-
-    GIT_COMMIT_HANDLER commitHandler( repo );
-    CommitResult       result = commitHandler.PerformAmend( dlg.GetSelectedFiles(), dlg.GetCommitMessage(),
-                                                            dlg.GetAuthorName(), dlg.GetAuthorEmail() );
-
-    if( result != CommitResult::Success )
-    {
-        wxMessageBox( wxString::Format( _( "Failed to amend commit: %s" ), commitHandler.GetErrorString() ) );
-        return;
-    }
-
-    wxLogTrace( traceGit, wxS( "Amended commit" ) );
-    m_gitStatusTimer.Start( 500, wxTIMER_ONE_SHOT );
-}
-
-
-void PROJECT_TREE_PANE::onGitAddToIndex( wxCommandEvent& aEvent )
-{
-
-}
-
-
-bool PROJECT_TREE_PANE::canFileBeAddedToVCS( const wxString& aFile )
-{
-    if( !m_TreeProject->GetGitRepo() )
-        return false;
-
-    GIT_STATUS_HANDLER             statusHandler( m_TreeProject->GitCommon() );
-    std::map<wxString, FileStatus> fileStatusMap = statusHandler.GetFileStatus();
-
-    // Check if file is already tracked or staged
-    for( const auto& [filePath, fileStatus] : fileStatusMap )
-    {
-        if( filePath.EndsWith( aFile ) || filePath == aFile )
-        {
-            // File can be added if it's untracked
-            return fileStatus.status == KIGIT_COMMON::GIT_STATUS::GIT_STATUS_UNTRACKED;
-        }
-    }
-
-    // If file not found in status, it might be addable
-    return true;
-}
-
-
-void PROJECT_TREE_PANE::onGitSyncProject( wxCommandEvent& aEvent )
-{
-    wxLogTrace( traceGit, "Syncing project" );
-    git_repository* repo = m_TreeProject->GetGitRepo();
-
-    if( !repo )
-    {
-        wxLogTrace( traceGit, "sync: No git repository found" );
-        return;
-    }
-
-    GIT_SYNC_HANDLER handler( repo );
-    handler.PerformSync();
-}
-
-
-void PROJECT_TREE_PANE::onGitFetch( wxCommandEvent& aEvent )
-{
-    KIGIT_COMMON* gitCommon = m_TreeProject->GitCommon();
-
-    if( !gitCommon )
-        return;
-
-    while( true )
-    {
-        gitCommon->ClearAuthFailure();
-
-        GIT_PULL_HANDLER handler( gitCommon );
-
-        if( handler.PerformFetch() )
-        {
-            wxString remoteName = gitCommon->GetRemoteNameOrDefault();
-
-            showGitFeedback( remoteName.empty() ? _( "Fetched from remote." )
-                                                : wxString::Format( _( "Fetched from %s." ), remoteName ) );
-            break;
-        }
-
-        if( gitCommon->WasAuthFailure() && promptForGitCredentials( m_parent, gitCommon ) )
-            continue;
-
-        showGitFeedback( _( "Fetch failed." ) );
-        break;
-    }
-
-    m_gitStatusTimer.Start( 500, wxTIMER_ONE_SHOT );
-}
-
-
-void PROJECT_TREE_PANE::onGitResolveConflict( wxCommandEvent& aEvent )
-{
-    git_repository* repo = m_TreeProject->GetGitRepo();
-
-    if( !repo )
-        return;
-
-    GIT_RESOLVE_CONFLICT_HANDLER handler( repo );
-    handler.PerformResolveConflict();
-}
-
-
-void PROJECT_TREE_PANE::onGitRevertLocal( wxCommandEvent& aEvent )
-{
-    git_repository* repo = m_TreeProject->GetGitRepo();
-
-    if( !repo )
-        return;
-
-    GIT_REVERT_HANDLER handler( repo );
-    handler.PerformRevert();
-}
-
-
-void PROJECT_TREE_PANE::onGitRemoveFromIndex( wxCommandEvent& aEvent )
-{
-    git_repository* repo = m_TreeProject->GetGitRepo();
-
-    if( !repo )
-        return;
-
-    GIT_REMOVE_FROM_INDEX_HANDLER handler( repo );
-    handler.PerformRemoveFromIndex();
-}
-
-
-void PROJECT_TREE_PANE::onRunSelectedJobsFile(wxCommandEvent& event)
-{
-
 }
 
 
@@ -3214,47 +2982,24 @@ void PROJECT_TREE_PANE::onGitSyncTimer( wxTimerEvent& aEvent )
     if( !gitSettings.enableGit || gitSettings.updatInterval <= 0 || !m_TreeProject )
         return;
 
-    // Skip the tick rather than stack a second fetch; assigning over a running std::async
-    // future blocks in its destructor, here on the UI thread.
-    if( m_gitSyncTask.valid()
-            && m_gitSyncTask.wait_for( std::chrono::seconds( 0 ) ) != std::future_status::ready )
+    // Pin the session on the UI thread, so a concurrent release cannot free it while
+    // PerformFetch() is inside it.
+    std::shared_ptr<KIGIT_COMMON> common = gitCommon();
+
+    if( !common->GetRepo() )
     {
-        wxLogTrace( traceGit, "onGitSyncTimer: previous fetch still running, skipping" );
-        m_gitSyncTimer.Start( gitSettings.updatInterval * 60 * 1000, wxTIMER_ONE_SHOT );
-        return;
+        wxLogTrace( traceGit, "onGitSyncTimer: No git repository found" );
     }
-
-    if( std::shared_ptr<KIGIT_COMMON> gitCommon = m_TreeProject->GitCommonPtr() )
-        gitCommon->SetCancelled( false );
-
-    // Never the shared compute pool; a libgit2 network read parked there stalls DRC, zone
-    // filling and library loading.
-    m_gitSyncTask = std::async( std::launch::async, [this]()
+    else if( m_gitSync->IsBusy() && m_gitSyncSession.lock() == common )
     {
-        // Pin a shared handle so a concurrent releaseGitRepo() cannot free the common while
-        // PerformFetch() is inside it holding the action mutex.
-        std::shared_ptr<KIGIT_COMMON> gitCommon = m_TreeProject->GitCommonPtr();
-
-        if( !gitCommon || !gitCommon->GetRepo() )
-        {
-            wxLogTrace( traceGit, "onGitSyncTimer: No git repository found" );
-            return;
-        }
-
-        // Check if cancellation was requested (e.g., during shutdown)
-        if( gitCommon->IsCancelled() )
-        {
-            wxLogTrace( traceGit, "onGitSyncTimer: Cancelled" );
-            return;
-        }
-
-        GIT_PULL_HANDLER handler( gitCommon.get() );
-        handler.PerformFetch();
-
-        // Only schedule the follow-up work if not cancelled
-        if( !gitCommon->IsCancelled() )
-            CallAfter( [this]() { gitStatusTimerHandler(); } );
-    } );
+        // A fetch abandoned with an earlier project may never return, so only one on this
+        // session holds back the next
+        wxLogTrace( traceGit, "onGitSyncTimer: previous fetch still running, skipping" );
+    }
+    else
+    {
+        startGitSync( common );
+    }
 
     wxLogTrace( traceGit, "onGitSyncTimer: Restarting git sync timer" );
     // We store the timer interval in minutes but wxTimer uses milliseconds
@@ -3262,18 +3007,123 @@ void PROJECT_TREE_PANE::onGitSyncTimer( wxTimerEvent& aEvent )
 }
 
 
+void PROJECT_TREE_PANE::startGitSync( const std::shared_ptr<KIGIT_COMMON>& aCommon )
+{
+    struct SYNC_RESULT
+    {
+        bool                         fetched = false;
+        std::optional<KIGIT_FAILURE> kind;
+        wxString                     summary;
+    };
+
+    auto result = std::make_shared<SYNC_RESULT>();
+    m_gitSyncSession = aCommon;
+
+    // Never the shared compute pool. A libgit2 network read parked there stalls DRC, zone
+    // filling and library loading.
+    m_gitSync->Start(
+            "fetch " + Prj().GetProjectPath().utf8_string(),
+            [common = aCommon, result]( const KIGIT_COMMON::CANCEL_TOKEN& aToken )
+            {
+                if( common->IsShuttingDown() )
+                {
+                    wxLogTrace( traceGit, "startGitSync: Cancelled" );
+                    return;
+                }
+
+                // A throw would skip the completion and leave every later tick skipped as busy
+                try
+                {
+                    GIT_PULL_HANDLER handler( common.get() );
+                    handler.SetCancelToken( aToken );
+                    result->fetched = handler.PerformFetch();
+                    result->kind = handler.GetFailureKind();
+                    result->summary = handler.PopError().summary;
+                }
+                catch( ... )
+                {
+                    wxLogTrace( traceGit, "startGitSync: fetch threw" );
+                }
+            },
+            [this, common = aCommon, result]()
+            {
+                // The project may have closed or changed while queued
+                if( common->IsShuttingDown() || common != gitCommon() )
+                    return;
+
+                reportGitSyncResult( result->fetched, result->kind, result->summary );
+                gitStatusTimerHandler();
+
+                // The panels show whether the remote is ahead, and the fetch
+                // just moved the remote refs.
+                common->NotifyRefreshListeners();
+            } );
+}
+
+
+void PROJECT_TREE_PANE::reportGitSyncResult( bool aFetched, std::optional<KIGIT_FAILURE> aKind,
+                                             const wxString& aSummary )
+{
+    KISTATUSBAR* statusBar = dynamic_cast<KISTATUSBAR*>( m_Parent->GetStatusBar() );
+
+    if( aFetched )
+    {
+        KIGIT::ClearSyncWarnings( m_Parent );
+        return;
+    }
+
+    // A busy repository or a closing project is not something to warn about
+    if( !statusBar || !aKind || *aKind == KIGIT_FAILURE::CANCELLED )
+        return;
+
+    // The timer fires every few minutes, and the same failure each time would bury every other warning. The list
+    // itself is the record, so anything that clears it lets the next failure show again
+    std::map<wxString, std::vector<KI_ERROR>> shown = statusBar->GetWarningMessages();
+
+    for( const KI_ERROR& existing : shown[KIGIT::SYNC_WARNING_SOURCE] )
+    {
+        if( existing.GetTitle() == aSummary )
+            return;
+    }
+
+    KI_ERROR warning;
+    warning.SetTitle( aSummary );
+    warning.SetSeverity( RPT_SEVERITY_WARNING );
+    statusBar->AddWarningMessages( KIGIT::SYNC_WARNING_SOURCE, { warning } );
+}
+
+
 void PROJECT_TREE_PANE::gitStatusTimerHandler()
 {
-    // Check if git is still available and not cancelled before spawning background work
-    KIGIT_COMMON* gitCommon = m_TreeProject ? m_TreeProject->GitCommon() : nullptr;
-
-    if( !gitCommon || gitCommon->IsCancelled() )
+    if( !m_TreeProject )
         return;
+
+    // Pin the session on the UI thread, so a concurrent release cannot free it while
+    // the status worker is using it.
+    std::shared_ptr<KIGIT_COMMON> common = gitCommon();
+
+    if( common->IsShuttingDown() )
+        return;
+
+    // Overwriting a still-running task's future abandons a task that holds a raw pointer to this
+    // pane, and the destructor would no longer wait for it.
+    if( gitTaskStillRunning( m_gitStatusIconTask ) )
+    {
+        // The running pass may have read the status before this change, so look again after it
+        m_gitStatusTimer.Start( 500, wxTIMER_ONE_SHOT );
+        return;
+    }
 
     updateTreeCache();
     thread_pool& tp = GetKiCadThreadPool();
 
-    m_gitStatusIconTask = tp.submit_task( [this]() { updateGitStatusIconMap(); } );
+    wxString projectFullName = Prj().GetProjectFullName();
+
+    m_gitStatusIconTask = tp.submit_task(
+            [this, common, projectFullName]()
+            {
+                updateGitStatusIconMap( common, projectFullName );
+            } );
 }
 
 void PROJECT_TREE_PANE::onGitStatusTimer( wxTimerEvent& aEvent )
@@ -3284,21 +3134,4 @@ void PROJECT_TREE_PANE::onGitStatusTimer( wxTimerEvent& aEvent )
         return;
 
     gitStatusTimerHandler();
-}
-
-
-void PROJECT_TREE_PANE::showGitFeedback( const wxString& aText )
-{
-    if( m_Parent )
-    {
-        m_Parent->SetStatusText( aText, 0 );
-        m_gitFeedbackTimer.Start( 8000, wxTIMER_ONE_SHOT );
-    }
-}
-
-
-void PROJECT_TREE_PANE::onGitFeedbackTimer( wxTimerEvent& aEvent )
-{
-    if( m_Parent )
-        m_Parent->PrintPrjInfo();
 }

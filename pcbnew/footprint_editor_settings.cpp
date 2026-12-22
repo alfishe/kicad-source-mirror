@@ -20,6 +20,7 @@
 
 #include "footprint_editor_settings.h"
 
+#include <board_design_settings_defaults.h>
 #include <project/board_project_settings_params.h>
 #include <settings/color_settings.h>
 #include <common.h>
@@ -108,6 +109,11 @@ FOOTPRINT_EDITOR_SETTINGS::FOOTPRINT_EDITOR_SETTINGS() :
 
     m_params.emplace_back( new PARAM<bool>( "pcb_display.pad_numbers",
             &m_ViewersDisplay.m_DisplayPadNumbers, true ) );
+
+    m_params.emplace_back( new PARAM<bool>( "pcb_display.pad_clearance", &m_ViewersDisplay.m_PadClearance, true ) );
+
+    m_params.emplace_back( new PARAM<bool>( "pcb_display.pad_use_via_color_for_normal_th_padstacks",
+                                            &m_ViewersDisplay.m_UseViaColorForNormalTHPadstacks, false ) );
 
     m_params.emplace_back( new PARAM<int>( "editing.magnetic_pads",
             reinterpret_cast<int*>( &m_MagneticItems.pads ),

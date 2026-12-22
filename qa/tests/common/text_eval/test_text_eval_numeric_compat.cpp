@@ -592,6 +592,8 @@ BOOST_AUTO_TEST_CASE( ActualUnitParsing )
 /**
  * Test unit parsing edge cases and error handling
  */
+#if !defined( __MINGW32__ ) // on mingw use of boost::unit_test::disabled() or enabled()
+                            // creates serious link issues
 BOOST_AUTO_TEST_CASE( UnitParsingEdgeCases, * boost::unit_test::enabled() )
 {
     EXPRESSION_EVALUATOR evaluator_mm( EDA_UNITS::MM );
@@ -623,6 +625,7 @@ BOOST_AUTO_TEST_CASE( UnitParsingEdgeCases, * boost::unit_test::enabled() )
     result = evaluator_mm.Evaluate( "@{1um}" );
     BOOST_CHECK_EQUAL( result, "0.001" );  // 1 um = 0.001 mm
 }
+#endif
 
 BOOST_AUTO_TEST_CASE( NumericEvaluatorCompatibility )
 {
@@ -736,6 +739,33 @@ BOOST_AUTO_TEST_CASE( UnitParsingPriority )
     // 100thou should equal 2.54mm
     result = evaluator_mm.Evaluate( "@{100thou}" );
     BOOST_CHECK_CLOSE( wxAtof( result ), 2.54, 0.01 );
+}
+
+/**
+ * Component values in RKM notation, where the multiplier letter doubles as the decimal point.
+ */
+BOOST_AUTO_TEST_CASE( RkmComponentValues )
+{
+    const std::vector<std::pair<wxString, double>> cases = {
+        { "@{330R/2}", 165.0 }, { "@{3k3/2}", 1650.0 }, { "@{3M3}", 3.3e6 },
+        { "@{4F7}", 4.7 },      { "@{3E3}", 3000.0 },   { "@{1E+sqrt(4)}", 1e18 },
+    };
+
+    for( const auto& [input, expected] : cases )
+    {
+        EXPRESSION_EVALUATOR evaluator;
+        wxString             result = evaluator.Evaluate( input );
+
+        BOOST_TEST_CONTEXT( input )
+        {
+            BOOST_CHECK( !evaluator.HasErrors() );
+            BOOST_CHECK_CLOSE( wxAtof( result ), expected, 0.01 );
+        }
+    }
+
+    EXPRESSION_EVALUATOR evaluator;
+    evaluator.Evaluate( "@{1Rin}" );
+    BOOST_CHECK( evaluator.HasErrors() );
 }
 
 BOOST_AUTO_TEST_SUITE_END()

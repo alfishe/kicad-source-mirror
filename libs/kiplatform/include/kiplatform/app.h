@@ -64,14 +64,6 @@ namespace KIPLATFORM
         bool AttachConsole( bool aTryAlloc );
 
         /**
-         * Checks if the Operating System is explicitly unsupported and we want to prevent
-         * users from sending bug reports and show them a disclaimer on startup.
-         *
-         * @return true if unsupported
-         */
-        bool IsOperatingSystemUnsupported();
-
-        /**
          * Registers the application for restart with the OS with the given command line string to pass as args
          *
          * @param aCommandLine is string the OS will invoke the application with
@@ -127,6 +119,24 @@ namespace KIPLATFORM
          * @param aPath is the full path to insert
          */
         void AddDynamicLibrarySearchPath( const wxString& aPath );
+
+        /**
+         * Raise or lower the scheduling priority of the calling thread.
+         *
+         * Raising it may need privileges the process does not have.
+         *
+         * @param aRaise is true to schedule the thread above normal, false to schedule it below.
+         * @return true if the priority was changed.
+         */
+        bool SetCurrentThreadPriority( bool aRaise );
+
+        /**
+         * End the process at once with the given exit code, skipping static destruction, atexit handlers and
+         * library unload.  For use after the application has flushed what it needs to keep.
+         *
+         * @param aExitCode is the process exit code
+         */
+        [[noreturn]] void TerminateWithCode( int aExitCode );
     }
 }
 

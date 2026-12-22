@@ -18,6 +18,7 @@
  */
 
 #include <boost/test/unit_test.hpp>
+#include <qa_utils/file_utils.h>
 
 #include <pcbnew_utils/board_file_utils.h>
 
@@ -56,14 +57,12 @@ static const char* DRU_TEXT = R"((version 1)
 
 namespace
 {
-size_t runReturnPathDrc( const char* aBoardFile, const wxString& aChainName,
-                         const wxString& aChainTag,
+size_t runReturnPathDrc( const char* aBoardFile, const wxString& aChainName, const wxString& aChainTag,
                          const std::string& aSubdir )
 {
     namespace fs = std::filesystem;
-    fs::path tmpDir = fs::temp_directory_path() / aSubdir;
-    fs::create_directories( tmpDir );
-    fs::path druPath = tmpDir / "ret.kicad_dru";
+    KI_TEST::SCOPED_TEMP_DIR tmpDir( wxString::FromUTF8( aSubdir ) );
+    fs::path                 druPath = tmpDir.Path() / "ret.kicad_dru";
 
     {
         std::ofstream out( druPath );
@@ -103,7 +102,7 @@ size_t runReturnPathDrc( const char* aBoardFile, const wxString& aChainName,
                     markerCount++;
             } );
 
-    drcEngine->RunTests( EDA_UNITS::MM, true, false );
+    drcEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
     fs::remove( druPath );
 
@@ -117,18 +116,14 @@ BOOST_AUTO_TEST_SUITE( DRCReturnPathPerSegment )
 
 BOOST_AUTO_TEST_CASE( PartiallyShadowedTrunkReportsOneMarker )
 {
-    size_t n = runReturnPathDrc( PARTIAL_PCB, wxS( "/CHAIN_PARTIAL" ),
-                                 wxS( "PARTIAL" ),
-                                 "kicad_drc_ret_partial" );
+    size_t n = runReturnPathDrc( PARTIAL_PCB, wxS( "/CHAIN_PARTIAL" ), wxS( "PARTIAL" ), "kicad_drc_ret_partial" );
     BOOST_CHECK_EQUAL( n, 1u );
 }
 
 
 BOOST_AUTO_TEST_CASE( FullyUnshadowedTrunkReportsOneMarker )
 {
-    size_t n = runReturnPathDrc( FULLY_UNSHADOWED_PCB, wxS( "/CHAIN_FULL" ),
-                                 wxS( "FULL" ),
-                                 "kicad_drc_ret_full" );
+    size_t n = runReturnPathDrc( FULLY_UNSHADOWED_PCB, wxS( "/CHAIN_FULL" ), wxS( "FULL" ), "kicad_drc_ret_full" );
     BOOST_CHECK_EQUAL( n, 1u );
 }
 

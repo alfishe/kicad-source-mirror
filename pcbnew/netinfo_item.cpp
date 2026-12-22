@@ -96,7 +96,11 @@ void NETINFO_ITEM::ResolveTerminalPads( BOARD* aBoard )
 {
     for( int i = 0; i < 2; ++i )
     {
-        if( m_terminalPads[i] || m_terminalPadUuids[i] == niluuid )
+        if( m_terminalPads[i] )
+            continue;
+
+        // A nil UUID names no pad, so the whole board scan can only fail.
+        if( m_terminalPadUuids[i] == niluuid )
             continue;
 
         if( aBoard )

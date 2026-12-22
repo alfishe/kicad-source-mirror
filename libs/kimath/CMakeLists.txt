@@ -47,8 +47,14 @@ set( KIMATH_SRCS
     src/geometry/vertex_set.cpp
 
 
-    src/math/vector2.cpp
     src/math/util.cpp
+)
+
+# These instantiate Clipper2's header math, which must round like the library (see thirdparty/clipper2)
+set_source_files_properties(
+    src/geometry/shape_line_chain.cpp
+    src/geometry/shape_poly_set.cpp
+    PROPERTIES COMPILE_OPTIONS $<$<COMPILE_LANG_AND_ID:CXX,GNU>:-ffp-contract=off>
 )
 
 # Include the other smaller math libraries in this one for convenience

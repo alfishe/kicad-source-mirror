@@ -20,6 +20,8 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <set>
+
 #include <tool/actions.h>
 #include <tool/action_menu.h>
 #include <footprint_edit_frame.h>
@@ -42,6 +44,33 @@
 #include <wx/log.h>
 
 #include <toolbars_footprint_editor.h>
+
+void FOOTPRINT_EDIT_TOOLBAR_SETTINGS::Load()
+{
+    TOOLBAR_SETTINGS::Load();
+
+    // Older custom toolbars can still reference these retired actions.
+    static const std::set<std::string> retiredActions = {
+        "pcbnew.PadTool.defaultPadProperties",
+    };
+
+    auto isRetiredAction = []( const TOOLBAR_ITEM& aItem )
+    {
+        return aItem.m_Type == TOOLBAR_ITEM_TYPE::TOOL && retiredActions.contains( aItem.m_ActionName );
+    };
+
+    for( auto& [loc, config] : m_toolbars )
+    {
+        std::erase_if( config.m_toolbarItems, isRetiredAction );
+
+        for( TOOLBAR_ITEM& item : config.m_toolbarItems )
+        {
+            if( item.m_Type == TOOLBAR_ITEM_TYPE::TB_GROUP )
+                std::erase_if( item.m_GroupItems, isRetiredAction );
+        }
+    }
+}
+
 
 std::optional<TOOLBAR_CONFIGURATION> FOOTPRINT_EDIT_TOOLBAR_SETTINGS::DefaultToolbarConfig( TOOLBAR_LOC aToolbar )
 {
@@ -104,7 +133,12 @@ std::optional<TOOLBAR_CONFIGURATION> FOOTPRINT_EDIT_TOOLBAR_SETTINGS::DefaultToo
               .AddAction( ACTIONS::selectSetLasso ) );
 
         config.AppendSeparator()
-              .AppendAction( PCB_ACTIONS::placePad )
+              .AppendGroup( TOOLBAR_GROUP_CONFIG( _( "Pads" ) )
+                            .AddAction( PCB_ACTIONS::placePad )
+                            .AddAction( PCB_ACTIONS::placeThtPad )
+                            .AddAction( PCB_ACTIONS::placeSmdPad )
+                            .AddAction( PCB_ACTIONS::placeNpthPad )
+                            .AddAction( PCB_ACTIONS::placePasteAperturePad ) )
               .AppendAction( PCB_ACTIONS::drawRuleArea );
 
         config.AppendSeparator()
@@ -202,7 +236,6 @@ std::optional<TOOLBAR_CONFIGURATION> FOOTPRINT_EDIT_TOOLBAR_SETTINGS::DefaultToo
         config.AppendSeparator()
               .AppendAction( PCB_ACTIONS::footprintProperties )
               .AppendAction( PCB_ACTIONS::padTable )
-              .AppendAction( PCB_ACTIONS::defaultPadProperties )
               .AppendAction( ACTIONS::showDatasheet )
               .AppendAction( PCB_ACTIONS::checkFootprint );
 
@@ -251,10 +284,8 @@ void FOOTPRINT_EDIT_FRAME::configureToolbars()
     auto pluginControlFactory =
             [this]( ACTION_TOOLBAR* aToolbar )
             {
-                bool haveApiPlugins = Pgm().GetCommonSettings()->m_Api.enable_server
-                                        && !Pgm().GetPluginManager().GetActionsForScope( PluginActionScope() ).empty();
-
-                if( haveApiPlugins )
+                if( Pgm().GetCommonSettings()->m_Api.enable_server
+                    && !Pgm().GetPluginManager().GetActionsForScope( PluginActionScope(), true ).empty() )
                 {
                     aToolbar->AddScaledSeparator( aToolbar->GetParent() );
                     AddApiPluginTools( aToolbar );

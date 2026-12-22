@@ -202,7 +202,7 @@ private:
 
 
 /// @brief A duplicate of aItem added to aCommit (a group with its members); nullptr for kinds
-/// that do not copy
+/// that do not copy, and for a group with nothing in it to copy
 BOARD_ITEM* duplicate( BOARD_ITEM* aItem, BOARD_COMMIT& aCommit )
 {
     BOARD_ITEM* dupe = nullptr;
@@ -210,6 +210,10 @@ BOARD_ITEM* duplicate( BOARD_ITEM* aItem, BOARD_COMMIT& aCommit )
     if( aItem->Type() == PCB_GROUP_T )
     {
         dupe = static_cast<PCB_GROUP*>( aItem )->DeepDuplicate( true, &aCommit );
+
+        if( !dupe )
+            return nullptr;
+
         dupe->RunOnChildren( [&]( BOARD_ITEM* aChild ) { aCommit.Add( aChild ); }, RECURSE_MODE::RECURSE );
     }
     else
@@ -590,7 +594,11 @@ static KOPENAPI_RESULT h_pcb_array( KOPENAPI_CONTEXT& aCtx, const nlohmann::json
 
         for( BOARD_ITEM* item : items )
         {
-            BOARD_ITEM*                    dupe = duplicate( item, commit );
+            BOARD_ITEM* dupe = duplicate( item, commit );
+
+            if( !dupe )
+                continue;
+
             const ARRAY_OPTIONS::TRANSFORM t = opts->GetTransform( n, item->GetPosition() );
 
             dupe->Move( t.m_offset );
@@ -677,6 +685,10 @@ static KOPENAPI_RESULT h_pcb_duplicate( KOPENAPI_CONTEXT& aCtx, const nlohmann::
     for( BOARD_ITEM* item : items )
     {
         BOARD_ITEM* dupe = duplicate( item, commit );
+
+        if( !dupe )
+            continue;
+
         dupe->Move( delta );
 
         if( reannotate )

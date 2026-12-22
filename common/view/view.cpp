@@ -36,12 +36,21 @@
 #include <gal/definitions.h>
 #include <gal/graphics_abstraction_layer.h>
 #include <gal/painter.h>
+#include <geometry/shape_poly_set.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bitset>
+#include <chrono>
+#include <cinttypes>
+#include <cmath>
+#include <limits>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
 #include <core/profile.h>
+
 
 #ifdef KICAD_GAL_PROFILE
 #include <wx/log.h>
@@ -59,6 +68,7 @@ public:
         m_view( nullptr ),
         m_flags( KIGFX::VISIBLE ),
         m_requiredUpdate( KIGFX::NONE ),
+        m_pendingIndex( -1 ),
         m_drawPriority( 0 ),
         m_cachedIndex( -1 ),
         m_groups( nullptr ),
@@ -210,8 +220,9 @@ private:
     }
 
     VIEW*                m_view;             ///< Current dynamic view the item is assigned to.
-    int                  m_flags;            ///< Visibility flags
-    int                  m_requiredUpdate;   ///< Flag required for updating
+    int16_t              m_flags;            ///< Visibility flags
+    int16_t              m_requiredUpdate;   ///< Flag required for updating
+    int                  m_pendingIndex;     // Place in the view's pending list, or -1
     int                  m_drawPriority;     ///< Order to draw this item in a layer, lowest first
     int                  m_cachedIndex;      ///< Cached index in m_allItems.
 
@@ -235,6 +246,64 @@ private:
 
     VIEW_RTREE::KEY      m_bbox;             /// The box the item was inserted with, for removals.
 };
+
+
+struct RETAINED_ORDER_ITEM
+{
+    VIEW_ITEM*           item;
+    int                  layer;
+    int                  group;
+    RETAINED_GROUP_ORDER order;
+};
+
+
+static RETAINED_GROUP_ORDER retainedOrderKey( VIEW_ITEM* aItem, int aPriority, const VIEW_RTREE::KEY& aBBox,
+                                               bool aUseDrawPriority, bool aReverseDrawOrder,
+                                               double aLodScale )
+{
+    RETAINED_GROUP_ORDER key;
+    key.priority = aUseDrawPriority ? ( aReverseDrawOrder ? -int64_t( aPriority ) : int64_t( aPriority ) ) : 0;
+
+    key.bbox = { aBBox.min[0], aBBox.min[1], aBBox.max[0], aBBox.max[1] };
+    key.className = aItem->GetClass();
+    key.lodScale = std::isnan( aLodScale ) ? std::numeric_limits<double>::infinity() : aLodScale;
+    key.tiebreak = aItem->ViewOrderTiebreak();
+
+    return key;
+}
+
+
+template <typename T>
+static void sortRetainedOrder( VIEW* aView, std::vector<T>& aEntries )
+{
+    std::sort( aEntries.begin(), aEntries.end(), []( const T& a, const T& b )
+               {
+                   return a.order < b.order;
+               } );
+
+    for( size_t first = 0; first < aEntries.size(); )
+    {
+        size_t last = first + 1;
+
+        while( last < aEntries.size() && aEntries[first].order.SamePrefix( aEntries[last].order ) )
+            ++last;
+
+        if( last - first > 1 )
+        {
+            for( size_t i = first; i < last; ++i )
+            {
+                T& entry = aEntries[i];
+                entry.order.contentHash = aView->GetGAL()->GroupContentFingerprint( entry.group );
+                entry.order.contentTie = true;
+            }
+
+            std::sort( aEntries.begin() + first, aEntries.begin() + last,
+                       []( const T& a, const T& b ) { return a.order < b.order; } );
+        }
+
+        first = last;
+    }
+}
 
 
 void VIEW::OnDestroy( VIEW_ITEM* aItem )
@@ -266,9 +335,8 @@ VIEW::VIEW() :
     m_nextDrawPriority( 0 ),
     m_reverseDrawOrder( false ),
     m_hasPendingItemUpdates( false ),
-    m_pendingScanAll( false )
+    m_cameraDirtyOnly( false )
 {
-
     // Set m_boundary to define the max area size. The default area size
     // is defined here as the max value of a int.
     // this is a default value acceptable for Pcbnew and Gerbview, but too large for Eeschema.
@@ -307,14 +375,14 @@ VIEW::VIEW() :
 
     SortOrderedLayers();
 
-    m_preview.reset( new KIGFX::VIEW_GROUP() );
-    Add( m_preview.get() );
+    InitPreview();
 }
 
 
 VIEW::~VIEW()
 {
-    Remove( m_preview.get() );
+    for( KIGFX::VIEW_GROUP* group : previewGroups() )
+        Remove( group );
 }
 
 
@@ -332,6 +400,7 @@ void VIEW::Add( VIEW_ITEM* aItem, int aDrawPriority )
         previous->unlinkItem( aItem );
 
     aItem->m_viewPrivData->m_view = this;
+    aItem->m_viewPrivData->m_pendingIndex = -1;
     aItem->m_viewPrivData->m_drawPriority = aDrawPriority;
     const BOX2I bbox = aItem->ViewBBox();
     aItem->m_viewPrivData->m_bbox = VIEW_RTREE::Key( bbox );
@@ -357,6 +426,9 @@ void VIEW::Add( VIEW_ITEM* aItem, int aDrawPriority )
         l.items->Insert( aItem, bbox );
         MarkTargetDirty( l.target );
     }
+
+    // The camera-reuse path would replay a scene without this item.
+    markSceneEdited();
 
     SetVisible( aItem, true );
     Update( aItem, KIGFX::INITIAL_ADD );
@@ -390,6 +462,7 @@ void VIEW::AddBatch( const std::vector<VIEW_ITEM*>& aItems )
             previous->unlinkItem( item );
 
         item->m_viewPrivData->m_view = this;
+        item->m_viewPrivData->m_pendingIndex = -1;
         item->m_viewPrivData->m_drawPriority = drawPriority;
         const BOX2I bbox = item->ViewBBox();
         item->m_viewPrivData->m_bbox = VIEW_RTREE::Key( bbox );
@@ -421,6 +494,9 @@ void VIEW::AddBatch( const std::vector<VIEW_ITEM*>& aItems )
         MarkTargetDirty( l.target );
     }
 
+    if( !aItems.empty() )
+        markSceneEdited();
+
     // Phase 3: Set visibility and queue initial invalidation.
     // INITIAL_ADD is required even though VIEW_ITEM_DATA defaults VISIBLE=true (making
     // SetVisible a no-op). Without it, items reused after VIEW::Clear() retain stale GAL
@@ -447,7 +523,6 @@ void VIEW::unlinkItem( VIEW_ITEM* aItem )
     {
         if( aItem->m_viewPrivData->m_view != nullptr && aItem->m_viewPrivData->m_view != this )
         {
-            wxLogDebug( wxT( "VIEW::Remove: item %s belongs to a different view" ), aItem->GetClass() );
             return;
         }
 
@@ -463,6 +538,12 @@ void VIEW::unlinkItem( VIEW_ITEM* aItem )
         else
         {
             item = std::find( m_allItems->begin(), m_allItems->end(), aItem );
+        }
+
+        if( aItem->m_viewPrivData->m_pendingIndex >= 0 )
+        {
+            m_pendingItems[aItem->m_viewPrivData->m_pendingIndex] = nullptr;
+            aItem->m_viewPrivData->m_pendingIndex = -1;
         }
 
         if( item != m_allItems->end() )
@@ -485,9 +566,6 @@ void VIEW::unlinkItem( VIEW_ITEM* aItem )
                 for( size_t idx = 0; idx < m_allItems->size(); idx++ )
                     ( *m_allItems )[idx]->m_viewPrivData->m_cachedIndex = idx;
 
-                m_pendingItems.clear();
-                m_pendingScanAll = true;
-
                 s_gcCounter = 0;
             }
         }
@@ -509,6 +587,9 @@ void VIEW::unlinkItem( VIEW_ITEM* aItem )
 
         aItem->m_viewPrivData->deleteGroups();
         aItem->m_viewPrivData->m_view = nullptr;
+
+        // The camera-reuse path would still draw the removed item.
+        markSceneEdited();
     }
 }
 
@@ -518,10 +599,168 @@ void VIEW::SetRequired( int aLayerId, int aRequiredId, bool aRequired )
     wxCHECK( (unsigned) aLayerId < m_layers.size(), /*void*/ );
     wxCHECK( (unsigned) aRequiredId < m_layers.size(), /*void*/ );
 
-    if( aRequired )
-        m_layers[aLayerId].requiredLayers.insert( aRequiredId );
-    else
-        m_layers[aLayerId].requiredLayers.erase( aRequired );
+    std::set<int>& required = m_layers[aLayerId].requiredLayers;
+    const bool     changed = aRequired ? required.insert( aRequiredId ).second : required.erase( aRequiredId ) > 0;
+
+    // redrawRect() skips layers whose required layers are hidden, so the cached output is stale.
+    if( changed )
+        layerStateChanged( aLayerId );
+}
+
+
+void VIEW::layerStateChanged( int aLayer )
+{
+    if( !m_gal || !m_gal->HasRetainedScene() )
+    {
+        if( IsCached( aLayer ) )
+        {
+            MarkGeometryDirty();
+            MarkStaticDirty();
+        }
+
+        return;
+    }
+
+    m_sceneLayersStale = true;
+    m_lodRefreshLayers.push_back( aLayer );
+
+    // Items of the kept non-cached targets can read the layer's visibility as well
+    MarkTargetDirty( TARGET_CACHED );
+    MarkTargetDirty( TARGET_NONCACHED );
+    MarkTargetDirty( TARGET_OVERLAY );
+    markSceneEdited();
+}
+
+
+void VIEW::noteLodRead( int aLayer ) const
+{
+    if( aLayer < 0 || aLayer >= VIEW_MAX_LAYERS )
+        return;
+
+    std::vector<bool>& readers = m_lodReads[aLayer];
+
+    if( readers.empty() )
+        readers.resize( VIEW_MAX_LAYERS );
+
+    readers[m_lodProbeLayer] = true;
+}
+
+
+void VIEW::SyncRetainedScene()
+{
+    if( !m_gal || !m_gal->HasRetainedScene() )
+        return;
+
+    m_gal->SetSceneScale( m_scale );
+    m_gal->SetSceneDrawOrdered( m_useDrawPriority );
+
+    if( m_sceneLayersStale )
+    {
+        for( const auto& [id, l] : m_layers )
+        {
+            const bool drawn = l.target == TARGET_CACHED && l.visible && areRequiredLayersEnabled( id );
+
+            m_gal->SetSceneLayerState( id, l.renderingOrder, drawn, l.hasNegatives );
+
+            COLOR4D toward;
+            double  keep = 1.0;
+
+            if( l.target == TARGET_CACHED && m_painter && m_painter->GetSettings()->GetLayerDim( id, toward, keep ) )
+                m_gal->SetSceneLayerDim( id, toward, keep );
+            else
+                m_gal->SetSceneLayerDim( id, COLOR4D::BLACK, 1.0 );
+        }
+
+        m_sceneLayersStale = false;
+    }
+
+    if( m_lodRefreshLayers.empty() )
+        return;
+
+    // A rebuild asks every item anyway
+    if( m_gal->HasStaticRebuildPending() || m_lodReads.empty() )
+    {
+        m_lodRefreshLayers.clear();
+        return;
+    }
+
+    if( !m_gal->IsVisible() || !m_gal->IsInitialized() )
+        return;
+
+    GAL_UPDATE_CONTEXT ctx( m_gal );
+
+    if( !ctx.IsUpdating() )
+        return;
+
+    SyncLayerVisibilityCache();
+
+    std::vector<bool> readers( VIEW_MAX_LAYERS );
+
+    for( int read : m_lodRefreshLayers )
+    {
+        auto it = m_lodReads.find( read );
+
+        if( it == m_lodReads.end() )
+            continue;
+
+        for( int reader = 0; reader < VIEW_MAX_LAYERS; ++reader )
+        {
+            if( it->second[reader] )
+                readers[reader] = true;
+        }
+    }
+
+    m_lodRefreshLayers.clear();
+
+    BOX2I everywhere;
+    everywhere.SetMaximum();
+
+    for( auto& [id, l] : m_layers )
+    {
+        if( !readers[id] || l.target != TARGET_CACHED )
+            continue;
+
+        const int layer = id;
+
+        auto place = [&]( VIEW_ITEM* aItem ) -> bool
+        {
+            placeCachedGroup( aItem, layer );
+            return true;
+        };
+
+        l.items->Query( everywhere, place );
+    }
+}
+
+
+void VIEW::MarkStaticDirty()
+{
+    if( !m_gal )
+        return;
+
+    m_gal->MarkStaticDirty();
+
+    // Whatever rebuilds the cached scene, such as showing a layer, can also change what the kept
+    // non-cached targets draw
+    if( m_gal->HasRetainedScene() )
+    {
+        MarkTargetDirty( TARGET_NONCACHED );
+        MarkTargetDirty( TARGET_OVERLAY );
+        m_sceneLayersStale = true;
+    }
+}
+
+
+void VIEW::markSceneEdited()
+{
+    // Slots are handed out in arrival order, which cannot follow a draw priority
+    if( !m_gal || !m_gal->HasRetainedScene() || m_useDrawPriority )
+    {
+        MarkGeometryDirty();
+        return;
+    }
+
+    m_cameraDirtyOnly = false;
 }
 
 
@@ -621,17 +860,24 @@ void VIEW::SetGAL( GAL* aGal )
     bool recacheGroups = ( m_gal != nullptr );    // recache groups only if GAL is reassigned
     m_gal = aGal;
 
+    // A new retained GAL knows no layer state and would show every layer
+    m_sceneLayersStale = true;
+
     // clear group numbers, so everything is going to be recached
     if( recacheGroups )
+    {
         clearGroupCache();
+        UpdateAllItems( REPAINT );
+    }
 
     // every target has to be refreshed
     MarkDirty();
 
-    // force the new GAL to display the current viewport.
-    SetCenter( m_center );
-    SetScale( m_scale );
+    // SetScale() would derive the centre from a GAL still at its default zoom, shifting the view a
+    // little on every backend switch.
     SetMirror( m_mirrorX, m_mirrorY );
+    m_gal->SetZoomFactor( m_scale );
+    SetCenter( m_center );
 }
 
 
@@ -680,7 +926,8 @@ void VIEW::SetScale( double aScale, VECTOR2D aAnchor )
     if( aAnchor == VECTOR2D( 0, 0 ) )
         aAnchor = m_center;
 
-    VECTOR2D a = ToScreen( aAnchor );
+    VECTOR2D     a = ToScreen( aAnchor );
+    const double oldScale = m_scale;
 
     if( aScale < m_minScale )
         m_scale = m_minScale;
@@ -697,7 +944,50 @@ void VIEW::SetScale( double aScale, VECTOR2D aAnchor )
     SetCenter( m_center - delta );
 
     // Redraw everything after the viewport has changed
-    MarkDirty();
+    MarkViewportDirty();
+
+    if( m_scale != oldScale )
+        rescaleKeptTargets();
+}
+
+
+bool VIEW::IsShownAtScale( double aLod ) const
+{
+    noteKeptLod( aLod );
+
+    return aLod < m_scale;
+}
+
+
+void VIEW::noteKeptLod( double aLod ) const
+{
+    // A kept target has to be emitted again once the scale crosses one of these
+    if( !m_keptScaleUse || aLod == VIEW_ITEM::LOD_SHOW || aLod == VIEW_ITEM::LOD_HIDE )
+        return;
+
+    if( aLod < m_scale )
+        m_keptScaleUse->lodBelow = std::max( m_keptScaleUse->lodBelow, aLod );
+    else
+        m_keptScaleUse->lodAbove = std::min( m_keptScaleUse->lodAbove, aLod );
+}
+
+
+void VIEW::rescaleKeptTargets()
+{
+    if( !m_gal || !m_gal->HasRetainedScene() )
+        return;
+
+    for( int target : { TARGET_NONCACHED, TARGET_OVERLAY } )
+    {
+        const SCALE_USE& use = m_scaleUse[target];
+
+        // A pan reuses the target, and so does a zoom that changes nothing it holds
+        if( use.read || m_scale <= use.lodBelow || m_scale > use.lodAbove )
+        {
+            MarkTargetDirty( target );
+            m_cameraDirtyOnly = false;
+        }
+    }
 }
 
 
@@ -722,7 +1012,7 @@ void VIEW::SetCenter( const VECTOR2D& aCenter )
     m_gal->ComputeWorldScreenMatrix();
 
     // Redraw everything after the viewport has changed
-    MarkDirty();
+    MarkViewportDirty();
 }
 
 
@@ -803,14 +1093,6 @@ void VIEW::ReorderLayerData( std::unordered_map<int, int> aReorderMap )
         if( source == m_layers.end() || !m_layers.count( to ) )
             continue;
 
-        // Every caller permutes or compacts, so two sources landing on one destination means the
-        // caller built a bad map and the loser's items are about to be discarded
-        if( destinations.count( to ) )
-        {
-            wxLogDebug( wxT( "VIEW::ReorderLayerData: layer %d also maps to %d, which already "
-                             "takes a layer; its items will be lost" ), from, to );
-        }
-
         moved.emplace( from, source->second );
         destinations.insert( to );
     }
@@ -833,7 +1115,14 @@ void VIEW::ReorderLayerData( std::unordered_map<int, int> aReorderMap )
             m_layers.find( from )->second.items = std::make_shared<VIEW_RTREE>();
     }
 
+    // Visibility and targets moved between ids
+    m_layerCachesStale = true;
+
     SortOrderedLayers();
+
+    // A recolor leaves each retained group on the scene layer of its old id
+    if( m_gal && m_gal->HasRetainedScene() )
+        MarkStaticDirty();
 
     for( VIEW_ITEM* item : *m_allItems )
     {
@@ -850,7 +1139,9 @@ void VIEW::ReorderLayerData( std::unordered_map<int, int> aReorderMap )
 
         viewData->reorderGroups( aReorderMap );
 
-        requireUpdate( item, viewData, COLOR );
+        viewData->m_requiredUpdate |= COLOR;
+        m_hasPendingItemUpdates = true;
+        m_pendingListIncomplete = true;
     }
 
     m_lodEpoch = 0;
@@ -858,38 +1149,14 @@ void VIEW::ReorderLayerData( std::unordered_map<int, int> aReorderMap )
 }
 
 
-struct VIEW::UPDATE_COLOR_VISITOR
-{
-    UPDATE_COLOR_VISITOR( int aLayer, PAINTER* aPainter, GAL* aGal ) :
-        layer( aLayer ),
-        painter( aPainter ),
-        gal( aGal )
-    {
-    }
-
-    bool operator()( VIEW_ITEM* aItem )
-    {
-        // Obtain the color that should be used for coloring the item
-        const COLOR4D color = painter->GetSettings()->GetColor( aItem, layer );
-        int           group = aItem->viewPrivData()->getGroup( layer );
-
-        if( group >= 0 )
-            gal->ChangeGroupColor( group, color );
-
-        return true;
-    }
-
-    int layer;
-    PAINTER* painter;
-    GAL* gal;
-};
-
-
 void VIEW::UpdateLayerColor( int aLayer )
 {
     // There is no point in updating non-cached layers
     if( !IsCached( aLayer ) )
         return;
+
+    // The layer's fade can follow the same settings as its colours
+    m_sceneLayersStale = true;
 
     BOX2I r;
 
@@ -901,9 +1168,27 @@ void VIEW::UpdateLayerColor( int aLayer )
 
         if( ctx.IsUpdating() )
         {
-            UPDATE_COLOR_VISITOR visitor( aLayer, m_painter, m_gal );
-            m_layers[aLayer].items->Query( r, visitor );
+            std::vector<std::pair<VIEW_ITEM*, int>> groups;
+
+            auto collect = [&]( VIEW_ITEM* aItem )
+            {
+                if( int group = aItem->viewPrivData()->getGroup( aLayer ); group >= 0 )
+                    groups.emplace_back( aItem, group );
+
+                return true;
+            };
+
+            m_layers[aLayer].items->Query( r, collect );
+
+            // Items without a uniform color are drawn again, as in recolorAllLayers()
+            for( const auto& [item, group] : groups )
+                recolorGroup( item, aLayer, group );
+
             MarkTargetDirty( m_layers[aLayer].target );
+
+            // A retained scene's ChangeGroupColor() does not re-upload the static buffer
+            MarkGeometryDirty();
+            MarkStaticDirty();
         }
     }
 }
@@ -911,12 +1196,89 @@ void VIEW::UpdateLayerColor( int aLayer )
 
 void VIEW::UpdateAllLayersColor()
 {
+    recolorAllLayers( false );
+}
+
+
+void VIEW::UpdateAllLayersColorAndVisibility()
+{
+    recolorAllLayers( m_gal->HasRetainedScene() );
+}
+
+
+void VIEW::UpdateLayersColor( bool aVisibility, const std::function<bool( int )>& aLayers )
+{
+    recolorAllLayers( aVisibility && m_gal->HasRetainedScene(), aLayers );
+}
+
+
+void VIEW::recolorAllLayers( bool aReplace, const std::function<bool( int )>& aLayers )
+{
+    // A layer's fade can follow the same settings as its colours
+    m_sceneLayersStale = true;
+
+    if( aReplace )
+    {
+        SyncLayerVisibilityCache();
+        m_gal->SetSceneScale( m_scale );
+        markSceneEdited();
+    }
+
     if( !m_gal->IsVisible() )
     {
         MarkDirty();
         return;
     }
 
+    std::bitset<VIEW_MAX_LAYERS> recolored;
+
+    for( int layer = 0; layer < VIEW_MAX_LAYERS; ++layer )
+        recolored[layer] = !aLayers || aLayers( layer );
+
+    if( m_gal->HasRetainedScene() )
+    {
+        GAL_UPDATE_CONTEXT ctx( m_gal );
+
+        if( ctx.IsUpdating() )
+        {
+            for( VIEW_ITEM* item : *m_allItems )
+            {
+                if( !item )
+                    continue;
+
+                VIEW_ITEM_DATA* viewData = item->viewPrivData();
+
+                if( !viewData )
+                    continue;
+
+                for( int layer : viewData->m_layers )
+                {
+                    // Only layers in range hold groups
+                    if( layer < 0 || layer >= VIEW_MAX_LAYERS || !recolored[layer] )
+                        continue;
+
+                    int group = viewData->getGroup( layer );
+
+                    if( group >= 0 )
+                        recolorGroup( item, layer, group );
+
+                    if( group >= 0 && aReplace )
+                        placeCachedGroup( item, layer );
+                }
+            }
+        }
+    }
+    else
+    {
+        recolorGroups( recolored );
+    }
+
+    MarkDirty();
+}
+
+
+void VIEW::recolorGroups( const std::bitset<VIEW_MAX_LAYERS>& aLayers )
+{
     // Groups in a GAL palette slot are recoloured by the colour of their slot, the vertex buffer
     // is mapped only for the others.  A slot takes the new colour when all its groups are visited
     // and agree to it; a group that disagrees leaves the slot and takes its colour in its vertices.
@@ -948,6 +1310,10 @@ void VIEW::UpdateAllLayersColor()
 
         for( int layer : viewData->m_layers )
         {
+            // Only layers in range hold groups
+            if( layer < 0 || layer >= VIEW_MAX_LAYERS || !aLayers[layer] )
+                continue;
+
             int group = viewData->getGroup( layer );
 
             if( group < 0 )
@@ -1017,33 +1383,7 @@ void VIEW::UpdateAllLayersColor()
                 updateItemGeometry( item, layer );
         }
     }
-
-    MarkDirty();
 }
-
-
-struct VIEW::UPDATE_DEPTH_VISITOR
-{
-    UPDATE_DEPTH_VISITOR( int aLayer, int aDepth, GAL* aGal ) :
-        layer( aLayer ),
-        depth( aDepth ),
-        gal( aGal )
-    {
-    }
-
-    bool operator()( VIEW_ITEM* aItem )
-    {
-        int group = aItem->viewPrivData()->getGroup( layer );
-
-        if( group >= 0 )
-            gal->ChangeGroupDepth( group, depth );
-
-        return true;
-    }
-
-    int layer, depth;
-    GAL* gal;
-};
 
 
 int VIEW::GetTopLayer() const
@@ -1126,7 +1466,8 @@ void VIEW::UpdateAllLayersOrder()
 {
     SortOrderedLayers();
 
-    if( m_gal->IsVisible() )
+    // A retained scene keeps depth per layer, not per group
+    if( m_gal->IsVisible() && !m_gal->HasRetainedScene() )
     {
         GAL_UPDATE_CONTEXT ctx( m_gal );
 
@@ -1141,8 +1482,18 @@ void VIEW::UpdateAllLayersOrder()
                 if( l.groupsOrder == l.renderingOrder )
                     continue;
 
-                UPDATE_DEPTH_VISITOR visitor( id, l.renderingOrder, m_gal );
-                l.items->Query( r, visitor );
+                const int layer = id;
+                const int depth = l.renderingOrder;
+
+                auto setDepth = [&]( VIEW_ITEM* aItem ) -> bool
+                {
+                    if( int group = aItem->viewPrivData()->getGroup( layer ); group >= 0 )
+                        m_gal->ChangeGroupDepth( group, depth );
+
+                    return true;
+                };
+
+                l.items->Query( r, setDepth );
                 l.groupsOrder = l.renderingOrder;
             }
         }
@@ -1160,7 +1511,8 @@ struct VIEW::DRAW_ITEM_VISITOR
         useDrawPriority( aUseDrawPriority ),
         reverseDrawOrder( aReverseDrawOrder ),
         drawForcedTransparent( false ),
-        foundForcedTransparent( false )
+        foundForcedTransparent( false ),
+        placing( false )
     {
     }
 
@@ -1171,14 +1523,28 @@ struct VIEW::DRAW_ITEM_VISITOR
         if( aItem->m_forcedTransparency > 0 && !drawForcedTransparent )
         {
             foundForcedTransparent = true;
+
+            if( placing )
+                drawItems.push_back( aItem );
+
+            return true;
+        }
+
+        // A retained scene decides what is drawn itself, so it is told about every item
+        if( placing && !drawForcedTransparent )
+        {
+            drawItems.push_back( aItem );
+
             return true;
         }
 
         const double itemLOD = view->m_lodStore ? view->itemLOD( aItem, layer )
                                                 : aItem->ViewGetLOD( layer, view );
 
+        view->noteKeptLod( itemLOD );
+
         // Conditions that have to be fulfilled for an item to be drawn
-        bool drawCondition = aItem->viewPrivData()->isRenderable() && itemLOD < view->m_scale;
+        bool drawCondition = aItem->viewPrivData()->isRenderable() && view->IsShownAtScale( itemLOD );
 
         if( !drawCondition )
             return true;
@@ -1193,6 +1559,18 @@ struct VIEW::DRAW_ITEM_VISITOR
 
     void deferredDraw()
     {
+        if( placing )
+        {
+            std::vector<VIEW::LAYER_ITEM_PAIR> items;
+            items.reserve( drawItems.size() );
+
+            for( VIEW_ITEM* item : drawItems )
+                items.emplace_back( item, layer );
+
+            view->placeRetainedInOrder( items, false );
+            return;
+        }
+
         if( reverseDrawOrder )
         {
             std::sort( drawItems.begin(), drawItems.end(),
@@ -1222,7 +1600,93 @@ struct VIEW::DRAW_ITEM_VISITOR
     std::vector<VIEW_ITEM*> drawItems;
     bool drawForcedTransparent;
     bool foundForcedTransparent;
+    bool placing;
 };
+
+
+void VIEW::placeRetainedInOrder( const std::vector<LAYER_ITEM_PAIR>& aItems, bool aReplacing )
+{
+    std::vector<RETAINED_ORDER_ITEM> ordered;
+    ordered.reserve( aItems.size() );
+
+    for( const auto& [item, layer] : aItems )
+    {
+        VIEW_ITEM_DATA* data = item->viewPrivData();
+
+        if( !data || !IsCached( layer ) )
+            continue;
+
+        if( data->getGroup( layer ) < 0 )
+            updateItemGeometry( item, layer, false );
+
+        ordered.push_back( { item, layer, data->getGroup( layer ),
+                             retainedOrderKey( item, data->m_drawPriority, data->m_bbox, m_useDrawPriority,
+                                               m_reverseDrawOrder, cachedGroupLOD( item, layer ) ) } );
+    }
+
+    sortRetainedOrder( this, ordered );
+
+    for( const RETAINED_ORDER_ITEM& entry : ordered )
+    {
+        if( aReplacing )
+            releaseReplacedGroup( entry.item, entry.layer );
+
+        placeCachedGroup( entry.item, entry.layer, &entry.order );
+    }
+
+    if( aReplacing )
+        releaseReplacedGroups();
+}
+
+
+void VIEW::placeCachedGroup( VIEW_ITEM* aItem, int aLayer,
+                             const RETAINED_GROUP_ORDER* aOrder )
+{
+    VIEW_ITEM_DATA* viewData = aItem->viewPrivData();
+
+    if( !viewData )
+        return;
+
+    if( m_deferRetainedPlacement )
+    {
+        m_deferredRetainedPlacements.emplace_back( aItem, aLayer );
+        return;
+    }
+
+    if( viewData->getGroup( aLayer ) < 0 )
+        updateItemGeometry( aItem, aLayer );
+
+    int group = viewData->getGroup( aLayer );
+
+    if( group < 0 )
+        return;
+
+    // cachedGroupLOD() records which other layers the item reads, so showing or hiding one of them
+    // places it again. The layer's own visibility is layer state.
+    const double lod = aOrder ? aOrder->lodScale : cachedGroupLOD( aItem, aLayer );
+    RETAINED_GROUP_ORDER order = aOrder ? *aOrder
+                                       : retainedOrderKey( aItem, viewData->m_drawPriority, viewData->m_bbox,
+                                                           m_useDrawPriority,
+                                                           m_reverseDrawOrder, lod );
+
+    if( !aOrder )
+    {
+        order.contentHash = m_gal->GroupContentFingerprint( group );
+        order.contentTie = true;
+    }
+
+    m_gal->SetGroupPlacement( group, aLayer, lod,
+                              viewData->isRenderable() && aItem->m_forcedTransparency <= 0, order );
+}
+
+
+double VIEW::cachedGroupLOD( VIEW_ITEM* aItem, int aLayer )
+{
+    m_lodProbeLayer = aLayer;
+    const double lod = aItem->ViewGetLOD( aLayer, this );
+    m_lodProbeLayer = -1;
+    return lod;
+}
 
 
 void VIEW::redrawRect( const BOX2I& aRect )
@@ -1232,12 +1696,39 @@ void VIEW::redrawRect( const BOX2I& aRect )
 
     RENDER_STATS* stats = RENDER_STATS::Active();
 
+    const bool retained = m_gal && m_gal->HasRetainedScene();
+
+    SyncRetainedScene();
+
+    if( retained )
+    {
+        for( int target : { TARGET_NONCACHED, TARGET_OVERLAY } )
+        {
+            if( IsTargetDirty( target ) || m_gal->RefillsNonCachedTargets() )
+                m_scaleUse[target] = SCALE_USE();
+        }
+    }
+
     for( VIEW_LAYER* l : m_orderedLayers )
     {
         if( l->items->IsEmpty() )
             continue;
 
-        if( l->visible && IsTargetDirty( l->target ) && areRequiredLayersEnabled( l->id ) )
+        const bool placing = retained && l->target == TARGET_CACHED;
+
+        // A backend that empties its non-cached targets on each drawn frame needs a clean
+        // target emitted along with the dirty one, or it goes missing
+        const bool refilled = l->target != TARGET_CACHED && m_gal && m_gal->RefillsNonCachedTargets();
+
+        // A retained scene keeps its cached layers until the backend asks for all of them again. A
+        // pending rebuild empties the static pool even when TARGET_CACHED is clean.
+        const bool targetDirty = placing ? m_gal->HasStaticRebuildPending()
+                                         : ( IsTargetDirty( l->target ) || refilled
+                                             || ( l->target == TARGET_CACHED && m_gal
+                                                  && m_gal->HasStaticRebuildPending() ) );
+
+        // A rebuild places the groups of hidden layers too, as the scene leaves those layers out
+        if( targetDirty && ( placing || ( l->visible && areRequiredLayersEnabled( l->id ) ) ) )
         {
             const auto     layerStart = stats ? std::chrono::steady_clock::now()
                                                   : std::chrono::steady_clock::time_point();
@@ -1255,10 +1746,48 @@ void VIEW::redrawRect( const BOX2I& aRect )
             else if( l->hasNegatives )
                 m_gal->StartNegativesLayer();
 
+            if( placing )
+            {
+                drawFunc.placing = true;
+                m_gal->BeginSceneLayer( l->id );
+            }
+
+            const bool kept = retained && l->target != TARGET_CACHED;
+
+            if( kept )
+            {
+                m_keptScaleUse = &m_scaleUse[l->target];
+                m_scaleRead = false;
+                m_gal->TakeWorldScaleRead();
+
+                double below, above;
+                m_gal->TakeWorldScaleLimits( below, above );
+            }
+
             l->items->Query( aRect, drawFunc );
 
-            if( m_useDrawPriority )
+            if( m_useDrawPriority || placing )
                 drawFunc.deferredDraw();
+
+            m_keptScaleUse = nullptr;
+
+            if( kept && ( m_gal->TakeWorldScaleRead() || m_scaleRead ) )
+                m_scaleUse[l->target].read = true;
+
+            // Limits on the world scale become limits on the view's, which is proportional
+            if( kept && m_gal->GetWorldScaleForScreenSpace() > 0.0 )
+            {
+                const double toView = m_scale / m_gal->GetWorldScaleForScreenSpace();
+                double       below, above;
+
+                m_gal->TakeWorldScaleLimits( below, above );
+
+                SCALE_USE& use = m_scaleUse[l->target];
+                use.lodBelow = std::max( use.lodBelow, below * toView );
+
+                if( above < std::numeric_limits<double>::max() )
+                    use.lodAbove = std::min( use.lodAbove, above * toView );
+            }
 
             if( l->diffLayer )
                 m_gal->EndDiffLayer();
@@ -1298,7 +1827,6 @@ void VIEW::draw( VIEW_ITEM* aItem, int aLayer, bool aImmediate )
 
     if( m_layerCachedFlagCache[ aLayer ] && !aImmediate )
     {
-        // Draw using cached information or create one
         int group = viewData->getGroup( aLayer );
 
         if( group >= 0 )
@@ -1310,14 +1838,41 @@ void VIEW::draw( VIEW_ITEM* aItem, int aLayer, bool aImmediate )
         }
         else
         {
-            Update( aItem );
+            wxLogTrace( traceRhi, wxS( "ViewCache: miss layer=%d item=%p drawingMode=%d" ),
+                        aLayer, static_cast<const void*>( aItem ), m_gal->IsDrawingMode() ? 1 : 0 );
+
+            // Only a retained scene builds a missed group mid-frame. Other backends wait for the next
+            // update, since opening a group in Cairo ends its drawing surface.
+            if( !m_gal->HasRetainedScene() )
+            {
+                Update( aItem );
+                return;
+            }
+
+            if( m_gal->IsDrawingMode() )
+            {
+                updateItemGeometry( aItem, aLayer, false );
+                group = viewData->getGroup( aLayer );
+
+                if( group >= 0 )
+                {
+                    m_gal->DrawGroup( group );
+                    return;
+                }
+            }
+
+            // Outside drawing mode there is no open group to draw into, so rebuild on the next pass
+            wxLogTrace( traceRhi, wxS( "ViewCache: defer-build layer=%d item=%p" ),
+                        aLayer, static_cast<const void*>( aItem ) );
+
+            Update( aItem, REPAINT );
         }
     }
     else
     {
         // Immediate mode
         if( !m_painter->Draw( aItem, aLayer ) )
-            aItem->ViewDraw( aLayer, this );  // Alternative drawing method
+            aItem->ViewDraw( aLayer, this );
 
         if( RENDER_STATS* stats = RENDER_STATS::Active() )
             stats->frame.itemsImmediate++;
@@ -1371,13 +1926,18 @@ struct VIEW::RECACHE_ITEM_VISITOR
         if( !viewData )
             return false;
 
-        // Remove previously cached group
-        int group = viewData->getGroup( layer );
+        // A retained scene keeps the cached group until the item is drawn again, so its replacement
+        // takes the same place in the draw order, see updateItemGeometry()
+        if( !gal->HasRetainedScene() )
+        {
+            int group = viewData->getGroup( layer );
 
-        if( group >= 0 )
-            gal->DeleteGroup( group );
+            if( group >= 0 )
+                gal->DeleteGroup( group );
 
-        viewData->setGroup( layer, -1 );
+            viewData->setGroup( layer, -1 );
+        }
+
         view->Update( aItem, KIGFX::REPAINT );
 
         return true;
@@ -1397,6 +1957,8 @@ void VIEW::Clear()
     // Invalidate viewPrivData for all items before clearing. This ensures that items
     // which persist outside the view (like selection groups) won't have stale references
     // to this view, which could cause issues if they're later removed and re-added.
+    clearPendingItems();
+
     for( VIEW_ITEM* item : *m_allItems )
     {
         if( item && item->m_viewPrivData )
@@ -1404,8 +1966,7 @@ void VIEW::Clear()
     }
 
     m_allItems->clear();
-    m_pendingItems.clear();
-    m_pendingScanAll = false;
+    m_pendingListIncomplete = false;
     m_lodEpoch = 0;
     clearLODContext();
 
@@ -1420,14 +1981,35 @@ void VIEW::Clear()
 
 void VIEW::ClearTargets()
 {
-    if( IsTargetDirty( TARGET_CACHED ) || IsTargetDirty( TARGET_NONCACHED ) )
+    // A kept target that only the camera moved still holds valid content
+    if( m_gal && m_gal->HasRetainedScene() && !m_gal->RefillsNonCachedTargets() )
     {
-        // TARGET_CACHED and TARGET_NONCACHED have to be redrawn together, as they contain
-        // layers that rely on each other (eg. netnames are noncached, but tracks - are cached)
-        m_gal->ClearTarget( TARGET_NONCACHED );
-        m_gal->ClearTarget( TARGET_CACHED );
+        for( int target : { TARGET_NONCACHED, TARGET_OVERLAY } )
+        {
+            if( !m_targetEdited[target] )
+                m_dirtyTargets[target] = false;
+        }
+    }
 
-        MarkDirty();
+    // Without a retained scene the cached and non-cached targets share surfaces, so they clear
+    // together
+    if( m_gal && !m_gal->HasRetainedScene() )
+    {
+        if( IsTargetDirty( TARGET_CACHED ) || IsTargetDirty( TARGET_NONCACHED ) )
+        {
+            m_gal->ClearTarget( TARGET_NONCACHED );
+            m_gal->ClearTarget( TARGET_CACHED );
+
+            MarkDirty();
+        }
+    }
+    else
+    {
+        if( IsTargetDirty( TARGET_CACHED ) )
+            m_gal->ClearTarget( TARGET_CACHED );
+
+        if( IsTargetDirty( TARGET_NONCACHED ) )
+            m_gal->ClearTarget( TARGET_NONCACHED );
     }
 
     if( IsTargetDirty( TARGET_OVERLAY ) )
@@ -1444,12 +2026,22 @@ void VIEW::Redraw()
     latencyProbeZoomToRender.Checkpoint("view-redraw-start");
 #endif /* KICAD_GAL_PROFILE */
 
-    VECTOR2D screenSize = m_gal->GetScreenPixelSize();
-    BOX2D    rect( ToWorld( VECTOR2D( 0, 0 ) ),
-                   ToWorld( screenSize ) - ToWorld( VECTOR2D( 0, 0 ) ) );
+    BOX2I recti;
 
-    rect.Normalize();
-    BOX2I recti = BOX2ISafe( rect );
+    // A retained scene holds every item, not only the visible ones, so a full redraw visits them all
+    if( m_gal && m_gal->HasRetainedScene() && m_gal->IsInitialized() )
+    {
+        recti.SetMaximum();
+    }
+    else
+    {
+        VECTOR2D screenSize = m_gal->GetScreenPixelSize();
+        BOX2D    rect( ToWorld( VECTOR2D( 0, 0 ) ),
+                       ToWorld( screenSize ) - ToWorld( VECTOR2D( 0, 0 ) ) );
+
+        rect.Normalize();
+        recti = BOX2ISafe( rect );
+    }
 
     redrawRect( recti );
 
@@ -1461,7 +2053,7 @@ void VIEW::Redraw()
     wxLogTrace( traceGalProfile, wxS( "VIEW::Redraw(): %.1f ms" ), totalRealTime.msecs() );
     latencyProbeZoomToRender.AddTimer( totalRealTime );
     latencyProbeZoomToRender.Checkpoint("view-redraw-end");
-    
+
 #endif /* KICAD_GAL_PROFILE */
 }
 
@@ -1518,20 +2110,49 @@ void VIEW::invalidateItem( VIEW_ITEM* aItem, int aUpdateFlags )
         aUpdateFlags = ALL;
 
     std::vector<int> layers = aItem->ViewGetLayers();
+    bool             cachedMutation = false;
+    const bool       retained = m_gal && m_gal->HasRetainedScene();
 
     // Iterate through layers used by the item and recache it immediately
     for( int layer : layers )
     {
         if( IsCached( layer ) )
         {
+            cachedMutation = true;
+
             if( aUpdateFlags & ( GEOMETRY | LAYERS | REPAINT ) )
                 updateItemGeometry( aItem, layer );
             else if( aUpdateFlags & COLOR )
                 updateItemColor( aItem, layer );
+
+            // Visibility is a placement, the group itself is unchanged
+            if( retained && ( aUpdateFlags & APPEARANCE ) )
+                placeCachedGroup( aItem, layer );
         }
 
         // Mark those layers as dirty, so the VIEW will be refreshed
         MarkTargetDirty( m_layers[layer].target );
+    }
+
+    if( retained && !m_useDrawPriority && aItem->m_forcedTransparency <= 0 )
+    {
+        // The groups above are already patched into the scene, but a non-cached layer still needs
+        // the frame off the camera-reuse path
+        markSceneEdited();
+    }
+    else if( aUpdateFlags & ( GEOMETRY | LAYERS | REPAINT ) )
+    {
+        MarkGeometryDirty();
+    }
+    else if( cachedMutation && ( aUpdateFlags & ( APPEARANCE | COLOR ) ) )
+    {
+        // A retained scene patches a color change into the group. Visibility changes cannot be
+        // patched that way and rebuild.
+        const bool colorOnlyPatchable = ( aUpdateFlags & COLOR ) && !( aUpdateFlags & APPEARANCE )
+                                        && m_gal && m_gal->HasRetainedScene();
+
+        if( !colorOnlyPatchable )
+            MarkGeometryDirty();
     }
 
     aItem->viewPrivData()->clearUpdateFlags();
@@ -1549,6 +2170,9 @@ void VIEW::SortOrderedLayers()
 
     sort( m_orderedLayers.begin(), m_orderedLayers.end(), compareRenderingOrder );
 
+    // A retained scene takes the new order as layer state
+    m_sceneLayersStale = true;
+
     MarkDirty();
 }
 
@@ -1556,9 +2180,21 @@ void VIEW::SortOrderedLayers()
 void VIEW::recolorGroup( VIEW_ITEM* aItem, int aLayer, int aGroup )
 {
     if( m_painter->HasUniformColor( aItem, aLayer ) )
+    {
         m_gal->ChangeGroupColor( aGroup, m_painter->GetSettings()->GetColor( aItem, aLayer ) );
+        markDimExemption( aItem, aGroup );
+    }
     else
+    {
         updateItemGeometry( aItem, aLayer );
+    }
+}
+
+
+void VIEW::markDimExemption( const VIEW_ITEM* aItem, int aGroup )
+{
+    if( m_gal->HasRetainedScene() )
+        m_gal->ChangeGroupUndimmed( aGroup, m_painter->GetSettings()->IsDimExempt( aItem ) );
 }
 
 
@@ -1577,7 +2213,7 @@ void VIEW::updateItemColor( VIEW_ITEM* aItem, int aLayer )
 }
 
 
-void VIEW::updateItemGeometry( VIEW_ITEM* aItem, int aLayer )
+void VIEW::updateItemGeometry( VIEW_ITEM* aItem, int aLayer, bool aPlace )
 {
     VIEW_ITEM_DATA* viewData = aItem->viewPrivData();
 
@@ -1595,16 +2231,20 @@ void VIEW::updateItemGeometry( VIEW_ITEM* aItem, int aLayer )
     if( l.target != TARGET_CACHED )
         return;
 
+    int group = viewData->getGroup( aLayer );
+
     m_gal->SetTarget( l.target );
     m_gal->SetLayerDepth( l.renderingOrder );
 
     if( l.groupsOrder != l.renderingOrder )
         l.groupsOrder = GROUPS_MIXED;
 
-    // Redraw the item from scratch
-    int group = viewData->getGroup( aLayer );
+    // A batch draws all of its items again before it places any. Deleting each old group here
+    // would hand the freed slots back in reverse, so the old group waits for its replacement.
+    const bool keepForPlacement = group >= 0 && aPlace && m_deferRetainedPlacement && m_gal->HasRetainedScene()
+                                  && m_replacedRetainedGroups.emplace( std::make_pair( aItem, aLayer ), group ).second;
 
-    if( group >= 0 )
+    if( group >= 0 && !keepForPlacement )
         m_gal->DeleteGroup( group );
 
     group = m_gal->BeginGroup();
@@ -1614,12 +2254,38 @@ void VIEW::updateItemGeometry( VIEW_ITEM* aItem, int aLayer )
         m_gal->SetGroupPaletteKey( key );
 
     if( !m_painter->Draw( aItem, aLayer ) )
-        aItem->ViewDraw( aLayer, this ); // Alternative drawing method
+        aItem->ViewDraw( aLayer, this );
 
     m_gal->EndGroup();
 
     if( RENDER_STATS* stats = RENDER_STATS::Active() )
         stats->frame.itemsRecached++;
+
+    markDimExemption( aItem, group );
+
+    if( aPlace && m_gal->HasRetainedScene() )
+        placeCachedGroup( aItem, aLayer );
+}
+
+
+void VIEW::releaseReplacedGroup( VIEW_ITEM* aItem, int aLayer )
+{
+    auto it = m_replacedRetainedGroups.find( std::make_pair( aItem, aLayer ) );
+
+    if( it == m_replacedRetainedGroups.end() )
+        return;
+
+    m_gal->DeleteGroup( it->second );
+    m_replacedRetainedGroups.erase( it );
+}
+
+
+void VIEW::releaseReplacedGroups()
+{
+    for( const auto& [key, group] : m_replacedRetainedGroups )
+        m_gal->DeleteGroup( group );
+
+    m_replacedRetainedGroups.clear();
 }
 
 
@@ -1627,7 +2293,7 @@ void VIEW::updateBbox( VIEW_ITEM* aItem )
 {
     std::vector<int> layers = aItem->ViewGetLayers();
 
-    wxASSERT( aItem->m_viewPrivData ); //must have a viewPrivData
+    wxCHECK2( aItem->m_viewPrivData, return ); //must have a viewPrivData
 
     const BOX2I  new_bbox = aItem->ViewBBox();
 
@@ -1655,6 +2321,8 @@ void VIEW::updateBbox( VIEW_ITEM* aItem )
         l.items->Insert( aItem, new_key );
         MarkTargetDirty( l.target );
     }
+
+    markSceneEdited();
 }
 
 
@@ -1713,6 +2381,8 @@ void VIEW::updateLayers( VIEW_ITEM* aItem )
         l.items->Insert( aItem, new_bbox );
         MarkTargetDirty( l.target );
     }
+
+    markSceneEdited();
 }
 
 
@@ -1772,14 +2442,15 @@ void VIEW::RecacheAllItems()
 }
 
 
-// Marks an item UpdateItems() has collected, so a repeated m_pendingItems entry is skipped
-static constexpr int PENDING_COLLECTED = 0x100;
-
-
 void VIEW::UpdateItems()
 {
     if( !m_gal->IsVisible() || !m_gal->IsInitialized() )
+    {
+        wxLogTrace( traceGalGroups,
+                    wxS( "UpdateItems() SKIP: visible=%d initialized=%d" ),
+                    m_gal->IsVisible(), m_gal->IsInitialized() );
         return;
+    }
 
 #ifdef KICAD_GAL_PROFILE
     latencyProbeZoomToRender.Checkpoint("view-update-items");
@@ -1788,56 +2459,36 @@ void VIEW::UpdateItems()
     if( !m_hasPendingItemUpdates )
         return;
 
+    // Groups cached below are placed against the scale they will be drawn at
+    if( m_gal->HasRetainedScene() )
+        m_gal->SetSceneScale( m_scale );
+
     unsigned int cntGeomUpdate = 0;
     unsigned int cntAnyUpdate = 0;
     bool         anyUpdated = false;
 
-    // The items to update: all of them, or the pending entries that still have flags
-    const bool              scanAll = m_pendingScanAll;
-    std::vector<VIEW_ITEM*> updated;
+    const bool retained = m_gal->HasRetainedScene();
+    const bool listed = !m_pendingListIncomplete;
 
-    auto collect =
-            [&]( VIEW_ITEM* item )
-            {
-                VIEW_ITEM_DATA* vpd = item ? item->viewPrivData() : nullptr;
+    // A full scan updates in the order of m_allItems, and the shape of the R-trees, so the draw
+    // order of other backends, depends on that order. A retained scene sorts its batches itself.
+    if( listed && !retained )
+        sortPendingItems();
 
-                if( !vpd || vpd->m_requiredUpdate == NONE )
-                    return;
+    const std::vector<VIEW_ITEM*>& flagged = listed ? m_pendingItems : *m_allItems;
 
-                // A stale duplicate entry was already collected
-                if( !scanAll && ( vpd->m_requiredUpdate & PENDING_COLLECTED ) )
-                    return;
-
-                anyUpdated = true;
-                cntAnyUpdate++;
-
-                if( vpd->m_requiredUpdate & ( GEOMETRY | LAYERS ) )
-                    cntGeomUpdate++;
-
-                if( !scanAll )
-                {
-                    vpd->m_requiredUpdate |= PENDING_COLLECTED;
-                    updated.push_back( item );
-                }
-            };
-
-    if( scanAll )
+    for( VIEW_ITEM* item : flagged )
     {
-        for( VIEW_ITEM* item : *m_allItems )
-            collect( item );
-    }
-    else
-    {
-        updated.reserve( m_pendingItems.size() );
+        VIEW_ITEM_DATA* vpd = item ? item->viewPrivData() : nullptr;
 
-        for( int idx : m_pendingItems )
-        {
-            if( idx < (int) m_allItems->size() )
-                collect( ( *m_allItems )[idx] );
-        }
+        if( !vpd || vpd->m_requiredUpdate == NONE )
+            continue;
 
-        for( VIEW_ITEM* item : updated )
-            item->viewPrivData()->m_requiredUpdate &= ~PENDING_COLLECTED;
+        anyUpdated = true;
+        cntAnyUpdate++;
+
+        if( vpd->m_requiredUpdate & ( GEOMETRY | LAYERS ) )
+            cntGeomUpdate++;
     }
 
     unsigned int cntTotal = m_allItems->size();
@@ -1907,6 +2558,8 @@ void VIEW::UpdateItems()
 
         if( stats )
             stats->frame.rtree += RENDER_STATS::Since( rtreeStart );
+
+        markSceneEdited();
     }
 
     // Skipping the loop below leaves m_requiredUpdate and m_hasPendingItemUpdates set so the
@@ -1915,37 +2568,95 @@ void VIEW::UpdateItems()
 
     if( anyUpdated )
     {
+        unsigned int cntInvalidated = 0;
         GAL_UPDATE_CONTEXT ctx( m_gal );
 
         if( ctx.IsUpdating() )
         {
-            auto process =
-                    [this]( VIEW_ITEM* item )
-                    {
-                        if( item && item->viewPrivData() && item->viewPrivData()->m_requiredUpdate != NONE )
-                        {
-                            invalidateItem( item, item->viewPrivData()->m_requiredUpdate );
-                            item->viewPrivData()->m_requiredUpdate = NONE;
-                        }
-                    };
-
-            if( scanAll )
+            auto invalidate = [&]( VIEW_ITEM* item )
             {
-                for( VIEW_ITEM* item : *m_allItems.get() )
-                    process( item );
+                if( item && item->viewPrivData() && item->viewPrivData()->m_requiredUpdate != NONE )
+                {
+                    cntInvalidated++;
+                    invalidateItem( item, item->viewPrivData()->m_requiredUpdate );
+                    item->viewPrivData()->m_requiredUpdate = NONE;
+                }
+            };
+
+            if( retained )
+            {
+                if( m_gal->HasStaticRebuildPending() )
+                {
+                    // The full redraw places every cached group, including those hidden at this scale
+                    m_deferRetainedPlacement = true;
+
+                    for( size_t next = 0; next < flagged.size(); ++next )
+                        invalidate( flagged[next] );
+
+                    m_deferRetainedPlacement = false;
+                    m_deferredRetainedPlacements.clear();
+                    releaseReplacedGroups();
+                }
+                else
+                {
+                    size_t next = 0;
+
+                    // An invalidation may queue another item, so sort each newly queued batch.
+                    while( next < flagged.size() )
+                    {
+                        std::vector<RETAINED_ORDER_ITEM> batch;
+
+                        while( next < flagged.size() )
+                        {
+                            VIEW_ITEM* item = flagged[next++];
+
+                            if( !item || !item->viewPrivData() || item->viewPrivData()->m_requiredUpdate == NONE )
+                                continue;
+
+                            const VIEW_ITEM_DATA* data = item->viewPrivData();
+                            const int front = data->m_layers.empty() ? -1 : data->m_layers.front();
+
+                            batch.push_back(
+                                    { item, front, front < 0 ? -1 : data->getGroup( front ),
+                                      retainedOrderKey( item, data->m_drawPriority, data->m_bbox, m_useDrawPriority,
+                                                        m_reverseDrawOrder,
+                                                        data->m_layers.empty()
+                                                                ? 0.0
+                                                                : cachedGroupLOD( item, data->m_layers.front() ) ) } );
+                        }
+
+                        std::sort( batch.begin(), batch.end(),
+                                   []( const RETAINED_ORDER_ITEM& a, const RETAINED_ORDER_ITEM& b )
+                                   {
+                                       return a.order < b.order;
+                                   } );
+
+                        m_deferRetainedPlacement = true;
+
+                        for( const RETAINED_ORDER_ITEM& entry : batch )
+                            invalidate( entry.item );
+
+                        m_deferRetainedPlacement = false;
+
+                        placeRetainedInOrder( std::exchange( m_deferredRetainedPlacements, {} ), true );
+                    }
+                }
             }
             else
             {
-                const size_t collected = m_pendingItems.size();
-
-                for( VIEW_ITEM* item : updated )
-                    process( item );
-
-                // Items flagged meanwhile, as the full scan would reach them too
-                for( size_t ii = collected; ii < m_pendingItems.size() && !m_pendingScanAll; ++ii )
+                // Invalidating an item can flag another, which grows the list being walked. An
+                // item leaves the list first, so one already walked can be listed again.
+                for( size_t ii = 0; ii < flagged.size(); ++ii )
                 {
-                    if( m_pendingItems[ii] < (int) m_allItems->size() )
-                        process( ( *m_allItems )[m_pendingItems[ii]] );
+                    VIEW_ITEM* item = flagged[ii];
+
+                    if( listed && item )
+                    {
+                        m_pendingItems[ii] = nullptr;
+                        item->viewPrivData()->m_pendingIndex = -1;
+                    }
+
+                    invalidate( item );
                 }
             }
         }
@@ -1953,20 +2664,53 @@ void VIEW::UpdateItems()
         {
             updatesProcessed = false;
         }
+
+        wxLogTrace( traceGalGroups, wxS( "UpdateItems() invalidated %u items" ), cntInvalidated );
     }
+
+    wxLogTrace( traceGalGroups,
+                wxS( "UpdateItems() total=%u geomUpdate=%u anyUpdated=%d bulkRebuild=%d" ),
+                cntTotal, cntGeomUpdate, anyUpdated, ratio > 0.05 );
 
 #ifdef KICAD_GAL_PROFILE
     wxLogTrace( traceGalProfile, wxS( "View update: total items %u, geom %u anyUpdated %u" ),
-              cntTotal, cntGeomUpdate, (unsigned) anyUpdated );
+                cntTotal, cntGeomUpdate, (unsigned) anyUpdated );
 #endif
 
-    // A scan-all request made while processing the pending entries waits for the next call
-    if( updatesProcessed && ( scanAll || !m_pendingScanAll ) )
+    // An unlisted item flagged while the list was processed waits for the next call
+    if( updatesProcessed && ( !listed || !m_pendingListIncomplete ) )
     {
         m_hasPendingItemUpdates = false;
-        m_pendingItems.clear();
-        m_pendingScanAll = false;
+        m_pendingListIncomplete = false;
+        clearPendingItems();
     }
+}
+
+
+void VIEW::clearPendingItems()
+{
+    for( VIEW_ITEM* item : m_pendingItems )
+    {
+        if( item && item->viewPrivData() )
+            item->viewPrivData()->m_pendingIndex = -1;
+    }
+
+    m_pendingItems.clear();
+}
+
+
+void VIEW::sortPendingItems()
+{
+    std::erase( m_pendingItems, nullptr );
+
+    std::sort( m_pendingItems.begin(), m_pendingItems.end(),
+               []( const VIEW_ITEM* a, const VIEW_ITEM* b )
+               {
+                   return a->viewPrivData()->m_cachedIndex < b->viewPrivData()->m_cachedIndex;
+               } );
+
+    for( size_t ii = 0; ii < m_pendingItems.size(); ++ii )
+        m_pendingItems[ii]->viewPrivData()->m_pendingIndex = static_cast<int>( ii );
 }
 
 
@@ -1975,26 +2719,27 @@ void VIEW::requireUpdate( const VIEW_ITEM* aItem, VIEW_ITEM_DATA* aData, int aUp
     if( aUpdateFlags == NONE )
         return;
 
-    // An added item can carry flags from before a Clear(), which no entry stands for
-    if( ( aData->m_requiredUpdate == NONE || ( aUpdateFlags & INITIAL_ADD ) ) && !m_pendingScanAll )
-    {
-        const int idx = aData->m_cachedIndex;
-
-        if( aData->m_view != this )
-        {
-            // A data reference shares m_allItems with the owning view
-            m_pendingItems.clear();
-            m_pendingScanAll = true;
-        }
-        else if( idx >= 0 && idx < (int) m_allItems->size() && ( *m_allItems )[idx] == aItem )
-        {
-            m_pendingItems.push_back( idx );
-        }
-        // else the item has no layers and is not in m_allItems, so no update would reach it
-    }
-
     aData->m_requiredUpdate |= aUpdateFlags;
     m_hasPendingItemUpdates = true;
+
+    if( m_pendingListIncomplete || aData->m_pendingIndex >= 0 )
+        return;
+
+    // An item records a single list position, so only this view's own items are listed
+    if( aData->m_view != this )
+    {
+        m_pendingListIncomplete = true;
+        return;
+    }
+
+    const int idx = aData->m_cachedIndex;
+
+    // An item added without layers is not in m_allItems, so no update reaches it
+    if( idx < 0 || idx >= static_cast<int>( m_allItems->size() ) || ( *m_allItems )[idx] != aItem )
+        return;
+
+    aData->m_pendingIndex = static_cast<int>( m_pendingItems.size() );
+    m_pendingItems.push_back( const_cast<VIEW_ITEM*>( aItem ) );
 }
 
 
@@ -2003,10 +2748,18 @@ void VIEW::UpdateAllItems( int aUpdateFlags )
     if( aUpdateFlags == NONE )
         return;
 
+    // The layer fades follow the same settings as the colours
+    if( aUpdateFlags & COLOR )
+        m_sceneLayersStale = true;
+
     for( VIEW_ITEM* item : *m_allItems )
     {
         if( item && item->viewPrivData() )
-            requireUpdate( item, item->viewPrivData(), aUpdateFlags );
+        {
+            item->viewPrivData()->m_requiredUpdate |= aUpdateFlags;
+            m_hasPendingItemUpdates = true;
+            m_pendingListIncomplete = true;
+        }
     }
 }
 
@@ -2051,7 +2804,8 @@ std::unique_ptr<VIEW> VIEW::DataReference() const
     ret->m_allItems = m_allItems;
     ret->m_layers = m_layers;
     ret->m_hasPendingItemUpdates = m_hasPendingItemUpdates;
-    ret->m_pendingScanAll = m_hasPendingItemUpdates;
+    ret->m_pendingListIncomplete = true;
+    ret->m_cameraDirtyOnly = m_cameraDirtyOnly;
     ret->SortOrderedLayers();
     return ret;
 }
@@ -2102,6 +2856,8 @@ void VIEW::Hide( VIEW_ITEM* aItem, bool aHide, bool aHideOverlay )
     else
         viewData->m_flags &= ~( HIDDEN | OVERLAY_HIDDEN );
 
+    MarkTargetDirty( TARGET_OVERLAY );
+
     Update( aItem, APPEARANCE );
 }
 
@@ -2149,6 +2905,60 @@ void VIEW::Update( const VIEW_ITEM* aItem, int aUpdateFlags ) const
 }
 
 
+void VIEW::RepaintLayers( const BOX2I& aRect, const std::function<bool( int )>& aLayerFilter,
+                          const std::function<bool( VIEW_ITEM*, int )>& aItemFilter )
+{
+    if( !m_gal->IsVisible() || !m_gal->IsInitialized() )
+        return;
+
+    std::vector<LAYER_ITEM_PAIR> stale;
+
+    for( VIEW_LAYER* l : m_orderedLayers )
+    {
+        if( l->target != TARGET_CACHED || !l->visible || !aLayerFilter( l->id ) )
+            continue;
+
+        auto collect = [&]( VIEW_ITEM* aItem ) -> bool
+        {
+            if( aItemFilter( aItem, l->id ) )
+                stale.emplace_back( aItem, l->id );
+
+            return true;
+        };
+
+        l->items->Query( aRect, collect );
+    }
+
+    if( stale.empty() )
+        return;
+
+    GAL_UPDATE_CONTEXT ctx( m_gal );
+
+    if( !ctx.IsUpdating() )
+        return;
+
+    if( m_gal->HasRetainedScene() )
+        m_gal->SetSceneScale( m_scale );
+
+    for( const LAYER_ITEM_PAIR& pair : stale )
+        updateItemGeometry( pair.first, pair.second );
+
+    if( m_gal->HasRetainedScene() && !m_useDrawPriority )
+    {
+        // The camera path uploads the already placed groups, so a zoom and the net names it redraws
+        // still go out as one camera frame
+        const bool cameraOnly = m_cameraDirtyOnly || !IsDirty();
+
+        MarkTargetDirty( TARGET_CACHED );
+        m_cameraDirtyOnly = cameraOnly;
+        return;
+    }
+
+    MarkTargetDirty( TARGET_CACHED );
+    markSceneEdited();
+}
+
+
 std::shared_ptr<VIEW_OVERLAY> VIEW::MakeOverlay()
 {
     std::shared_ptr<VIEW_OVERLAY> overlay = std::make_shared<VIEW_OVERLAY>();
@@ -2163,13 +2973,16 @@ void VIEW::ClearPreview()
     if( !m_preview )
         return;
 
-    m_preview->Clear();
+    for( KIGFX::VIEW_GROUP* group : previewGroups() )
+    {
+        group->Clear();
+        Update( group );
+    }
 
     for( VIEW_ITEM* item : m_ownedItems )
         delete item;
 
     m_ownedItems.clear();
-    Update( m_preview.get() );
 }
 
 
@@ -2177,36 +2990,67 @@ void VIEW::InitPreview()
 {
    m_preview.reset( new KIGFX::VIEW_GROUP() );
    Add( m_preview.get() );
+
+   m_uiPreview.reset( new KIGFX::VIEW_GROUP() );
+   m_uiPreview->SetLayer( LAYER_UI_START );
+   Add( m_uiPreview.get() );
+}
+
+
+std::array<KIGFX::VIEW_GROUP*, 2> VIEW::previewGroups() const
+{
+    return { m_preview.get(), m_uiPreview.get() };
 }
 
 
 void VIEW::AddToPreview( VIEW_ITEM* aItem, bool aTakeOwnership )
 {
-   Hide( aItem, false );
-   m_preview->Add( aItem );
+    const std::vector<int> layers = aItem->ViewGetLayers();
 
-   if( aTakeOwnership )
-       m_ownedItems.push_back( aItem );
+    auto isUiLayer = []( int aLayer )
+    {
+        return aLayer >= LAYER_UI_START && aLayer < LAYER_UI_END;
+    };
 
-   SetVisible( m_preview.get(), true );
-   Hide( m_preview.get(), false );
-   Update( m_preview.get() );
+    const bool uiOnly = !layers.empty() && std::ranges::all_of( layers, isUiLayer );
+
+    wxASSERT_MSG( uiOnly || std::ranges::none_of( layers, isUiLayer ),
+                  wxT( "Preview item mixes UI layers with others and will paint with the overlays" ) );
+
+    KIGFX::VIEW_GROUP* group = uiOnly ? m_uiPreview.get() : m_preview.get();
+
+    Hide( aItem, false );
+    group->Add( aItem );
+
+    if( aTakeOwnership )
+        m_ownedItems.push_back( aItem );
+
+    SetVisible( group, true );
+    Hide( group, false );
+    Update( group );
 }
 
 
 void VIEW::ShowPreview( bool aShow )
 {
-   SetVisible( m_preview.get(), aShow );
+    for( KIGFX::VIEW_GROUP* group : previewGroups() )
+        SetVisible( group, aShow );
 }
 
 
 void VIEW::SyncLayerVisibilityCache()
 {
+    // Tools ask for this once per item they look at, far more often than a layer changes
+    if( !m_layerCachesStale )
+        return;
+
     for( const auto& layer : m_layers )
     {
         m_layerVisibilityCache[ layer.first ] = layer.second.visible;
         m_layerCachedFlagCache[ layer.first ] = (layer.second.target == TARGET_CACHED);
     }
+
+    m_layerCachesStale = false;
 }
 
 
@@ -2295,4 +3139,3 @@ double VIEW::itemLOD( VIEW_ITEM* aItem, int aLayer )
 }
 
 } // namespace KIGFX
-

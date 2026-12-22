@@ -22,7 +22,7 @@
     "boost-uuid",
     "cairo",
     {
-      "name": "wxwidgets-33",
+      "name": "wxwidgets-34",
       "features": [ "webview" ]
     },
     "curl",
@@ -54,7 +54,21 @@
     },
     "nng",
     "protobuf",
-    "zstd"
+    "zstd",
+    {
+      "name": "vulkan-headers",
+      "platform": "windows"
+    },
+    {
+      "name": "glslang",
+      "features": [ "tools" ],
+      "host": true
+    },
+    {
+      "name": "spirv-tools",
+      "features": [ "tools" ],
+      "host": true
+    }
   ],
   "overrides": [
     {
@@ -63,12 +77,17 @@
       "$comment": "Pinned due to bad vcpkg port updating to a non-real version"
     },
     {
-      "name": "wxwidgets-33",
-      "version": "3.3.3#2"
+      "name": "wxwidgets-34",
+      "version": "3.4.0"
     },
     {
       "name": "ngspice",
-      "version": "46#0"
+      "version": "47#0"
+    },
+    {
+      "name": "protobuf",
+      "version": "6.33.4#2",
+      "$comment": "Pinned due to the MSVC C++20 linker mismatch with protobuf 7.36.2"
     }
   ]
 }

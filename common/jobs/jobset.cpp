@@ -21,6 +21,7 @@
 #include <i18n_utility.h>
 #include <json_common.h>
 
+#include <bitmaps/bitmaps_list.h>
 #include <settings/parameters.h>
 #include <wildcards_and_files_ext.h>
 
@@ -307,7 +308,7 @@ JOBSET_DESTINATION* JOBSET::FindDestination( wxString& aDestinationStr )
 
 std::vector<JOBSET_JOB> JOBSET::GetJobsForDestination( JOBSET_DESTINATION* aDestination )
 {
-    wxASSERT( aDestination != nullptr );
+    wxCHECK( aDestination != nullptr, {} );
 
     if( aDestination->m_only.size() == 0 )
     {

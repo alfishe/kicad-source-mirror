@@ -1,0 +1,17 @@
+{
+    "manifest_version": 1,
+    "protocol": { "major": 1, "minor": 0 },
+    "id": "org.kicad.mdw.git",
+    "name": "Git",
+    "command": [ "kicad-mdw-git" ],
+    "capability_hints": [ "REVISIONS", "LOCKING", "EVENTS", "SHARED_LIBRARIES", "LIFECYCLE", "PERMISSIONS" ],
+    "auth": {
+        "fields": [
+            { "id": "username", "kind": "TEXT" },
+            { "id": "password", "kind": "SECRET" },
+            { "id": "ssh_key_path", "kind": "KEY_FILE" },
+            { "id": "ssh_passphrase", "kind": "SECRET" }
+        ]
+    },
+    "binding": { "kind": "local_repository", "per_project_login": true, "items_are_relative_paths": true }
+}

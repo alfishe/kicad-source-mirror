@@ -64,10 +64,9 @@ VERTEX* VERTEX_SET::createList( const SHAPE_LINE_CHAIN& points, VERTEX* aTail, v
             addVertex( i );
     }
 
-    if( tail && ( *tail == *tail->next ) )
-    {
+    // A chained outline's tail wraps to another outline, and a lone vertex wraps to itself
+    if( tail && !aTail && tail->next != tail && *tail == *tail->next )
         tail->next->remove();
-    }
 
     return tail;
 }
@@ -106,6 +105,36 @@ uint32_t VERTEX_SET::zOrder( const double aX, const double aY ) const
 double VERTEX_SET::area( const VERTEX* p, const VERTEX* q, const VERTEX* r ) const
 {
     return ( q->y - p->y ) * ( r->x - q->x ) - ( q->x - p->x ) * ( r->y - q->y );
+}
+
+
+void VERTEX_SET::buildReflexIndex( VERTEX* aStart )
+{
+    m_reflexIndex.clear();
+
+    VERTEX* p = aStart;
+
+    do
+    {
+        // Collinear vertices count as reflex, matching the blocker test in isEar()
+        p->m_inReflexIndex = area( p->prev, p, p->next ) >= 0;
+
+        if( p->m_inReflexIndex )
+        {
+            p->updateOrder();
+            m_reflexIndex.push_back( { p->z, p->x, p->y, p } );
+        }
+
+        p = p->next;
+    } while( p != aStart );
+
+    std::sort( m_reflexIndex.begin(), m_reflexIndex.end(),
+               []( const REFLEX_ENTRY& aLhs, const REFLEX_ENTRY& aRhs )
+               {
+                   return aLhs.z < aRhs.z;
+               } );
+
+    m_reflexIndexValid = true;
 }
 
 
@@ -263,7 +292,6 @@ void VERTEX::updateOrder()
 bool VERTEX::isEar( bool aMatchUserData ) const
 {
     const VERTEX* a = prev;
-    const VERTEX* b = this;
     const VERTEX* c = next;
 
     if( aMatchUserData )
@@ -274,6 +302,16 @@ bool VERTEX::isEar( bool aMatchUserData ) const
         while( c->GetUserData() != m_userData )
             c = c->next;
     }
+
+    return isEar( a, c, aMatchUserData );
+}
+
+
+bool VERTEX::isEar( const VERTEX* aPrev, const VERTEX* aNext, bool aMatchUserData ) const
+{
+    const VERTEX* a = aPrev;
+    const VERTEX* b = this;
+    const VERTEX* c = aNext;
 
     // If the area >=0, then the three points for a concave sequence
     // with b as the reflex point
@@ -302,6 +340,37 @@ bool VERTEX::isEar( bool aMatchUserData ) const
     // z-order range for the current triangle bounding box
     const uint32_t minZ = parent->zOrder( minTX, minTY );
     const uint32_t maxZ = parent->zOrder( maxTX, maxTY );
+
+    if( !aMatchUserData && parent->m_reflexIndexValid )
+    {
+        const std::vector<VERTEX_SET::REFLEX_ENTRY>& index = parent->m_reflexIndex;
+
+        auto it = std::lower_bound( index.begin(), index.end(), minZ,
+                                    []( const VERTEX_SET::REFLEX_ENTRY& aEntry, uint32_t aZ )
+                                    {
+                                        return aEntry.z < aZ;
+                                    } );
+
+        for( ; it != index.end() && it->z <= maxZ; ++it )
+        {
+            // Same test as inTriangle(), on the copy held in the index to skip the dereference
+            if( ( c->x - it->x ) * ( a->y - it->y ) - ( a->x - it->x ) * ( c->y - it->y ) < 0
+                || ( a->x - it->x ) * ( b->y - it->y ) - ( b->x - it->x ) * ( a->y - it->y ) < 0
+                || ( b->x - it->x ) * ( c->y - it->y ) - ( c->x - it->x ) * ( b->y - it->y ) < 0 )
+            {
+                continue;
+            }
+
+            // Entries of clipped ears stay behind with a null link
+            if( it->v->next && blocksEar( it->v ) )
+            {
+                m_earBlocker = it->v;
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     // first look for points inside the triangle in increasing z-order
     VERTEX* p = nextZ;

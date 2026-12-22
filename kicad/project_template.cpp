@@ -67,10 +67,8 @@ PROJECT_TEMPLATE::PROJECT_TEMPLATE( const wxString& aPath )
         m_title = GetPrjDirName();
 
     // Try to load an icon
-    if( !wxFileName::FileExists( m_metaIconFile.GetFullPath() ) )
-        m_metaIcon = &wxNullBitmap;
-    else
-        m_metaIcon = new wxBitmap( m_metaIconFile.GetFullPath(), wxBITMAP_TYPE_PNG );
+    if( wxFileName::FileExists( m_metaIconFile.GetFullPath() ) )
+        m_metaIcon.LoadFile( m_metaIconFile.GetFullPath(), wxBITMAP_TYPE_PNG );
 }
 
 
@@ -216,7 +214,24 @@ wxFileName PROJECT_TEMPLATE::GetHtmlFile()
 
 wxBitmap* PROJECT_TEMPLATE::GetIcon()
 {
-    return m_metaIcon;
+    return &m_metaIcon;
+}
+
+
+wxString PROJECT_TEMPLATE::mapToProjectPath( const wxFileName& aSrcFile, const wxString& aBasename,
+                                             const wxFileName& aNewProjectPath ) const
+{
+    wxString templatePath = m_basePath.GetPathWithSep();
+    wxString srcPath = aSrcFile.GetPathWithSep();
+
+    wxCHECK( srcPath.StartsWith( templatePath ), aNewProjectPath.GetPathWithSep() );
+
+    wxString subPath = SEP + srcPath.Mid( templatePath.length() );
+
+    subPath.Replace( SEP + aBasename + SEP, SEP + aNewProjectPath.GetName() + SEP );
+    subPath.Replace( SEP + aBasename + wxS( "-" ), SEP + aNewProjectPath.GetName() + wxS( "-" ) );
+
+    return aNewProjectPath.GetPath() + subPath;
 }
 
 
@@ -252,13 +267,7 @@ size_t PROJECT_TEMPLATE::GetDestinationFiles( const wxFileName& aNewProjectPath,
         name.Replace( basename, aNewProjectPath.GetName() );
         destFile.SetName( name );
 
-        // Replace the template path with the project path, also renaming any subdirectories
-        // that contain the template basename.
-        wxString path = destFile.GetPathWithSep();
-        path.Replace( m_basePath.GetPathWithSep(), aNewProjectPath.GetPathWithSep() );
-        path.Replace( SEP + basename + SEP, SEP + aNewProjectPath.GetName() + SEP );
-        path.Replace( SEP + basename + wxS( "-" ), SEP + aNewProjectPath.GetName() + wxS( "-" ) );
-        destFile.SetPath( path );
+        destFile.SetPath( mapToProjectPath( destFile, basename, aNewProjectPath ) );
 
         aDestFiles.push_back( destFile );
     }
@@ -325,12 +334,7 @@ bool PROJECT_TEMPLATE::CreateProject( wxFileName& aNewProjectPath, wxString* aEr
 
         destFile.SetName( currname );
 
-        // Replace the template path with the project path for the new project creation,
-        // also renaming any subdirectories that contain the template basename.
-        wxString destpath = destFile.GetPathWithSep();
-        destpath.Replace( m_basePath.GetPathWithSep(), aNewProjectPath.GetPathWithSep() );
-        destpath.Replace( SEP + basename + SEP, SEP + aNewProjectPath.GetName() + SEP );
-        destpath.Replace( SEP + basename + wxS( "-" ), SEP + aNewProjectPath.GetName() + wxS( "-" ) );
+        wxString destpath = mapToProjectPath( destFile, basename, aNewProjectPath );
 
         // Check to see if the path already exists, if not attempt to create it here.
         if( !wxFileName::DirExists( destpath ) )
@@ -467,7 +471,8 @@ wxFileName EnsureDefaultProjectTemplate( const wxString& aBaseDir )
     wxFileName infoFile = metaDir;
     infoFile.SetFullName( METAFILE_INFO_HTML );
 
-    if( !infoFile.FileExists() )
+    // Skip anything already there, since opening a FIFO for writing blocks until a reader appears
+    if( !infoFile.Exists() )
     {
         wxFFile info( infoFile.GetFullPath(), wxT( "w" ) );
 
@@ -482,7 +487,7 @@ wxFileName EnsureDefaultProjectTemplate( const wxString& aBaseDir )
     wxFileName proFile = templatePath;
     proFile.SetFullName( wxT( "default.kicad_pro" ) );
 
-    if( !proFile.FileExists() )
+    if( !proFile.Exists() )
     {
         wxFFile proj( proFile.GetFullPath(), wxT( "w" ) );
 
@@ -497,4 +502,23 @@ wxFileName EnsureDefaultProjectTemplate( const wxString& aBaseDir )
         return templatePath;
 
     return wxFileName();
+}
+
+
+bool TemplateListLess( const wxString& aTitleA, bool aPinnedA, const wxString& aTitleB, bool aPinnedB )
+{
+    if( aPinnedA != aPinnedB )
+        return aPinnedA;
+
+    int cmp = aTitleA.CmpNoCase( aTitleB );
+
+    if( cmp == 0 )
+        return false;
+
+    if( aTitleA.CmpNoCase( wxS( "default" ) ) == 0 )
+        return true;
+    else if( aTitleB.CmpNoCase( wxS( "default" ) ) == 0 )
+        return false;
+
+    return cmp < 0;
 }

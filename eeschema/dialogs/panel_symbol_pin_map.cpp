@@ -32,7 +32,7 @@
 #include <confirm.h>
 #include <dialog_shim.h>
 #include <grid_tricks.h>
-#include <kiface_ids.h>
+#include <kiface_services.h>
 #include <kiplatform/ui.h>
 #include <kiway.h>
 #include <kiway_holder.h>
@@ -132,8 +132,7 @@ private:
 
 
 PANEL_SYMBOL_PIN_MAP::PANEL_SYMBOL_PIN_MAP( wxWindow* aParent ) :
-        PANEL_SYMBOL_PIN_MAP_BASE( aParent ),
-        m_symbol( nullptr )
+        PANEL_SYMBOL_PIN_MAP_BASE( aParent )
 {
     m_grid->SetUseNativeColLabels();
     m_grid->ClearGrid();
@@ -163,45 +162,52 @@ PANEL_SYMBOL_PIN_MAP::~PANEL_SYMBOL_PIN_MAP()
 }
 
 
-void PANEL_SYMBOL_PIN_MAP::SetSymbol( LIB_SYMBOL* aSymbol )
+void PANEL_SYMBOL_PIN_MAP::SetSymbol( const LIB_SYMBOL* aSymbol )
 {
-    m_symbol = aSymbol;
-
     m_pinNumbers.clear();
+    m_pinNames.clear();
+    m_pinUnits.clear();
     m_pinMaps = PIN_MAP_SET();
     m_associations.clear();
 
-    if( !m_symbol )
+    if( !aSymbol )
         return;
 
-    std::set<wxString> seen;
+    std::map<wxString, size_t> rows;
 
-    for( const LIB_SYMBOL::LOGICAL_PIN& logical : m_symbol->GetLogicalPins( 0, 0 ) )
+    for( const LIB_SYMBOL::LOGICAL_PIN& logical : aSymbol->GetLogicalPins( 0, 0 ) )
     {
-        if( seen.insert( logical.number ).second )
+        auto [it, inserted] = rows.emplace( logical.number, m_pinNumbers.size() );
+
+        if( inserted )
+        {
             m_pinNumbers.push_back( logical.number );
+            m_pinNames.emplace_back();
+            m_pinUnits.push_back( 0 );
+        }
+
+        const size_t row = it->second;
+
+        if( m_pinNames[row].IsEmpty() && logical.pin )
+        {
+            m_pinNames[row] = logical.pin->GetName();
+            m_pinUnits[row] = logical.pin->GetUnit();
+        }
     }
 
-    m_pinMaps = m_symbol->GetPinMaps();
-    m_associations = m_symbol->GetAssociatedFootprints();
+    m_pinMaps = aSymbol->GetPinMaps();
+    m_associations = aSymbol->GetAssociatedFootprints();
 }
 
 
 bool PANEL_SYMBOL_PIN_MAP::TransferDataToWindow()
 {
     rebuildGrid();
-    return true;
-}
 
-
-bool PANEL_SYMBOL_PIN_MAP::TransferDataFromWindow()
-{
-    if( !m_grid->CommitPendingChanges() )
-        return false;
-
-    if( m_symbol )
-        ApplyToSymbol( m_symbol );
-
+    // Harvest once so the baseline matches what an untouched grid reads back
+    harvestGrid();
+    m_loadedPinMaps = m_pinMaps;
+    m_loadedAssociations = m_associations;
     return true;
 }
 
@@ -212,15 +218,19 @@ bool PANEL_SYMBOL_PIN_MAP::CommitPendingChanges()
 }
 
 
-void PANEL_SYMBOL_PIN_MAP::ApplyToSymbol( LIB_SYMBOL* aSymbol )
+bool PANEL_SYMBOL_PIN_MAP::ApplyToSymbol( LIB_SYMBOL* aSymbol )
 {
     if( !aSymbol )
-        return;
+        return false;
 
     harvestGrid();
 
+    if( m_pinMaps == m_loadedPinMaps && m_associations == m_loadedAssociations )
+        return false;
+
     aSymbol->SetPinMaps( m_pinMaps );
     aSymbol->SetAssociatedFootprints( m_associations );
+    return true;
 }
 
 
@@ -271,37 +281,15 @@ void PANEL_SYMBOL_PIN_MAP::rebuildGrid()
             m_grid->SetReadOnly( 0, FIXED_COLS + (int) col );
     }
 
-    std::vector<wxString> pinNames( m_pinNumbers.size() );
-    std::vector<int>      pinUnits( m_pinNumbers.size(), 0 );
-
-    if( m_symbol )
-    {
-        for( const LIB_SYMBOL::LOGICAL_PIN& logical : m_symbol->GetLogicalPins( 0, 0 ) )
-        {
-            auto it = std::find( m_pinNumbers.begin(), m_pinNumbers.end(), logical.number );
-
-            if( it == m_pinNumbers.end() )
-                continue;
-
-            const size_t row = std::distance( m_pinNumbers.begin(), it );
-
-            if( pinNames[row].IsEmpty() && logical.pin )
-            {
-                pinNames[row] = logical.pin->GetName();
-                pinUnits[row] = logical.pin->GetUnit();
-            }
-        }
-    }
-
     for( size_t row = 0; row < m_pinNumbers.size(); ++row )
     {
         const int      gridRow = (int) row + 1;
-        const wxString unit = pinUnits[row] > 0 ? wxString::Format( wxT( "%d" ), pinUnits[row] )
-                                                : wxString( wxT( "-" ) );
+        const wxString unit = m_pinUnits[row] > 0 ? wxString::Format( wxT( "%d" ), m_pinUnits[row] )
+                                                  : wxString( wxT( "-" ) );
 
         m_grid->SetCellValue( gridRow, 0, unit );
         m_grid->SetCellValue( gridRow, 1, m_pinNumbers[row] );
-        m_grid->SetCellValue( gridRow, 2, pinNames[row] );
+        m_grid->SetCellValue( gridRow, 2, m_pinNames[row] );
 
         m_grid->SetReadOnly( gridRow, 0 );
         m_grid->SetReadOnly( gridRow, 1 );
@@ -515,16 +503,20 @@ void PANEL_SYMBOL_PIN_MAP::applyColumnFootprint( int aCol, const wxString& aFoot
     if( mapName.IsEmpty() )
         return;
 
-    auto currentFootprint = [&]() -> wxString
-    {
-        for( const ASSOCIATED_FOOTPRINT& a : m_associations )
-        {
-            if( a.m_MapName == mapName )
-                return a.m_FootprintLibId.GetUniStringLibId();
-        }
+    auto currentFootprint =
+            [&]() -> wxString
+            {
+                for( const ASSOCIATED_FOOTPRINT& assoc : m_associations )
+                {
+                    if( assoc.m_MapName == mapName )
+                        return assoc.m_FootprintLibId.GetUniStringLibId();
+                }
 
-        return wxEmptyString;
-    };
+                return wxEmptyString;
+            };
+
+    // The cell already holds the edit, so clearing it must drop the footprint it showed before
+    const wxString shownFootprint = currentFootprint();
 
     wxString fpid = aFootprintId;
     fpid.Trim().Trim( false );
@@ -532,16 +524,16 @@ void PANEL_SYMBOL_PIN_MAP::applyColumnFootprint( int aCol, const wxString& aFoot
     LIB_ID fpId;
     fpId.Parse( fpid );
 
-    if( !fpId.IsValid() )
+    if( !fpid.IsEmpty() && !fpId.IsValid() )
     {
         wxMessageBox( _( "Invalid footprint identifier." ), _( "Assign Footprint" ), wxOK | wxICON_ERROR, this );
         m_grid->SetCellValue( 0, aCol, currentFootprint() );
         return;
     }
 
-    for( const ASSOCIATED_FOOTPRINT& a : m_associations )
+    for( const ASSOCIATED_FOOTPRINT& assoc : m_associations )
     {
-        if( a.m_MapName != mapName && a.m_FootprintLibId == fpId && !fpid.IsEmpty() )
+        if( assoc.m_MapName != mapName && assoc.m_FootprintLibId == fpId && !fpid.IsEmpty() )
         {
             wxMessageBox( _( "That footprint is already assigned to another pin map." ), _( "Assign Footprint" ),
                           wxOK | wxICON_INFORMATION, this );
@@ -551,9 +543,12 @@ void PANEL_SYMBOL_PIN_MAP::applyColumnFootprint( int aCol, const wxString& aFoot
     }
 
     m_associations.erase( std::remove_if( m_associations.begin(), m_associations.end(),
-                                          [&]( const ASSOCIATED_FOOTPRINT& a )
+                                          [&]( const ASSOCIATED_FOOTPRINT& assoc )
                                           {
-                                              return a.m_MapName == mapName;
+                                              return assoc.m_MapName == mapName
+                                                     && ( !fpid.IsEmpty()
+                                                          || assoc.m_FootprintLibId.GetUniStringLibId()
+                                                                     == shownFootprint );
                                           } ),
                           m_associations.end() );
 
@@ -568,7 +563,8 @@ void PANEL_SYMBOL_PIN_MAP::applyColumnFootprint( int aCol, const wxString& aFoot
     }
     else
     {
-        m_grid->SetCellValue( 0, aCol, wxEmptyString );
+        // A map can serve several footprints, so show the next one left
+        m_grid->SetCellValue( 0, aCol, currentFootprint() );
     }
 
     for( int row = 1; row < m_grid->GetNumberRows(); ++row )
@@ -663,9 +659,10 @@ const std::set<wxString>& PANEL_SYMBOL_PIN_MAP::padNumbersFor( const wxString& a
     {
         if( KIFACE* cvpcb = holder->Kiway().KiFACE( KIWAY::FACE_CVPCB ) )
         {
-            typedef void ( *PAD_NUMBERS_FN_PTR )( const wxString&, PROJECT*, std::set<wxString>& );
+            KIFACE_FOOTPRINT_PAD_NUMBERS_SERVICE::Type fetch =
+                    GetKifaceService<KIFACE_FOOTPRINT_PAD_NUMBERS_SERVICE>( cvpcb );
 
-            if( auto fetch = (PAD_NUMBERS_FN_PTR) cvpcb->IfaceOrAddress( KIFACE_FOOTPRINT_PAD_NUMBERS ) )
+            if( fetch )
                 fetch( aFootprintId, &holder->Prj(), pads );
         }
     }

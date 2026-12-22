@@ -310,11 +310,12 @@ const std::map<wxString, std::vector<int>>& providerErrorCodes()
         { wxT( "length" ),                 { DRCE_LENGTH_OUT_OF_RANGE, DRCE_SKEW_OUT_OF_RANGE,
                                              DRCE_NET_CHAIN_RETURN_PATH_BREAK, DRCE_NET_CHAIN_STUB_TOO_LONG,
                                              DRCE_VIA_COUNT_OUT_OF_RANGE } },
+        { wxT( "line_width" ),             { DRCE_LINE_WIDTH } },
         { wxT( "physical_clearance" ),     { DRCE_CLEARANCE, DRCE_HOLE_CLEARANCE } },
         { wxT( "silk_clearance" ),         { DRCE_SILK_CLEARANCE, DRCE_SILK_MASK_CLEARANCE } },
         { wxT( "sliver checker" ),         { DRCE_COPPER_SLIVER } },
         { wxT( "solder_mask_issues" ),     { DRCE_SILK_MASK_CLEARANCE, DRCE_SOLDERMASK_BRIDGE } },
-        { wxT( "text_dimensions" ),        { DRCE_TEXT_HEIGHT, DRCE_TEXT_THICKNESS } },
+        { wxT( "text_dimensions" ),        { DRCE_TEXT_HEIGHT, DRCE_LINE_WIDTH } },
         { wxT( "text_mirroring" ),         { DRCE_MIRRORED_TEXT_ON_FRONT_LAYER, DRCE_UNMIRRORED_TEXT_ON_BACK_LAYER } },
         { wxT( "angle" ),                  { DRCE_TRACK_ANGLE } },
         { wxT( "segment_length" ),         { DRCE_TRACK_SEGMENT_LENGTH } },
@@ -442,7 +443,7 @@ RUN_SAMPLE timeRun( BOARD* aBoard, const wxFileName& aRulesFile, double aTimeout
 
     // Total provider count anchors the "% complete" reported on a timeout. The profile log
     // records one entry per provider that finished, so completed/total is how far the check got.
-    size_t totalProviders = engine->GetTestProviders().size();
+    size_t totalProviders = engine->GetProviders().size();
 
     // Install the profile-trace scraper for the duration of RunTests so the engine's
     // per-provider "DRC provider ... took" lines land in our maps. The previous target is
@@ -463,7 +464,7 @@ RUN_SAMPLE timeRun( BOARD* aBoard, const wxFileName& aRulesFile, double aTimeout
         try
         {
             SCOPED_PROF_TIMER scopedTimer( runDuration );
-            engine->RunTests( EDA_UNITS::MM, true, false );
+            engine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
         }
         catch( const std::exception& e )
         {
@@ -478,17 +479,17 @@ RUN_SAMPLE timeRun( BOARD* aBoard, const wxFileName& aRulesFile, double aTimeout
     sample.timedOut = progress.TimedOut();
 
     if( sample.timedOut )
-        sample.fraction = totalProviders > 0
-                                  ? static_cast<double>( sample.providerMs.size() )
-                                            / static_cast<double>( totalProviders )
-                                  : 0.0;
+    {
+        sample.fraction = totalProviders > 0 ? (double) sample.providerMs.size() / (double) totalProviders
+                                             : 0.0;
+    }
 
     // Prefer the engine's own "DRC took" total as the check denominator since it brackets
     // the same span the provider rows live in. Fall back to our outer timer if the trace
     // line did not arrive (e.g. RunTests bailed early).
     double engineTotal = profileLog.TotalMs();
 
-    sample.checkMs = engineTotal > 0.0 ? engineTotal : static_cast<double>( runDuration.count() );
+    sample.checkMs = engineTotal > 0.0 ? engineTotal : (double) runDuration.count();
 
     double providerSum = 0.0;
 
@@ -529,10 +530,9 @@ struct SWEEP_RESULT
  * The three leading wxFileName arguments are board, project and rules in that fixed
  * order; they are distinct files and only ever passed positionally from one call site.
  */
-SWEEP_RESULT runConfig( const wxFileName& aBoardName, SETTINGS_MANAGER& aManager,
-                        const wxFileName& aProjectName, const wxFileName& aRulesFile,
-                        const BENCH_CONFIG& aConfig, const std::optional<wxString>& aIsolate,
-                        double aMaxLoad, double aTimeoutSec )
+SWEEP_RESULT runConfig( const wxFileName& aBoardName, SETTINGS_MANAGER& aManager, const wxFileName& aProjectName,
+                        const wxFileName& aRulesFile, const BENCH_CONFIG& aConfig,
+                        const std::optional<wxString>& aIsolate, double aMaxLoad, double aTimeoutSec )
 {
     SWEEP_RESULT result;
     result.config = aConfig;
@@ -637,8 +637,8 @@ SWEEP_RESULT runConfig( const wxFileName& aBoardName, SETTINGS_MANAGER& aManager
  * Board, project and rules wxFileNames are positional and distinct; only one call site
  * supplies them so the same-type ordering cannot be confused.
  */
-STAT runCompileOnly( const wxFileName& aBoardName, SETTINGS_MANAGER& aManager,
-                     const wxFileName& aProjectName, const wxFileName& aRulesFile, int aRepeat )
+STAT runCompileOnly( const wxFileName& aBoardName, SETTINGS_MANAGER& aManager, const wxFileName& aProjectName,
+                     const wxFileName& aRulesFile, int aRepeat )
 {
     std::unique_ptr<BOARD> board = loadBoard( aBoardName, aManager, aProjectName );
 
@@ -717,10 +717,10 @@ std::string jsonEscape( const wxString& aStr )
         {
         case '"':  out += "\\\""; break;
         case '\\': out += "\\\\"; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
-        default:   out += c; break;
+        case '\n': out += "\\n";  break;
+        case '\r': out += "\\r";  break;
+        case '\t': out += "\\t";  break;
+        default:   out += c;      break;
         }
     }
 
@@ -731,9 +731,9 @@ std::string jsonEscape( const wxString& aStr )
 /// One coverage cell for a single board, recording which constraints and predicates it exercises.
 struct COVERAGE_ROW
 {
-    wxString                board;
+    wxString                   board;
     std::set<DRC_CONSTRAINT_T> constraints;
-    std::set<wxString>      predicates;
+    std::set<wxString>         predicates;
 };
 
 
@@ -746,8 +746,8 @@ struct COVERAGE_ROW
  * Board, project and rules wxFileNames are positional and distinct, supplied from a single
  * call site, so the shared parameter type cannot lead to a swap.
  */
-COVERAGE_ROW collectCoverage( const wxFileName& aBoardName, SETTINGS_MANAGER& aManager,
-                              const wxFileName& aProjectName, const wxFileName& aRulesFile )
+COVERAGE_ROW collectCoverage( const wxFileName& aBoardName, SETTINGS_MANAGER& aManager, const wxFileName& aProjectName,
+                              const wxFileName& aRulesFile )
 {
     COVERAGE_ROW row;
     row.board = aBoardName.GetFullName();
@@ -757,8 +757,7 @@ COVERAGE_ROW collectCoverage( const wxFileName& aBoardName, SETTINGS_MANAGER& aM
     if( !board )
         return row;
 
-    std::shared_ptr<DRC_ENGINE> engine =
-            std::make_shared<DRC_ENGINE>( board.get(), &board->GetDesignSettings() );
+    std::shared_ptr<DRC_ENGINE> engine = std::make_shared<DRC_ENGINE>( board.get(), &board->GetDesignSettings() );
 
     board->GetDesignSettings().m_DRCEngine = engine;
     engine->InitEngine( aRulesFile );
@@ -797,8 +796,11 @@ void emitCoverage( const std::vector<COVERAGE_ROW>& aRows, const wxString& aOutD
     }
 
     std::printf( "=== coverage matrix ===\n" );
-    std::printf( "%-28s %s\n", "board", "constraints / predicates" );
-    std::printf( "%-28s %s\n", "----------------------------",
+    std::printf( "%-28s %s\n",
+                 "board",
+                 "constraints / predicates" );
+    std::printf( "%-28s %s\n",
+                 "----------------------------",
                  "-------------------------------------" );
 
     for( const COVERAGE_ROW& row : aRows )
@@ -824,7 +826,8 @@ void emitCoverage( const std::vector<COVERAGE_ROW>& aRows, const wxString& aOutD
         }
 
         std::printf( "%-28s C[%s] P[%s]\n",
-                     static_cast<const char*>( row.board.utf8_str() ), cons.c_str(),
+                     static_cast<const char*>( row.board.utf8_str() ),
+                     cons.c_str(),
                      preds.c_str() );
     }
 
@@ -1025,9 +1028,14 @@ void writeWorstOffenders( const std::vector<RESULT_ROW>& aRows, const wxString& 
     auto emitList = [&]( const char* aLabel )
     {
         std::printf( "=== worst offenders by %s ===\n", aLabel );
-        std::printf( "%-28s %-22s %12s\n", "board", "config", aLabel );
-        std::printf( "%-28s %-22s %12s\n", "----------------------------",
-                     "----------------------", "------------" );
+        std::printf( "%-28s %-22s %12s\n",
+                     "board",
+                     "config",
+                     aLabel );
+        std::printf( "%-28s %-22s %12s\n",
+                     "----------------------------",
+                     "----------------------",
+                     "------------" );
     };
 
     emitList( "compile_ms" );
@@ -1047,8 +1055,10 @@ void writeWorstOffenders( const std::vector<RESULT_ROW>& aRows, const wxString& 
     {
         const RESULT_ROW* row = byEval[i];
 
-        std::printf( "%-28s %-22s %12.3f\n", static_cast<const char*>( row->board.utf8_str() ),
-                     static_cast<const char*>( row->config.utf8_str() ), row->evalOverheadMs );
+        std::printf( "%-28s %-22s %12.3f\n",
+                     static_cast<const char*>( row->board.utf8_str() ),
+                     static_cast<const char*>( row->config.utf8_str() ),
+                     row->evalOverheadMs );
     }
 
     std::printf( "\n" );
@@ -1056,15 +1066,21 @@ void writeWorstOffenders( const std::vector<RESULT_ROW>& aRows, const wxString& 
     if( !timedOut.empty() )
     {
         std::printf( "=== timed out (eval unbounded; ranked least-complete first) ===\n" );
-        std::printf( "%-28s %-22s %12s\n", "board", "config", "percent" );
-        std::printf( "%-28s %-22s %12s\n", "----------------------------",
-                     "----------------------", "------------" );
+        std::printf( "%-28s %-22s %12s\n",
+                     "board",
+                     "config",
+                     "percent" );
+        std::printf( "%-28s %-22s %12s\n",
+                     "----------------------------",
+                     "----------------------",
+                     "------------" );
 
         for( const RESULT_ROW* row : timedOut )
         {
             std::printf( "%-28s %-22s %11.1f%%\n",
                          static_cast<const char*>( row->board.utf8_str() ),
-                         static_cast<const char*>( row->config.utf8_str() ), row->fraction * 100.0 );
+                         static_cast<const char*>( row->config.utf8_str() ),
+                         row->fraction * 100.0 );
         }
 
         std::printf( "\n" );
@@ -1078,24 +1094,24 @@ void writeWorstOffenders( const std::vector<RESULT_ROW>& aRows, const wxString& 
 
     auto writeRanked = [&]( const char* aKey, const std::vector<const RESULT_ROW*>& aList,
                             bool aUseEval )
-    {
-        out << "  \"" << aKey << "\": [\n";
+            {
+                out << "  \"" << aKey << "\": [\n";
 
-        int count = std::min<int>( aTopN, static_cast<int>( aList.size() ) );
+                int count = std::min<int>( aTopN, static_cast<int>( aList.size() ) );
 
-        for( int i = 0; i < count; ++i )
-        {
-            const RESULT_ROW* row = aList[i];
-            double            value = aUseEval ? row->evalOverheadMs : row->compile.median;
+                for( int i = 0; i < count; ++i )
+                {
+                    const RESULT_ROW* row = aList[i];
+                    double            value = aUseEval ? row->evalOverheadMs : row->compile.median;
 
-            out << "    { \"board\": \"" << jsonEscape( row->board ) << "\", \"config\": \""
-                << jsonEscape( row->config ) << "\", \"" << ( aUseEval ? "eval_overhead_ms"
-                                                                       : "compile_ms" )
-                << "\": " << value << " }" << ( i + 1 < count ? "," : "" ) << "\n";
-        }
+                    out << "    { \"board\": \"" << jsonEscape( row->board ) << "\", \"config\": \""
+                        << jsonEscape( row->config ) << "\", \"" << ( aUseEval ? "eval_overhead_ms"
+                                                                               : "compile_ms" )
+                        << "\": " << value << " }" << ( i + 1 < count ? "," : "" ) << "\n";
+                }
 
-        out << "  ]";
-    };
+                out << "  ]";
+            };
 
     out << "{\n";
     writeRanked( "by_compile_ms", byCompile, false );
@@ -1121,8 +1137,10 @@ void writeWorstOffenders( const std::vector<RESULT_ROW>& aRows, const wxString& 
 /// Compact tag describing a config cell, used as the config column and the JSON config key.
 wxString configTag( CACHE_MODE aCache, RULES_VARIANT aVariant, int aThreads )
 {
-    return wxString::Format( wxT( "%s/%s/t%d" ), aCache == CACHE_MODE::COLD ? "cold" : "warm",
-                             variantName( aVariant ), aThreads );
+    return wxString::Format( wxT( "%s/%s/t%d" ),
+                             aCache == CACHE_MODE::COLD ? "cold" : "warm",
+                             variantName( aVariant ),
+                             aThreads );
 }
 
 } // namespace
@@ -1168,39 +1186,32 @@ int main( int argc, char** argv )
           wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL },
         { wxCMD_LINE_OPTION, nullptr, "heavy-rules", "heavy-variant design rules file (.kicad_dru)",
           wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL },
-        { wxCMD_LINE_OPTION, nullptr, "rules-variant",
-          "none|default|heavy (default: sweep all three)", wxCMD_LINE_VAL_STRING,
-          wxCMD_LINE_PARAM_OPTIONAL },
-        { wxCMD_LINE_SWITCH, nullptr, "rules-only",
-          "time only InitEngine() compile in a loop, no checks", wxCMD_LINE_VAL_NONE,
-          wxCMD_LINE_PARAM_OPTIONAL },
+        { wxCMD_LINE_OPTION, nullptr, "rules-variant", "none|default|heavy (default: sweep all three)",
+          wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL },
+        { wxCMD_LINE_SWITCH, nullptr, "rules-only", "time only InitEngine() compile in a loop, no checks",
+          wxCMD_LINE_VAL_NONE, wxCMD_LINE_PARAM_OPTIONAL },
         { wxCMD_LINE_OPTION, nullptr, "threads", "worker threads, 0=all (default 0)",
           wxCMD_LINE_VAL_NUMBER, wxCMD_LINE_PARAM_OPTIONAL },
         { wxCMD_LINE_OPTION, nullptr, "repeat", "timed repeats after warm-up (default 5)",
           wxCMD_LINE_VAL_NUMBER, wxCMD_LINE_PARAM_OPTIONAL },
         { wxCMD_LINE_OPTION, nullptr, "cache", "cold|warm|both (default both)",
           wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL },
-        { wxCMD_LINE_OPTION, nullptr, "isolate",
-          "ignore every provider but this one to attribute its eval cost",
+        { wxCMD_LINE_OPTION, nullptr, "isolate", "ignore every provider but this one to attribute its eval cost",
           wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL },
         { wxCMD_LINE_OPTION, nullptr, "top-n", "worst-offender list length (default 10)",
           wxCMD_LINE_VAL_NUMBER, wxCMD_LINE_PARAM_OPTIONAL },
         { wxCMD_LINE_OPTION, nullptr, "out", "output directory for JSON artifacts (default cwd)",
           wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL },
-        { wxCMD_LINE_OPTION, nullptr, "max-load",
-          "abort when 1-min loadavg exceeds this (default ncores*0.5)", wxCMD_LINE_VAL_STRING,
-          wxCMD_LINE_PARAM_OPTIONAL },
-        { wxCMD_LINE_OPTION, nullptr, "timeout",
-          "per-test deadline in seconds; 0 disables (default 60)", wxCMD_LINE_VAL_NUMBER,
-          wxCMD_LINE_PARAM_OPTIONAL },
-        { wxCMD_LINE_SWITCH, nullptr, "quick",
-          "fast iteration set: small/synthetic boards, warm none+heavy, repeat 3",
-          wxCMD_LINE_VAL_NONE, wxCMD_LINE_PARAM_OPTIONAL },
-        { wxCMD_LINE_OPTION, nullptr, "quick-max-mb",
-          "in --quick, also keep real boards smaller than this many MB (default 0 = synthetic only)",
+        { wxCMD_LINE_OPTION, nullptr, "max-load", "abort when 1-min loadavg exceeds this (default ncores*0.5)",
+          wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL },
+        { wxCMD_LINE_OPTION, nullptr, "timeout", "per-test deadline in seconds; 0 disables (default 60)",
           wxCMD_LINE_VAL_NUMBER, wxCMD_LINE_PARAM_OPTIONAL },
-        { wxCMD_LINE_PARAM, nullptr, nullptr, "board.kicad_pcb", wxCMD_LINE_VAL_STRING,
-          wxCMD_LINE_PARAM_OPTIONAL },
+        { wxCMD_LINE_SWITCH, nullptr, "quick", "fast iteration set: small/synthetic boards, warm none+heavy, repeat 3",
+          wxCMD_LINE_VAL_NONE, wxCMD_LINE_PARAM_OPTIONAL },
+        { wxCMD_LINE_OPTION, nullptr, "quick-max-mb", "in --quick, also keep real boards smaller than this many MB (default 0 = synthetic only)",
+          wxCMD_LINE_VAL_NUMBER, wxCMD_LINE_PARAM_OPTIONAL },
+        { wxCMD_LINE_PARAM, nullptr, nullptr, "board.kicad_pcb",
+          wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL },
         { wxCMD_LINE_NONE }
     };
 
@@ -1271,10 +1282,9 @@ int main( int argc, char** argv )
     {
         if( !CORPUS::IsConfigured() )
         {
-            std::printf( "KICAD_DRC_BENCH_CORPUS is unset or does not name a directory; "
-                         "nothing to benchmark.\n"
-                         "Set it to a corpus root containing corpus.json, or pass a board "
-                         "with --board <file.kicad_pcb>. Skipping.\n" );
+            std::printf( "KICAD_DRC_BENCH_CORPUS is unset or does not name a directory; nothing to benchmark.\n"
+                         "Set it to a corpus root containing corpus.json, or pass a board with "
+                         "--board <file.kicad_pcb>. Skipping.\n" );
             return cleanupExit( 0 );
         }
 
@@ -1282,8 +1292,7 @@ int main( int argc, char** argv )
 
         if( !CORPUS::Load( entries, loadError ) )
         {
-            std::printf( "error loading corpus: %s\n",
-                         static_cast<const char*>( loadError.utf8_str() ) );
+            std::printf( "error loading corpus: %s\n", static_cast<const char*>( loadError.utf8_str() ) );
             return cleanupExit( 1 );
         }
 
@@ -1337,9 +1346,10 @@ int main( int argc, char** argv )
         isolate = isolateArg;
 
         if( !providerErrorCodes().count( isolateArg ) )
-            std::printf( "warning: --isolate '%s' has no known error codes; the full provider "
-                         "set will run.\n",
+        {
+            std::printf( "warning: --isolate '%s' has no known error codes; the full provider set will run.\n",
                          static_cast<const char*>( isolateArg.utf8_str() ) );
+        }
     }
 
     wxString outDir = wxFileName::GetCwd();
@@ -1361,9 +1371,11 @@ int main( int argc, char** argv )
 
     if( maxLoad > 0.0 && startLoad > maxLoad )
     {
-        std::printf( "aborting: 1-min loadavg %.2f exceeds limit %.2f (cores=%u). "
-                     "Run on an idle machine or raise --max-load.\n",
-                     startLoad, maxLoad, ncores );
+        std::printf( "aborting: 1-min loadavg %.2f exceeds limit %.2f (cores=%u). Run on an idle machine or raise "
+                     "--max-load.\n",
+                     startLoad,
+                     maxLoad,
+                     ncores );
         return cleanupExit( 2 );
     }
 
@@ -1373,9 +1385,13 @@ int main( int argc, char** argv )
     if( parser.Found( "cache", &cacheArg ) )
     {
         if( cacheArg == wxT( "cold" ) )
+        {
             cacheModes = { CACHE_MODE::COLD };
+        }
         else if( cacheArg == wxT( "warm" ) )
+        {
             cacheModes = { CACHE_MODE::WARM };
+        }
         else if( cacheArg != wxT( "both" ) )
         {
             std::printf( "error: --cache must be cold|warm|both\n" );
@@ -1388,8 +1404,7 @@ int main( int argc, char** argv )
         cacheModes = { CACHE_MODE::WARM };
     }
 
-    std::vector<RULES_VARIANT> variants = { RULES_VARIANT::NONE, RULES_VARIANT::DEFAULT,
-                                            RULES_VARIANT::HEAVY };
+    std::vector<RULES_VARIANT> variants = { RULES_VARIANT::NONE, RULES_VARIANT::DEFAULT, RULES_VARIANT::HEAVY };
     wxString                   variantArg;
 
     if( parser.Found( "rules-variant", &variantArg ) )
@@ -1418,15 +1433,17 @@ int main( int argc, char** argv )
     if( quick && !haveAdHocBoard )
     {
         bool anyFlagged = std::any_of( entries.begin(), entries.end(),
-                                       []( const CORPUS_ENTRY& e ) { return e.quick; } );
+                                       []( const CORPUS_ENTRY& e )
+                                       {
+                                           return e.quick;
+                                       } );
 
         std::vector<CORPUS_ENTRY> kept;
 
         for( const CORPUS_ENTRY& entry : entries )
         {
             wxULongLong size = wxFileName::GetSize( entry.board );
-            bool        small = quickMaxMb > 0.0 && size != wxInvalidSize
-                         && size.ToDouble() < quickMaxMb * 1.0e6;
+            bool        small = quickMaxMb > 0.0 && size != wxInvalidSize && size.ToDouble() < quickMaxMb * 1.0e6;
             bool        flagged = anyFlagged ? entry.quick : ( entry.tier == wxT( "C" ) );
 
             if( flagged || small )
@@ -1436,9 +1453,8 @@ int main( int argc, char** argv )
         entries.swap( kept );
     }
 
-    std::printf( "corpus:    %s\n", haveAdHocBoard
-                                            ? "ad-hoc"
-                                            : static_cast<const char*>( CORPUS::Root().utf8_str() ) );
+    std::printf( "corpus:    %s\n", haveAdHocBoard ? "ad-hoc"
+                                                   : static_cast<const char*>( CORPUS::Root().utf8_str() ) );
     std::printf( "boards:    %zu%s\n", entries.size(), quick ? " (quick set)" : "" );
     std::printf( "threads:   %d (0=all)\n", threads );
     std::printf( "repeat:    %d\n", repeat );
@@ -1495,18 +1511,24 @@ int main( int argc, char** argv )
 
         if( rulesOnly )
         {
-            std::printf( "%-10s %14s %12s\n", "variant", "compile_med", "compile_mad" );
-            std::printf( "%-10s %14s %12s\n", "----------", "--------------", "------------" );
+            std::printf( "%-10s %14s %12s\n",
+                         "variant",
+                         "compile_med",
+                         "compile_mad" );
+            std::printf( "%-10s %14s %12s\n",
+                         "----------",
+                         "--------------",
+                         "------------" );
 
             for( RULES_VARIANT variant : variants )
             {
-                wxFileName rulesFile =
-                        resolveRules( boardName, entryDefaultRules, entryHeavyRules, variant );
+                wxFileName rulesFile = resolveRules( boardName, entryDefaultRules, entryHeavyRules, variant );
 
-                STAT compile =
-                        runCompileOnly( boardName, manager, projectName, rulesFile, repeat );
+                STAT compile = runCompileOnly( boardName, manager, projectName, rulesFile, repeat );
 
-                std::printf( "%-10s %14.3f %12.3f\n", variantName( variant ), compile.median,
+                std::printf( "%-10s %14.3f %12.3f\n",
+                             variantName( variant ),
+                             compile.median,
                              compile.mad );
 
                 RESULT_ROW resultRow;
@@ -1525,10 +1547,21 @@ int main( int argc, char** argv )
             const char* cacheLabel = cache == CACHE_MODE::COLD ? "cold" : "warm";
 
             std::printf( "--- cache: %s ---\n", cacheLabel );
-            std::printf( "%-10s %12s %10s %12s %12s %12s %10s\n", "variant", "compile_ms", "(mad)",
-                         "cache_gen", "check_ms", "eval_ovhd", "violations" );
-            std::printf( "%-10s %12s %10s %12s %12s %12s %10s\n", "----------", "------------",
-                         "----------", "------------", "------------", "------------",
+            std::printf( "%-10s %12s %10s %12s %12s %12s %10s\n",
+                         "variant",
+                         "compile_ms",
+                         "(mad)",
+                         "cache_gen",
+                         "check_ms",
+                         "eval_ovhd",
+                         "violations" );
+            std::printf( "%-10s %12s %10s %12s %12s %12s %10s\n",
+                         "----------",
+                         "------------",
+                         "----------",
+                         "------------",
+                         "------------",
+                         "------------",
                          "----------" );
 
             std::optional<double> noneCheck;
@@ -1541,11 +1574,10 @@ int main( int argc, char** argv )
                 config.threads = threads;
                 config.repeat = repeat;
 
-                wxFileName rulesFile =
-                        resolveRules( boardName, entryDefaultRules, entryHeavyRules, variant );
+                wxFileName rulesFile = resolveRules( boardName, entryDefaultRules, entryHeavyRules, variant );
 
-                SWEEP_RESULT result = runConfig( boardName, manager, projectName, rulesFile, config,
-                                                 isolate, maxLoad, timeoutSec );
+                SWEEP_RESULT result = runConfig( boardName, manager, projectName, rulesFile, config, isolate,
+                                                 maxLoad, timeoutSec );
 
                 if( !result.ran )
                 {
@@ -1598,16 +1630,24 @@ int main( int argc, char** argv )
                 if( result.timedOut )
                 {
                     std::printf( "%-10s %12.3f %10.3f %12s %12s %12s   [TIMEOUT %.0f%%]\n",
-                                 variantName( variant ), result.compile.median, result.compile.mad,
-                                 "-", "-", static_cast<const char*>( ovhd.utf8_str() ),
+                                 variantName( variant ),
+                                 result.compile.median,
+                                 result.compile.mad,
+                                 "-",
+                                 "-",
+                                 static_cast<const char*>( ovhd.utf8_str() ),
                                  result.fraction * 100.0 );
                 }
                 else
                 {
                     std::printf( "%-10s %12.3f %10.3f %12.3f %12.3f %12s %10d%s\n",
-                                 variantName( variant ), result.compile.median, result.compile.mad,
-                                 result.cacheGen.median, result.check.median,
-                                 static_cast<const char*>( ovhd.utf8_str() ), result.violations,
+                                 variantName( variant ),
+                                 result.compile.median,
+                                 result.compile.mad,
+                                 result.cacheGen.median,
+                                 result.check.median,
+                                 static_cast<const char*>( ovhd.utf8_str() ),
+                                 result.violations,
                                  result.underLoad ? " [UNDER_LOAD]" : "" );
                 }
             }
@@ -1619,7 +1659,8 @@ int main( int argc, char** argv )
         catch( const std::exception& e )
         {
             std::printf( "error: board '%s' failed and was skipped: %s\n\n",
-                         static_cast<const char*>( boardName.GetFullName().utf8_str() ), e.what() );
+                         static_cast<const char*>( boardName.GetFullName().utf8_str() ),
+                         e.what() );
             rv = 1;
         }
     }

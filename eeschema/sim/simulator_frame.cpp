@@ -32,6 +32,7 @@
 #include <widgets/wx_infobar.h>
 #include <kiway.h>
 #include <confirm.h>
+#include <gestfich.h>
 #include <bitmaps.h>
 #include <wildcards_and_files_ext.h>
 #include <widgets/tuner_slider.h>
@@ -64,6 +65,37 @@
 static WX_STRING_REPORTER s_reporter;
 
 
+/// A #REPORTER that keeps each line's severity so the console can be filtered.
+class SIM_SEVERITY_STRING_REPORTER : public REPORTER
+{
+public:
+    REPORTER& Report( const wxString& aText, SEVERITY aSeverity = RPT_SEVERITY_UNDEFINED ) override
+    {
+        REPORTER::Report( aText, aSeverity );
+
+        // Each reported message is its own line.
+        m_entries.push_back( { aSeverity, aText + wxS( "\n" ) } );
+        return *this;
+    }
+
+    void Clear() override
+    {
+        REPORTER::Clear();
+        m_entries.clear();
+    }
+
+    std::vector<SIM_CONSOLE_ENTRY> TakePendingEntries()
+    {
+        std::vector<SIM_CONSOLE_ENTRY> entries = std::move( m_entries );
+        m_entries.clear();
+        return entries;
+    }
+
+private:
+    std::vector<SIM_CONSOLE_ENTRY> m_entries;
+};
+
+
 class SIM_CONSOLE_REPORTER : public SYNC_REPORTER
 {
 public:
@@ -72,18 +104,15 @@ public:
     {
     }
 
-    wxString TakePendingMessages()
+    std::vector<SIM_CONSOLE_ENTRY> TakePendingEntries()
     {
         std::lock_guard lock( m_mutex );
 
-        wxString messages = m_strRep.GetMessages();
-        m_strRep.Clear();
-
-        return messages;
+        return m_strRep.TakePendingEntries();
     }
 
 private:
-    WX_STRING_REPORTER m_strRep;
+    SIM_SEVERITY_STRING_REPORTER m_strRep;
 };
 
 
@@ -146,7 +175,8 @@ SIMULATOR_FRAME::SIMULATOR_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     mainSizer->Add( m_infoBar, 0, wxEXPAND, 0 );
 
     m_tbTopMain = new ACTION_TOOLBAR( this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-                                      wxAUI_TB_DEFAULT_STYLE|wxAUI_TB_HORZ_LAYOUT|wxAUI_TB_PLAIN_BACKGROUND );
+                                      wxAUI_TB_DEFAULT_STYLE | wxAUI_TB_HORZ_LAYOUT | wxAUI_TB_PLAIN_BACKGROUND
+                                              | wxAUI_TB_OVERFLOW );
     m_tbTopMain->Realize();
     mainSizer->Add( m_tbTopMain, 0, wxEXPAND, 5 );
 
@@ -209,6 +239,18 @@ SIMULATOR_FRAME::SIMULATOR_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
 
     m_ui->InitWorkbook();
     m_ui->FlushSimConsole();
+
+    // InitWorkbook() bypasses SIMULATOR_FRAME::LoadWorkbook()'s modified-flag reset.
+    CallAfter(
+            [this]()
+            {
+                // Showing the frame can still resize it, and sash gravity would shift the restored positions
+                m_ui->SetSubWindowsSashSize();
+
+                m_workbookModified = false;
+                UpdateTitle();
+            } );
+
     UpdateTitle();
 }
 
@@ -331,7 +373,7 @@ void SIMULATOR_FRAME::UpdateTitle()
     bool                              readOnly = false;
     wxString                          title;
     std::shared_ptr<NGSPICE_SETTINGS> cfg = Prj().GetProjectFile().m_SchematicSettings->m_NgspiceSettings;
-    wxFileName                        filename = Prj().AbsolutePath( cfg->GetWorkbookFilename() );
+    wxFileName                        filename = GetWorkbookFullPath( cfg->GetWorkbookFilename() );
 
     if( filename.IsOk() && filename.FileExists() )
     {
@@ -562,6 +604,24 @@ const std::vector<wxString> SIMULATOR_FRAME::Signals()
 }
 
 
+const std::vector<wxString>& SIMULATOR_FRAME::NativeSignals()
+{
+    return m_ui->NativeSignals();
+}
+
+
+const std::vector<wxString>& SIMULATOR_FRAME::Netnames()
+{
+    return m_ui->Netnames();
+}
+
+
+std::vector<wxString> SIMULATOR_FRAME::DeviceVoltages()
+{
+    return m_ui->DeviceVoltages();
+}
+
+
 const std::map<int, wxString>& SIMULATOR_FRAME::UserDefinedSignals()
 {
     return m_ui->UserDefinedSignals();
@@ -602,13 +662,12 @@ bool SIMULATOR_FRAME::LoadWorkbook( const wxString& aPath )
 {
     if( m_ui->LoadWorkbook( aPath ) )
     {
-        UpdateTitle();
-
         // Successfully loading a workbook does not count as modifying it.  Clear the modified
         // flag after all the EVT_WORKBOOK_MODIFIED events have been processed.
         CallAfter( [this]()
                    {
                        m_workbookModified = false;
+                       UpdateTitle();
                    } );
 
         return true;
@@ -689,6 +748,19 @@ bool SIMULATOR_FRAME::EditAnalysis()
 }
 
 
+wxString SIMULATOR_FRAME::GetWorkbookFullPath( const wxString& aFilename ) const
+{
+    const std::filesystem::path name = ToFsPath( aFilename );
+
+    if( name.is_absolute() )
+        return aFilename;
+
+    // Join literally, a picked file name may hold '$' or a leading '~'
+    // Collapse '..' lexically so a symlinked project folder cannot redirect it
+    return FromFsPath( ( ToFsPath( Prj().GetProjectPath() ) / name ).lexically_normal() );
+}
+
+
 bool SIMULATOR_FRAME::canCloseWindow( wxCloseEvent& aEvent )
 {
     if( m_workbookModified )
@@ -703,10 +775,12 @@ bool SIMULATOR_FRAME::canCloseWindow( wxCloseEvent& aEvent )
                 filename.SetFullName( Prj().GetProjectName() + wxT( ".wbk" ) );
         }
 
+        filename = GetWorkbookFullPath( filename.GetFullPath() );
+
         return HandleUnsavedChanges( this, _( "Save changes to workbook?" ),
                 [&]() -> bool
                 {
-                    return SaveWorkbook( Prj().AbsolutePath( filename.GetFullName() ) );
+                    return SaveWorkbook( filename.GetFullPath() );
                 } );
     }
 
@@ -738,7 +812,7 @@ void SIMULATOR_FRAME::setupUIConditions()
     EDA_BASE_FRAME::setupUIConditions();
 
     ACTION_MANAGER*   mgr = m_toolManager->GetActionManager();
-    wxASSERT( mgr );
+    wxCHECK2( mgr, return );
 
     auto showGridCondition =
             [this]( const SELECTION& aSel )
@@ -780,6 +854,12 @@ void SIMULATOR_FRAME::setupUIConditions()
                 SIM_PLOT_TAB* plotTab = dynamic_cast<SIM_PLOT_TAB*>( GetCurrentSimTab() );
                 return plotTab && plotTab->GetSimType() == ST_SP;
             };
+
+    auto trackCursorCondition = [this]( const SELECTION& aSel )
+    {
+        SIM_PLOT_TAB* plotTab = dynamic_cast<SIM_PLOT_TAB*>( GetCurrentSimTab() );
+        return plotTab && plotTab->IsTrackCursorEnabled();
+    };
 
     auto simRunning =
             [this]( const SELECTION& aSel )
@@ -866,6 +946,7 @@ void SIMULATOR_FRAME::setupUIConditions()
     mgr->SetConditions( SCH_ACTIONS::toggleSmithChart,
                         ACTION_CONDITIONS().Check( smithChartCondition ).Enable( haveSPPlot ) );
     mgr->SetConditions( SCH_ACTIONS::toggleDarkModePlots,   CHECK( darkModePlotCondition ) );
+    mgr->SetConditions( SCH_ACTIONS::toggleTrackCursor,     CHECK( trackCursorCondition ) );
 
     mgr->SetConditions( SCH_ACTIONS::newAnalysisTab,        ENABLE( SELECTION_CONDITIONS::ShowAlways ) );
     mgr->SetConditions( SCH_ACTIONS::simAnalysisProperties, ENABLE( haveSim ) );
@@ -886,9 +967,9 @@ void SIMULATOR_FRAME::onSimStarted( wxCommandEvent& aEvent )
 }
 
 
-wxString SIMULATOR_FRAME::TakeSimReportMessages()
+std::vector<SIM_CONSOLE_ENTRY> SIMULATOR_FRAME::TakeSimReportEntries()
 {
-    return m_consoleReporter->TakePendingMessages();
+    return m_consoleReporter->TakePendingEntries();
 }
 
 

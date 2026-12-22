@@ -19,6 +19,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <bitmaps.h>
 #include <magic_enum.hpp>
 #include "panel_zone_properties.h"
 
@@ -35,6 +36,7 @@
 #include <wx/string.h>
 #include <widgets/unit_binder.h>
 #include <widgets/std_bitmap_button.h>
+#include <widgets/ui_common.h>
 #include <widgets/wx_grid.h>
 #include <pad.h>
 #include <grid_layer_box_helpers.h>
@@ -62,6 +64,14 @@ PANEL_ZONE_PROPERTIES::PANEL_ZONE_PROPERTIES( wxWindow* aParent, PCB_BASE_FRAME*
 {
     m_netSelector->SetNetInfo( &m_frame->GetBoard()->GetNetInfo() );
 
+    int widestConnection = 0;
+
+    for( const wxString& choice : m_PadInZoneOpt->GetStrings() )
+        widestConnection = std::max( widestConnection, KIUI::GetTextSize( choice, m_PadInZoneOpt ).x );
+
+    widestConnection += m_PadInZoneOpt->FromDIP( 34 );
+    m_PadInZoneOpt->SetMinSize( wxSize( std::max( widestConnection, m_PadInZoneOpt->GetBestSize().x ), -1 ) );
+
     if( !allowNetSpec )
     {
         m_netLabel->Hide();
@@ -75,6 +85,8 @@ PANEL_ZONE_PROPERTIES::PANEL_ZONE_PROPERTIES( wxWindow* aParent, PCB_BASE_FRAME*
             } );
 
     m_layerSpecificOverrides->SetTable( m_layerPropsTable, true );
+    m_layerSpecificOverrides->SetUnitsProvider( m_frame );
+    m_layerSpecificOverrides->SetAutoEvalCols( { 1, 2 } );
     m_layerSpecificOverrides->PushEventHandler( new GRID_TRICKS( m_layerSpecificOverrides ) );
     m_layerSpecificOverrides->SetSelectionMode( wxGrid::wxGridSelectRows );
 
@@ -159,7 +171,7 @@ bool PANEL_ZONE_PROPERTIES::TransferZoneSettingsToWindow()
     case ZONE_BORDER_DISPLAY_STYLE::NO_HATCH:         m_OutlineDisplayCtrl->SetSelection( 0 ); break;
     case ZONE_BORDER_DISPLAY_STYLE::DIAGONAL_EDGE:    m_OutlineDisplayCtrl->SetSelection( 1 ); break;
     case ZONE_BORDER_DISPLAY_STYLE::DIAGONAL_FULL:    m_OutlineDisplayCtrl->SetSelection( 2 ); break;
-    case ZONE_BORDER_DISPLAY_STYLE::INVISIBLE_BORDER: break;
+    case ZONE_BORDER_DISPLAY_STYLE::INVISIBLE_BORDER:                                          break;
     }
 
     m_outlineHatchPitch.SetValue( m_settings->m_BorderHatchPitch );
@@ -369,15 +381,15 @@ bool PANEL_ZONE_PROPERTIES::AcceptOptions( bool aUseExportableSetupOnly )
 
     switch( m_PadInZoneOpt->GetSelection() )
     {
-    case 3: m_settings->SetPadConnection( ZONE_CONNECTION::NONE ); break;
+    case 3: m_settings->SetPadConnection( ZONE_CONNECTION::NONE );        break;
     case 2: m_settings->SetPadConnection( ZONE_CONNECTION::THT_THERMAL ); break;
-    case 1: m_settings->SetPadConnection( ZONE_CONNECTION::THERMAL ); break;
-    case 0: m_settings->SetPadConnection( ZONE_CONNECTION::FULL ); break;
+    case 1: m_settings->SetPadConnection( ZONE_CONNECTION::THERMAL );     break;
+    case 0: m_settings->SetPadConnection( ZONE_CONNECTION::FULL );        break;
     }
 
     switch( m_OutlineDisplayCtrl->GetSelection() )
     {
-    case 0: m_settings->m_ZoneBorderDisplayStyle = ZONE_BORDER_DISPLAY_STYLE::NO_HATCH; break;
+    case 0: m_settings->m_ZoneBorderDisplayStyle = ZONE_BORDER_DISPLAY_STYLE::NO_HATCH;      break;
     case 1: m_settings->m_ZoneBorderDisplayStyle = ZONE_BORDER_DISPLAY_STYLE::DIAGONAL_EDGE; break;
     case 2: m_settings->m_ZoneBorderDisplayStyle = ZONE_BORDER_DISPLAY_STYLE::DIAGONAL_FULL; break;
     }
@@ -434,7 +446,7 @@ bool PANEL_ZONE_PROPERTIES::AcceptOptions( bool aUseExportableSetupOnly )
     if( m_settings->m_FillMode != ZONE_FILL_MODE::COPPER_THIEVING )
     {
         m_settings->m_FillMode = m_cbHatched->GetValue() ? ZONE_FILL_MODE::HATCH_PATTERN
-                                                          : ZONE_FILL_MODE::POLYGONS;
+                                                         : ZONE_FILL_MODE::POLYGONS;
     }
     m_settings->m_HatchOrientation = m_gridStyleRotation.GetAngleValue();
     m_settings->m_HatchThickness = m_gridStyleThickness.GetIntValue();

@@ -206,6 +206,7 @@ void SCH_COMMIT::pushSchEdit( const wxString& aMessage, int aCommitFlags )
     bool                dirtyConnectivity = false;
     bool                refreshConnectivity = false;
     bool                refreshHierarchy = false;
+    bool                refSuffixChanged = false;
     SCH_CLEANUP_FLAGS   connectivityCleanUp = NO_CLEANUP;
 
     if( Empty() )
@@ -266,8 +267,8 @@ void SCH_COMMIT::pushSchEdit( const wxString& aMessage, int aCommitFlags )
             };
 
     // We don't know that anything will be added to the entered group, but it does no harm to
-    // add it to the commit anyway.
-    if( enteredGroup && frame )
+    // add it to the commit anyway (well, as long as we're not trying to remove it).
+    if( enteredGroup && GetStatus( enteredGroup ) == 0 )
         Modify( enteredGroup, frame->GetScreen() );
 
 
@@ -372,8 +373,10 @@ void SCH_COMMIT::pushSchEdit( const wxString& aMessage, int aCommitFlags )
         {
         case CHT_ADD:
         {
-            if( enteredGroup && schItem->IsGroupableType() && !schItem->GetParentGroup() )
+            if( enteredGroup && screen == currentScreen && schItem->IsGroupableType() && !schItem->GetParentGroup() )
+            {
                 selTool->GetEnteredGroup()->AddItem( schItem );
+            }
 
             updateConnectivityFlag( schItem, screen );
 
@@ -418,6 +421,11 @@ void SCH_COMMIT::pushSchEdit( const wxString& aMessage, int aCommitFlags )
             {
                 if( selTool )
                     selTool->RemoveItemFromSel( schItem, true /* quiet mode */ );
+
+                // In an undo we're going to re-create from the item, not the image.  That seems wrong, but
+                // it would be a big risky change to make it use the image, so let's just reset the selection
+                // flag for now (so that on undo it comes back selected).
+                schItem->SetFlags( SELECTED );
 
                 itemsDeselected = true;
             }
@@ -471,14 +479,19 @@ void SCH_COMMIT::pushSchEdit( const wxString& aMessage, int aCommitFlags )
 
                 refreshHierarchy |= hierarchyChanged;
 
+                if( hierarchyChanged && originalSheet->HasRefSuffixChanges( *modifiedSheet ) )
+                {
+                    static_cast<SCH_SHEET*>( schItem )->SetDescendantsModified();
+                    refSuffixChanged = true;
+                }
+
                 // Stable ports are invalidated through their containing screen, including shared instances
                 fullSheetUpdate = !ADVANCED_CFG::GetCfg().m_ConnectivityEngine
                                       || hierarchyChanged
                                       || originalSheet->HasPinIdentityChanges( *modifiedSheet );
             }
 
-            if( itemCopy->HasConnectivityChanges( schItem, &currentSheet )
-                || ( itemCopy->Type() == SCH_RULE_AREA_T ) )
+            if( itemCopy->HasConnectivityChanges( schItem, &currentSheet ) )
             {
                 updateConnectivityFlag( schItem, screen, fullSheetUpdate );
             }
@@ -587,6 +600,10 @@ void SCH_COMMIT::pushSchEdit( const wxString& aMessage, int aCommitFlags )
 
     if( refreshHierarchy && frame )
         frame->UpdateHierarchyNavigator();
+
+    // An API edit can change a suffix while one of its child sheets is on screen
+    if( refSuffixChanged && frame )
+        frame->RefreshComposedReferences();
 
     m_toolMgr->PostEvent( { TC_MESSAGE, TA_MODEL_CHANGE, AS_GLOBAL } );
 
@@ -725,6 +742,18 @@ void SCH_COMMIT::RevertToCheckpoint( int aCheckpoint )
     std::vector<SCH_ITEM*> bulkAddedItems;
     std::vector<SCH_ITEM*> bulkRemovedItems;
     std::vector<SCH_ITEM*> itemsChanged;
+
+    // Detach added groups before restoring any saved group memberships.
+    for( int ii = aCheckpoint; ii < (int) m_entries.size(); ++ii )
+    {
+        COMMIT_LINE& entry = m_entries[ii];
+
+        if( ( entry.m_type & CHT_TYPE ) == CHT_ADD )
+        {
+            if( SCH_GROUP* group = dynamic_cast<SCH_GROUP*>( entry.m_item ) )
+                group->RemoveAll();
+        }
+    }
 
     for( int ii = aCheckpoint; ii < (int) m_entries.size(); ++ii )
     {
@@ -871,7 +900,7 @@ void SCH_COMMIT::RevertToCheckpoint( int aCheckpoint )
     if( frame )
         frame->RecalculateConnections( nullptr, NO_CLEANUP );
 
-    m_entries.erase( m_entries.begin() + aCheckpoint, m_entries.end() );
+    dropEntriesAfter( aCheckpoint );
 }
 
 

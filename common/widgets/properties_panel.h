@@ -31,6 +31,7 @@
 #include <memory>
 #include <functional>
 
+
 class EDA_BASE_FRAME;
 class EDA_ITEM;
 class PROPERTY_BASE;
@@ -38,12 +39,16 @@ class BITMAP_BUTTON;
 class wxPropertyGridEvent;
 class wxStaticText;
 
+enum class BITMAPS : unsigned int;
+
+
 enum PROPERTIES_PANEL_CONTEXT_MENU_IDS
 {
     ID_CTX_ADD_FIELD = wxID_HIGHEST + 1000,
     ID_CTX_ADD_CUSTOM_PROPERTY,
     ID_CTX_REMOVE_FIELD,
     ID_CTX_REMOVE_CUSTOM_PROPERTY,
+    ID_CTX_ASSIGN_PART,
 };
 
 class PROPERTIES_PANEL : public wxPanel
@@ -169,6 +174,7 @@ protected:
 
 public:
     int                         m_SuppressGridChangeEvents;
+    bool                        m_ValueChangeVetoed;
 
 protected:
     std::vector<PROPERTY_BASE*> m_displayed;    // no ownership of pointers
@@ -180,8 +186,7 @@ protected:
 
     /// Not CallAfter(): on macOS the pending-event queue is drained from inside tool events,
     /// where a deferred rebuild would only re-defer itself forever.
-    wxTimer   m_deferredRebuildTimer;
-    SELECTION m_deferredSelection;
+    wxTimer m_deferredRebuildTimer;
 
     wxString m_editingOriginalLabel;
 

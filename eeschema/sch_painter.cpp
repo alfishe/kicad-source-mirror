@@ -35,6 +35,7 @@
 #include <geometry/roundrect.h>
 #include <geometry/shape_poly_set.h>
 #include <geometry/shape_utils.h>
+#include <font/glyph_types.h>
 #include <gr_text.h>
 #include <sch_pin.h>
 #include <math/util.h>
@@ -121,6 +122,9 @@ bool SCH_PAINTER::Draw( const VIEW_ITEM* aItem, int aLayer )
     // Staged items keep drawing their last published nets until the recalculation
     SCH_CONNECTIVITY::RENDER_SCOPE renderScope;
     draw( item, aLayer, false );
+
+    // A shadow's pixel width belongs to the item that asked for it
+    m_gal->SetStrokePixelPad( 0.0 );
 
     return false;
 }
@@ -292,12 +296,28 @@ KIFONT::FONT* SCH_PAINTER::getFont( const EDA_TEXT* aItem ) const
 }
 
 
+bool SCH_PAINTER::renderAsBitmap( const SCH_ITEM* aItem ) const
+{
+    // Asked as a scale limit so a zoom that stays on one side of it keeps what was drawn
+    const double limit = aItem->BitmapWorldScaleLimit();
+
+    return limit > 0.0 && m_gal->WorldScaleBelow( limit );
+}
+
+
 float SCH_PAINTER::getShadowWidth( bool aForHighlight ) const
 {
-    const MATRIX3x3D& matrix = m_gal->GetScreenWorldMatrix();
-
     int milsWidth = aForHighlight ? eeconfig()->m_Selection.highlight_thickness
                                   : eeconfig()->m_Selection.selection_thickness;
+
+    // The canvas adds the pixel part, so a zoom need not redraw the shadow
+    if( m_gal->SupportsStrokePixelPad() )
+    {
+        m_gal->SetStrokePixelPad( milsWidth );
+        return (float) schIUScale.MilsToIU( milsWidth );
+    }
+
+    const MATRIX3x3D& matrix = m_gal->GetScreenWorldMatrix();
 
     // For best visuals the selection width must be a cross between the zoom level and the
     // default line width.
@@ -918,6 +938,31 @@ static void drawAltPinModesIcon( GAL& aGal, const VECTOR2D& aPos, double aSize, 
 };
 
 
+/**
+ * Draw the stack icon, three bars standing in for the pins in the stack.
+ */
+static void drawStackedPinIcon( GAL& aGal, const VECTOR2D& aPos, int aSize, bool aVertical, int aExtraLineWidth,
+                                const COLOR4D& aColor )
+{
+    aGal.Save();
+    aGal.Translate( aPos );
+
+    aGal.SetIsFill( true );
+    aGal.SetIsStroke( false );
+    aGal.SetFillColor( aColor );
+
+    BuildStackedPinIconBars( aSize, aVertical,
+            [&]( const BOX2I& aBar )
+            {
+                BOX2I bar( aBar );
+                bar.Inflate( aExtraLineWidth / 2 );
+                aGal.DrawRectangle( bar.GetOrigin(), bar.GetEnd() );
+            } );
+
+    aGal.Restore();
+}
+
+
 void SCH_PAINTER::draw( const SCH_PIN* aPin, int aLayer, bool aDimmed )
 {
     // Don't draw pins from a selection view-group.  Pins in a schematic must always be drawn
@@ -1169,7 +1214,7 @@ void SCH_PAINTER::draw( const SCH_PIN* aPin, int aLayer, bool aDimmed )
                 static const float BITMAP_FONT_SIZE_THRESHOLD = 3.5;
 
                 // Any text non bitmappable?
-                return aTextSize * aGal.GetWorldScale() < BITMAP_FONT_SIZE_THRESHOLD;
+                return aTextSize > 0 && aGal.WorldScaleBelow( BITMAP_FONT_SIZE_THRESHOLD / aTextSize );
             };
 
     // Helper function for drawing braces around multi-line text
@@ -1522,9 +1567,13 @@ void SCH_PAINTER::draw( const SCH_PIN* aPin, int aLayer, bool aDimmed )
 
     // Request text layout info and draw it
 
+    // A pad-remapped label pushes the whole number aside, so whatever sits after the head moves with it
+    VECTOR2I remapShift;
+
     if( std::optional<PIN_LAYOUT_CACHE::TEXT_INFO> numInfo = cache.GetPinNumberInfo( shadowWidth ) )
     {
         std::optional<PIN_LAYOUT_CACHE::TEXT_INFO> origInfo;
+        const VECTOR2I                             unshifted = numInfo->m_TextPosition;
 
         // Vertical numbers read bottom to top. Shift the pair back when the label would otherwise run into the
         // symbol body.
@@ -1558,6 +1607,8 @@ void SCH_PAINTER::draw( const SCH_PIN* aPin, int aLayer, bool aDimmed )
             }
         }
 
+        remapShift = numInfo->m_TextPosition - unshifted;
+
         drawTextInfo( *numInfo, getColorForLayer( LAYER_PINNUM ) );
 
         if( origInfo )
@@ -1572,6 +1623,19 @@ void SCH_PAINTER::draw( const SCH_PIN* aPin, int aLayer, bool aDimmed )
         }
     }
 
+    if( std::optional<PIN_LAYOUT_CACHE::TEXT_INFO> tailInfo = cache.GetPinNumberTailInfo( shadowWidth ) )
+    {
+        tailInfo->m_TextPosition += remapShift;
+        drawTextInfo( *tailInfo, getColorForLayer( LAYER_PINNUM ) );
+    }
+
+    // A zero number text size still needs the icon, since it is the only trace of the stack
+    if( OPT_BOX2I stackIconBox = cache.GetStackIconBBox() )
+    {
+        drawStackedPinIcon( *m_gal, stackIconBox->GetCenter() + remapShift, StackedPinIconSize( *aPin ), dir.y != 0,
+                            shadowWidth, getColorForLayer( LAYER_PINNUM ) );
+    }
+
     if( std::optional<PIN_LAYOUT_CACHE::TEXT_INFO> nameInfo = cache.GetPinNameInfo( shadowWidth ) )
     {
         drawTextInfo( *nameInfo, getColorForLayer( LAYER_PINNAM ) );
@@ -1582,6 +1646,13 @@ void SCH_PAINTER::draw( const SCH_PIN* aPin, int aLayer, bool aDimmed )
             // anyway.
             drawAltPinModesIcon( *m_gal, altIconBox->GetCenter(), altIconBox->GetWidth(), true,
                                  nameInfo->m_Angle == ANGLE_VERTICAL, shadowWidth, getColorForLayer( LAYER_PINNAM ) );
+        }
+
+        if( OPT_BOX2I stackIconBox = cache.GetStackNameIconBBox() )
+        {
+            drawStackedPinIcon( *m_gal, stackIconBox->GetCenter(),
+                                std::min( aPin->GetNameTextSize(), schIUScale.mmToIU( 1.5 ) ),
+                                nameInfo->m_Angle == ANGLE_VERTICAL, shadowWidth, getColorForLayer( LAYER_PINNAM ) );
         }
     }
 
@@ -1611,10 +1682,20 @@ void SCH_PAINTER::drawAnchor( const VECTOR2I& aPos, bool aDrawingShadows )
         return;
 
     // In order for the anchors to be visible but unobtrusive, their size must factor in the
-    // current zoom level.
-    const MATRIX3x3D& matrix = m_gal->GetScreenWorldMatrix();
-    int radius = KiROUND( std::fabs( matrix.GetScale().x * TEXT_ANCHOR_SIZE ) / 25.0 )
-                     + schIUScale.MilsToIU( TEXT_ANCHOR_SIZE );
+    // current zoom level.  A canvas that can add pixels to a stroke's length does that when it draws.
+    const bool lengthPad = m_gal->SupportsStrokeLengthPad();
+    int        radius = schIUScale.MilsToIU( TEXT_ANCHOR_SIZE );
+
+    if( lengthPad )
+    {
+        m_gal->SetStrokeLengthPad( TEXT_ANCHOR_SIZE / 25.0 );
+    }
+    else
+    {
+        const MATRIX3x3D& matrix = m_gal->GetScreenWorldMatrix();
+
+        radius += KiROUND( std::fabs( matrix.GetScale().x * TEXT_ANCHOR_SIZE ) / 25.0 );
+    }
 
     COLOR4D color = aDrawingShadows ? m_schSettings.GetLayerColor( LAYER_SELECTION_SHADOWS )
                                     : m_schSettings.GetLayerColor( LAYER_SCHEMATIC_ANCHOR );
@@ -1626,6 +1707,9 @@ void SCH_PAINTER::drawAnchor( const VECTOR2I& aPos, bool aDrawingShadows )
 
     m_gal->DrawLine( aPos - VECTOR2I( radius, 0 ), aPos + VECTOR2I( radius, 0 ) );
     m_gal->DrawLine( aPos - VECTOR2I( 0, radius ), aPos + VECTOR2I( 0, radius ) );
+
+    if( lengthPad )
+        m_gal->SetStrokeLengthPad( 0.0 );
 }
 
 
@@ -1963,8 +2047,6 @@ void SCH_PAINTER::draw( const SCH_SHAPE* aShape, int aLayer, bool aDimmed )
             [&]( const SCH_SHAPE* shape )
             {
                 int  lineWidth = KiROUND( getLineWidth( shape, false ) );
-                bool hasEndings = shape->GetStartEnding().GetStyle() != LINE_ENDING_STYLE::NONE
-                                  || shape->GetEndEnding().GetStyle() != LINE_ENDING_STYLE::NONE;
 
                 switch( shape->GetShape() )
                 {
@@ -2011,7 +2093,8 @@ void SCH_PAINTER::draw( const SCH_SHAPE* aShape, int aLayer, bool aDimmed )
                     const SHAPE_LINE_CHAIN& outline = shape->GetPolyShape().COutline( 0 );
                     std::deque<VECTOR2D>    drawPts;
 
-                    if( hasEndings && !shape->IsClosed() )
+                    if( shape->GetStartEnding().GetShortenDepth( lineWidth ) > 0
+                        || shape->GetEndEnding().GetShortenDepth( lineWidth ) > 0 )
                     {
                         std::vector<VECTOR2I> pts;
 
@@ -2037,20 +2120,10 @@ void SCH_PAINTER::draw( const SCH_SHAPE* aShape, int aLayer, bool aDimmed )
                 }
 
                 case SHAPE_T::BEZIER:
-                {
-                    if( hasEndings )
-                    {
-                        if( std::optional<BEZIER<double>> curve = shape->ShortenedBezierCurve( lineWidth ) )
-                            m_gal->DrawCurve( curve->Start, curve->C1, curve->C2, curve->End, shape->GetMaxError() );
-                    }
-                    else
-                    {
-                        m_gal->DrawCurve( shape->GetStart(), shape->GetBezierC1(), shape->GetBezierC2(),
-                                          shape->GetEnd() );
-                    }
+                    if( std::optional<BEZIER<double>> curve = shape->ShortenedBezierCurve( lineWidth ) )
+                        m_gal->DrawCurve( curve->Start, curve->C1, curve->C2, curve->End, shape->GetMaxError() );
 
                     break;
-                }
 
                 case SHAPE_T::ELLIPSE:
                     m_gal->DrawEllipse( shape->GetEllipseCenter(), shape->GetEllipseMajorRadius(),
@@ -2058,10 +2131,26 @@ void SCH_PAINTER::draw( const SCH_SHAPE* aShape, int aLayer, bool aDimmed )
                     break;
 
                 case SHAPE_T::ELLIPSE_ARC:
-                    m_gal->DrawEllipseArc( shape->GetEllipseCenter(), shape->GetEllipseMajorRadius(),
-                                           shape->GetEllipseMinorRadius(), shape->GetEllipseRotation(),
-                                           shape->GetEllipseStartAngle(), shape->GetEllipseEndAngle() );
+                {
+                    const SHAPE_ELLIPSE ellipse( shape->GetEllipseCenter(), shape->GetEllipseMajorRadius(),
+                                                 shape->GetEllipseMinorRadius(), shape->GetEllipseRotation(),
+                                                 shape->GetEllipseStartAngle(), shape->GetEllipseEndAngle() );
+
+                    const SHAPE_LINE_CHAIN curve = ellipse.ConvertToPolyline( shape->GetMaxError() );
+                    std::vector<VECTOR2I>  pts;
+
+                    if( shape->GetShortenedBodyPolyPoints( curve, 0, pts, lineWidth ) )
+                    {
+                        const SHAPE_LINE_CHAIN chain( pts );
+
+                        if( m_gal->GetIsFill() && !m_gal->GetIsStroke() )
+                            m_gal->DrawPolygon( chain );
+                        else
+                            m_gal->DrawPolyline( chain );
+                    }
+
                     break;
+                }
 
                 default:
                     UNIMPLEMENTED_FOR( shape->SHAPE_T_asString() );
@@ -2186,10 +2275,9 @@ void SCH_PAINTER::draw( const SCH_SHAPE* aShape, int aLayer, bool aDimmed )
             }
         }
 
-        // Line endings for open shapes
-        if( !aShape->IsClosed()
-            && ( aShape->GetStartEnding().GetStyle() != LINE_ENDING_STYLE::NONE
-                 || aShape->GetEndEnding().GetStyle() != LINE_ENDING_STYLE::NONE ) )
+        // Line endings
+        if( aShape->GetStartEnding().GetStyle() != LINE_ENDING_STYLE::NONE
+             || aShape->GetEndEnding().GetStyle() != LINE_ENDING_STYLE::NONE )
         {
             EDA_ANGLE startTangent, endTangent;
             aShape->GetEndingTangents( startTangent, endTangent, KiROUND( lineWidth ) );
@@ -2352,7 +2440,7 @@ void SCH_PAINTER::draw( const SCH_TEXT* aText, int aLayer, bool aDimmed )
         if( aText->Type() == SCH_TEXT_T )
             text_offset += aText->GetOffsetToMatchSCH_FIELD( nullptr );
 
-        if( nonCached( aText ) && aText->RenderAsBitmap( m_gal->GetWorldScale() )
+        if( nonCached( aText ) && renderAsBitmap( aText )
                                && !shownText.Contains( wxT( "\n" ) ) )
         {
             attrs.m_StrokeWidth += shadowWidth;
@@ -2644,7 +2732,30 @@ wxString SCH_PAINTER::expandLibItemTextVars( const wxString& aSourceText, const 
                 return aSymbolContext->ResolveTextVar( &m_schematic->CurrentSheet(), token );
             };
 
-    return ExpandTextVars( aSourceText, &symbolResolver, FOR_CANVAS );
+    int      depth = 0;
+    wxString text = ResolveTextVars( aSourceText, &symbolResolver, depth );
+    FinalizeTextVarExpansion( text, FOR_CANVAS );
+
+    return text;
+}
+
+
+// A selected or brightened symbol or pin shows on the shadow layer, a pin's operating point on the
+// current layer, and nothing else of a symbol is drawn there
+static bool symbolDrawsOnOverlay( const SCH_SYMBOL* aSymbol, int aLayer )
+{
+    const bool shadows = aLayer == LAYER_SELECTION_SHADOWS;
+
+    if( shadows && ( aSymbol->IsBrightened() || aSymbol->IsSelected() ) )
+        return true;
+
+    for( const std::unique_ptr<SCH_PIN>& pin : aSymbol->GetRawPins() )
+    {
+        if( shadows ? pin->IsBrightened() || pin->IsSelected() : !pin->GetOperatingPoint().IsEmpty() )
+            return true;
+    }
+
+    return false;
 }
 
 
@@ -2687,10 +2798,11 @@ void SCH_PAINTER::draw( const SCH_SYMBOL* aSymbol, int aLayer )
     if( isFieldsLayer( aLayer ) )
         return;
 
-    if( drawingShadows && !( aSymbol->IsBrightened() || aSymbol->IsSelected() ) )
+    // The library copy below is most of a symbol's draw; skip it on overlay layers it adds nothing to
+    if( ( drawingShadows || aLayer == LAYER_OP_CURRENTS ) && !m_schSettings.GetDrawBoundingBoxes()
+        && !symbolDrawsOnOverlay( aSymbol, aLayer ) )
     {
-        // Don't exit here; symbol may still have selected pins
-        // return;
+        return;
     }
 
     int unit = m_schematic ? aSymbol->GetUnitSelection( &m_schematic->CurrentSheet() ) : 1;
@@ -2709,31 +2821,6 @@ void SCH_PAINTER::draw( const SCH_SYMBOL* aSymbol, int aLayer )
 
     if( usingAlternateSymbol && originalPins.empty() && bodyStyle > 1 )
         originalPins = originalSymbol->GetGraphicalPins( unit, 1 );
-
-    std::vector<SCH_PIN*> symbolPins = aSymbol->MapLibPins( originalPins, usingAlternateSymbol );
-
-    // Shadows draw only selected / brightened items (body items carry the symbol's flags, pins
-    // their own) and the currents layer only pins with an operating point: without either the
-    // copy below would draw nothing, on every redraw of these overlay layers
-    if( drawingShadows || aLayer == LAYER_OP_CURRENTS )
-    {
-        bool anything = drawingShadows && ( aSymbol->IsSelected() || aSymbol->IsBrightened() );
-
-        for( const SCH_PIN* pin : symbolPins )
-        {
-            if( anything )
-                break;
-
-            if( pin )
-            {
-                anything = drawingShadows ? ( pin->IsSelected() || pin->IsBrightened() )
-                                          : !pin->GetOperatingPoint().IsEmpty();
-            }
-        }
-
-        if( !anything )
-            return;
-    }
 
     // Copy the source so we can re-orient and translate it.
     auto       tCopy1 = std::chrono::high_resolution_clock::now();
@@ -2778,7 +2865,8 @@ void SCH_PAINTER::draw( const SCH_SYMBOL* aSymbol, int aLayer )
     }
 
     // Copy the pin info from the symbol to the temp pins.
-    SCH_NETCHAIN* highlightedChain = nullptr;
+    std::vector<SCH_PIN*> symbolPins = aSymbol->MapLibPins( originalPins, usingAlternateSymbol );
+    SCH_NETCHAIN*         highlightedChain = nullptr;
 
     if( m_schematic && !m_schematic->GetHighlightedNetChain().IsEmpty() )
         highlightedChain = m_schematic->NetChains().GetNetChainByName( m_schematic->GetHighlightedNetChain() );
@@ -3068,7 +3156,7 @@ void SCH_PAINTER::draw( const SCH_FIELD* aField, int aLayer, bool aDimmed )
             }
         }
 
-        if( nonCached( aField ) && aField->RenderAsBitmap( m_gal->GetWorldScale() ) )
+        if( nonCached( aField ) && renderAsBitmap( aField ) )
         {
             attrs.m_StrokeWidth += shadowWidth;
             bitmapText( *m_gal, shownText, textpos, attrs );
@@ -3640,6 +3728,8 @@ void SCH_PAINTER::draw( const SCH_BITMAP* aBitmap, int aLayer )
     m_gal->Save();
     m_gal->Translate( aBitmap->GetPosition() );
 
+    m_gal->Rotate( -refImage.GetOrientation().AsRadians() );
+
     // When the image scale factor is not 1.0, we need to modify the actual as the image scale
     // factor is similar to a local zoom
     const double img_scale = refImage.GetImageScale();
@@ -3648,7 +3738,17 @@ void SCH_PAINTER::draw( const SCH_BITMAP* aBitmap, int aLayer )
         m_gal->Scale( VECTOR2D( img_scale, img_scale ) );
 
     if( aLayer == LAYER_DRAW_BITMAPS )
-        m_gal->DrawBitmap( refImage.GetImage() );
+    {
+        double imageAlpha = refImage.GetOpacity();
+
+        if( aBitmap->IsSelected() || aBitmap->IsBrightened() )
+        {
+            // Give it a floor so you can't lose it too easily
+            imageAlpha = std::max( imageAlpha, 0.1 );
+        }
+
+        m_gal->DrawBitmap( refImage.GetImage(), imageAlpha );
+    }
 
     if( aLayer == LAYER_SELECTION_SHADOWS )
     {

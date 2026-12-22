@@ -29,15 +29,18 @@
 #include <kicommon.h>
 #include "report_severity.h"      // enum SEVERITY
 #include <wx/string.h>
+#include <wx/colour.h>
 #include <wx/font.h>
 
 class wxBitmapBundle;
+class wxHyperlinkCtrl;
 class wxSize;
 class wxTextCtrl;
 class wxTextEntry;
 class wxWindow;
 class wxMenuItem;
 class wxMenu;
+class wxNotebook;
 
 /**
  * Used for holding indeterminate values, such as with multiple selections
@@ -71,6 +74,8 @@ KICOMMON_API wxFont GetInfoFont( wxWindow* aWindow );
 KICOMMON_API wxFont GetSmallInfoFont( wxWindow* aWindow );
 KICOMMON_API wxFont GetDockedPaneFont( wxWindow* aWindow );
 KICOMMON_API wxFont GetStatusFont( wxWindow* aWindow );
+
+KICOMMON_API wxColour GetBackgroundColour( wxWindow* aWindow );
 
 /**
  * Set the minimum pixel width on a text control in order to make a text
@@ -108,6 +113,15 @@ KICOMMON_API wxString EllipsizeStatusText( wxWindow* aWindow, const wxString& aS
 KICOMMON_API wxString EllipsizeMenuText( const wxString& aString );
 
 /**
+ * Break text into lines no wider than aWidth pixels in aWindow's font.
+ *
+ * Lines break at spaces, and between characters in a word too wide to fit, so text written without spaces
+ * keeps every character.  wxStaticText::Wrap() leaves such a word whole.  A path or URL too wide to fit is
+ * ellipsized in the middle instead, since breaking it would hide where it ends.
+ */
+KICOMMON_API wxString WrapText( wxWindow* aWindow, const wxString& aText, int aWidth );
+
+/**
  * Check if a input control has focus.
  *
  * @param aFocus Control that has focus, if null, wxWidgets will be queried
@@ -130,6 +144,14 @@ KICOMMON_API bool IsModalDialogFocused();
  * can still scroll around in sub-windows.
  */
 KICOMMON_API void Disable( wxWindow* aWindow );
+
+/**
+ * Keep a hyperlink in the system link colour across a light or dark switch.
+ *
+ * The generic control used on macOS fixes its colours when created.  Native controls elsewhere
+ * follow the theme already, so there this does nothing.
+ */
+KICOMMON_API void FollowSystemLinkColour( wxHyperlinkCtrl* aLink );
 
 KICOMMON_API extern const wxString s_FocusStealableInputName;
 
@@ -212,5 +234,7 @@ KICOMMON_API wxMenuItem* AddMenuItem( wxMenu* aMenu, wxMenu* aSubMenu, int aId,
 KICOMMON_API SEVERITY SeverityFromString( const wxString& aSeverity );
 
 KICOMMON_API wxString SeverityToString( const SEVERITY& aSeverity );
+
+KICOMMON_API int FindNotebookPage( wxNotebook* aNotebook, wxWindow* aChildWindow );
 
 #endif // UI_COMMON_H

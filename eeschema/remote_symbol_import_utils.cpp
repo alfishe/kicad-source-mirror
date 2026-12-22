@@ -21,6 +21,7 @@
 
 #include <common.h>
 #include <eeschema_settings.h>
+#include <env_paths.h>
 #include <io/io_mgr.h>
 #include <lib_symbol.h>
 #include <libraries/library_manager.h>
@@ -48,14 +49,6 @@ wxString SanitizeRemoteFileComponent( const wxString& aValue, const wxString& aD
     if( result.IsEmpty() )
         result = aDefault;
 
-    for( size_t i = 0; i < result.length(); ++i )
-    {
-        const wxUniChar ch = result[i];
-
-        if( !( wxIsalnum( ch ) || ch == '_' || ch == '-' || ch == '.' ) )
-            result[i] = '_';
-    }
-
     return aLower ? result.Lower() : result;
 }
 
@@ -68,12 +61,11 @@ wxString RemoteLibraryPrefix()
     if( prefix.IsEmpty() )
         prefix = REMOTE_PROVIDER_SETTINGS::DefaultLibraryPrefix();
 
-    return SanitizeRemoteFileComponent( prefix, wxS( "remote" ), true );
+    return LIB_ID::FixIllegalLibItemChars( SanitizeRemoteFileComponent( prefix, wxS( "remote" ), true ) );
 }
 
 
-bool WriteRemoteBinaryFile( const wxFileName& aOutput, const std::vector<uint8_t>& aPayload,
-                            wxString& aError )
+bool WriteRemoteBinaryFile( const wxFileName& aOutput, const std::vector<uint8_t>& aPayload, wxString& aError )
 {
     if( aPayload.empty() )
     {
@@ -148,13 +140,11 @@ bool EnsureRemoteDestinationRoot( wxFileName& aOutDir, wxString& aError )
 
 
 bool EnsureRemoteLibraryEntry( LIBRARY_TABLE_TYPE aTableType, const wxFileName& aLibraryPath,
-                                const wxString& aNickname, bool aGlobalTable, bool aStrict,
-                                wxString& aError )
+                               const wxString& aNickname, bool aGlobalTable, bool aStrict, wxString& aError )
 {
     LIBRARY_MANAGER& manager = Pgm().GetLibraryManager();
-    std::optional<LIBRARY_TABLE*> tableOpt = manager.Table(
-            aTableType,
-            aGlobalTable ? LIBRARY_TABLE_SCOPE::GLOBAL : LIBRARY_TABLE_SCOPE::PROJECT );
+    auto             tableOpt = manager.Table( aTableType, aGlobalTable ? LIBRARY_TABLE_SCOPE::GLOBAL
+                                                                        : LIBRARY_TABLE_SCOPE::PROJECT );
 
     if( !tableOpt )
     {
@@ -165,7 +155,9 @@ bool EnsureRemoteLibraryEntry( LIBRARY_TABLE_TYPE aTableType, const wxFileName& 
     }
 
     LIBRARY_TABLE* table = *tableOpt;
-    const wxString fullPath = aLibraryPath.GetFullPath();
+
+    // No user variables, which could pin a project row to this checkout
+    const wxString fullPath = NormalizePath( aLibraryPath, nullptr, aGlobalTable ? nullptr : &manager.Project() );
 
     if( table->HasRow( aNickname ) )
     {
@@ -237,8 +229,8 @@ bool SaveRemoteSymbolToLibrary( SYMBOL_LIBRARY_ADAPTER& aAdapter, const wxFileNa
 }
 
 
-bool PlaceRemoteDownloadedSymbol( SCH_EDIT_FRAME* aFrame, const wxString& aNickname,
-                                  const wxString& aLibItemName, wxString& aError )
+bool PlaceRemoteDownloadedSymbol( SCH_EDIT_FRAME* aFrame, const wxString& aNickname, const wxString& aLibItemName,
+                                  wxString& aError )
 {
     if( !aFrame )
     {
@@ -274,15 +266,15 @@ bool PlaceRemoteDownloadedSymbol( SCH_EDIT_FRAME* aFrame, const wxString& aNickn
     }
 
     aFrame->Raise();
-    toolMgr->PostAction( SCH_ACTIONS::placeSymbol,
-                         SCH_ACTIONS::PLACE_SYMBOL_PARAMS{ symbol, true, symbol->IsMultiUnit() } );
+    toolMgr->PostAction( SCH_ACTIONS::placeSymbol, SCH_ACTIONS::PLACE_SYMBOL_PARAMS{ symbol,
+                                                                                     true,
+                                                                                     symbol->IsMultiUnit() } );
     return true;
 }
 
 
 std::unique_ptr<LIB_SYMBOL> LoadRemoteSymbolFromPayload( const std::vector<uint8_t>& aPayload,
-                                                        const wxString& aLibItemName,
-                                                        wxString& aError )
+                                                        const wxString& aLibItemName, wxString& aError )
 {
     if( aPayload.empty() )
     {
@@ -350,15 +342,21 @@ std::unique_ptr<LIB_SYMBOL> LoadRemoteSymbolFromPayload( const std::vector<uint8
 
 LIB_ID BuildRemoteLibId( const wxString& aResolvedLibrary, const wxString& aResolvedItemName )
 {
-    const wxString nickname =
-            RemoteLibraryPrefix() + wxS( "_" )
-            + SanitizeRemoteFileComponent( aResolvedLibrary, wxS( "footprints" ), true );
+    wxString nickname = RemoteLibraryPrefix()
+                               + wxS( "_" )
+                               + SanitizeRemoteFileComponent( aResolvedLibrary, wxS( "footprints" ), true );
 
-    const wxString itemName = SanitizeRemoteFileComponent( aResolvedItemName, wxS( "footprint" ) );
+    if( nickname.EndsWith( wxT( ".pretty" ) ) )
+        nickname = nickname.BeforeLast( '.' );
+
+    wxString itemName = SanitizeRemoteFileComponent( aResolvedItemName, wxS( "footprint" ) );
+
+    if( itemName.EndsWith( wxT( ".kicad_mod" ) ) )
+        itemName = itemName.BeforeLast( '.' );
 
     LIB_ID id;
-    id.SetLibNickname( nickname );
-    id.SetLibItemName( itemName );
+    id.SetLibNickname( LIB_ID::FixIllegalLibNicknameChars( nickname ) );
+    id.SetLibItemName( LIB_ID::FixIllegalLibItemChars( itemName ) );
     return id;
 }
 

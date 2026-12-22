@@ -66,7 +66,6 @@ const char* appOf( FRAME_T aType )
     case FRAME_CVPCB:              return "footprint_assignment";
     case FRAME_GERBER:             return "gerber_viewer";
     case FRAME_PL_EDITOR:          return "drawing_sheet_editor";
-    case FRAME_BM2CMP:             return "image_converter";
     case FRAME_CALC:               return "calculator";
     case KICAD_MAIN_FRAME_T:       return "project_manager";
     default:                       return "other";

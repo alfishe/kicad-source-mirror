@@ -36,6 +36,8 @@
 #include <string_utils.h>  // StrNumCmp
 #include <kiface_base.h>
 #include <pcbnew_settings.h>
+#include <project/project_file.h>
+#include <mail_type.h>
 #include <refdes_utils.h>
 #include <richio.h>
 #include <tool/grid_menu.h>
@@ -46,7 +48,8 @@ wxString ActionMessage[] = {
     "",                                 // UPDATE_REFDES
     _( "(not updated)" ),               // EMPTY_REFDES
     _( "(unannotated; not updated)" ),  // INVALID_REFDES
-    _( "(excluded)" )                   // EXCLUDE_REFDES
+    _( "(excluded)" ),                  // EXCLUDE_REFDES
+    _( "(unknown suffix; not updated)" ) // UNKNOWN_SUFFIX_REFDES
 };
 
 
@@ -302,6 +305,23 @@ bool DIALOG_BOARD_REANNOTATE::ReannotateBoard()
             return false;
     }
 
+    const std::vector<REFDES_CHANGE>& changes = m_reannotator->Changes();
+
+    int unknownSuffixes = (int) std::count_if( changes.begin(), changes.end(),
+                                            []( const REFDES_CHANGE& aChange )
+                                            {
+                                                return aChange.Action == UNKNOWN_SUFFIX_REFDES;
+                                            } );
+
+    if( unknownSuffixes > 0 )
+    {
+        ShowReport( wxString::Format( _( "%d footprints keep their references because their sheet suffixes "
+                                         "could not be determined. Open the schematic editor and update the PCB "
+                                         "from it if needed before renumbering them." ),
+                                      unknownSuffixes ),
+                    RPT_SEVERITY_WARNING );
+    }
+
     BOARD_COMMIT commit( m_frame );
 
     for( FOOTPRINT* footprint : m_footprints )
@@ -353,6 +373,18 @@ bool DIALOG_BOARD_REANNOTATE::BuildFootprintList()
         m_excludeArray.push_back( tokenizer.GetNextToken() );
 
     options.Exclude = m_excludeArray;
+
+    // A standalone board has no schematic to name the suffixes, so suffixed references stay as they are
+    if( m_frame->Kiway().Player( FRAME_SCH, false ) )
+    {
+        std::string payload;
+        m_frame->Kiway().ExpressMail( FRAME_SCH, MAIL_SCH_GET_REF_SUFFIXES, payload, this );
+        options.SheetSuffixes = ParseRefSuffixes( payload );
+    }
+
+    // Mirrors SCHEMATIC_SETTINGS::m_AnnotateReusedSheetSuffixes, which pcbnew cannot reach
+    options.SuffixMode =
+            m_frame->Prj().GetProjectFile().Get<bool>( "schematic.annotation.reused_sheet_suffixes" ).value_or( false );
 
     int sortCode = 0; // Convert radio button to sort direction code
 

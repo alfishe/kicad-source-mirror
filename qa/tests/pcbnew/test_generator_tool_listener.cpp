@@ -79,13 +79,19 @@ struct GENERATOR_LISTENER_FIXTURE
 {
     GENERATOR_LISTENER_FIXTURE()
     {
-        PROPERTY_MANAGER& propMgr = PROPERTY_MANAGER::Instance();
-        REGISTER_TYPE( RECORDING_GENERATOR );
-        propMgr.AddTypeCast( new TYPE_CAST<RECORDING_GENERATOR, PCB_GENERATOR> );
-        propMgr.AddTypeCast( new TYPE_CAST<RECORDING_GENERATOR, BOARD_ITEM> );
-        propMgr.InheritsAfter( TYPE_HASH( RECORDING_GENERATOR ), TYPE_HASH( PCB_GENERATOR ) );
-        propMgr.InheritsAfter( TYPE_HASH( RECORDING_GENERATOR ), TYPE_HASH( BOARD_ITEM ) );
-        propMgr.Rebuild();
+        // a type registers once per process, the fixture runs per test case
+        static const bool registered = []()
+        {
+            PROPERTY_MANAGER& propMgr = PROPERTY_MANAGER::Instance();
+            REGISTER_TYPE( RECORDING_GENERATOR );
+            propMgr.AddTypeCast( new TYPE_CAST<RECORDING_GENERATOR, PCB_GENERATOR> );
+            propMgr.AddTypeCast( new TYPE_CAST<RECORDING_GENERATOR, BOARD_ITEM> );
+            propMgr.InheritsAfter( TYPE_HASH( RECORDING_GENERATOR ), TYPE_HASH( PCB_GENERATOR ) );
+            propMgr.InheritsAfter( TYPE_HASH( RECORDING_GENERATOR ), TYPE_HASH( BOARD_ITEM ) );
+            propMgr.Rebuild();
+            return true;
+        }();
+        BOOST_REQUIRE( registered );
 
         m_settingsManager.LoadProject( "" );
 

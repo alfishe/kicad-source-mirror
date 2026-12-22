@@ -44,6 +44,9 @@ public:
     /// Switch the notebook to the Pin Map page (issue #2282).
     void SelectPinMapPage();
 
+    /// True once OK was refused because the symbol is released; nothing was applied to it
+    bool WasEditRefused() const { return m_editRefused; }
+
 protected:
     bool TransferDataToWindow() override;
     bool TransferDataFromWindow() override;
@@ -69,7 +72,6 @@ private:
     void OnBodyStyleMoveUp( wxCommandEvent& event ) override;
     void OnBodyStyleMoveDown( wxCommandEvent& event ) override;
     void OnDeleteBodyStyle( wxCommandEvent& event ) override;
-    void OnSymbolNameKillFocus( wxFocusEvent& event ) override;
     void OnSymbolNameText( wxCommandEvent& event ) override;
     void OnGridCellChanging( wxGridEvent& event );
     void OnGridCellChanged( wxGridEvent& event );
@@ -121,8 +123,12 @@ private:
     /// remembered last page (issue #2282).
     bool m_forcePinMapPage = false;
 
+    bool m_editRefused = false;
+
     /// Ancestor supplying the keywords while the symbol leaves them empty.
     wxString m_keywordsSource;
+
+    wxArrayString m_inheritedFpFilters;
 
     enum class LAST_LAYOUT {
         NONE,

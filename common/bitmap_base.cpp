@@ -172,6 +172,7 @@ bool BITMAP_BASE::ReadImageFile( wxInputStream& aInStream )
 {
     // Store the original image data in m_imageData
     size_t dataSize = aInStream.GetLength();
+    dropImageData();
     m_imageData.SetBufSize( dataSize );
     aInStream.Read( m_imageData.GetData(), dataSize );
     m_imageData.SetDataLen( dataSize );
@@ -552,7 +553,7 @@ void BITMAP_BASE::Mirror( FLIP_DIRECTION aFlipDirection )
             m_isMirroredX = !m_isMirroredX;
 
         m_bitmapDirty = true;
-        m_imageData.Clear();
+        dropImageData();
     }
 }
 
@@ -576,8 +577,53 @@ void BITMAP_BASE::Rotate( bool aRotateCCW )
 
         m_rotation += ( aRotateCCW ? ANGLE_90 : -ANGLE_90 );
         m_bitmapDirty = true;
-        m_imageData.Clear();
+        dropImageData();
     }
+}
+
+
+void BITMAP_BASE::BeginPreviewImage( const wxImage& aImage )
+{
+    if( !m_image || !m_originalImage || !aImage.IsOk() )
+        return;
+
+    // Only the first call has the real image to save.
+    if( !m_previewSave )
+        m_previewSave = PREVIEW_SAVE{ *m_image, *m_originalImage, m_imageId, m_rotation, m_isMirroredX, m_isMirroredY };
+
+    // The renderers do not agree on which of the two they draw, so both have to change.
+    *m_image = aImage;
+    *m_originalImage = aImage;
+
+    // The caller hands over finished pixels, so a stored turn would be applied twice.
+    m_rotation = ANGLE_0;
+    m_isMirroredX = false;
+    m_isMirroredY = false;
+
+    m_bitmapDirty = true;
+
+    // The encoded data is left alone, unlike a real change to the pixels: it still holds the
+    // picture, so anything that writes the document while a preview is up, such as an autosave,
+    // saves the image and not the stand-in.  A renderer caching by id does have to be told that
+    // what it draws has changed.
+    m_imageId = KIID();
+}
+
+
+void BITMAP_BASE::EndPreviewImage()
+{
+    if( !m_previewSave )
+        return;
+
+    *m_image = m_previewSave->m_image;
+    *m_originalImage = m_previewSave->m_originalImage;
+    m_imageId = m_previewSave->m_imageId;
+    m_rotation = m_previewSave->m_rotation;
+    m_isMirroredX = m_previewSave->m_isMirroredX;
+    m_isMirroredY = m_previewSave->m_isMirroredY;
+
+    m_bitmapDirty = true;
+    m_previewSave.reset();
 }
 
 
@@ -588,7 +634,7 @@ void BITMAP_BASE::ConvertToGreyscale()
         *m_image  = m_image->ConvertToGreyscale();
         *m_originalImage = m_originalImage->ConvertToGreyscale();
         m_bitmapDirty = true;
-        m_imageData.Clear();
+        dropImageData();
         m_imageId = KIID();
     }
 }
@@ -601,7 +647,7 @@ void BITMAP_BASE::InvertColors()
         invertImageInPlace( *m_image );
         invertImageInPlace( *m_originalImage );
         m_bitmapDirty = true;
-        m_imageData.Clear();
+        dropImageData();
         m_imageId = KIID();
     }
 }
@@ -614,7 +660,7 @@ void BITMAP_BASE::ConvertColourToAlpha( const wxColour& aColour )
         ConvertColourToAlphaInPlace( *m_image, aColour );
         ConvertColourToAlphaInPlace( *m_originalImage, aColour );
         m_bitmapDirty = true;
-        m_imageData.Clear();
+        dropImageData();
         m_imageId = KIID();
     }
 }
@@ -631,7 +677,7 @@ void BITMAP_BASE::PlotImage( PLOTTER*       aPlotter, const VECTOR2I& aPos,
     // and plot a rectangle instead of.
     aPlotter->SetColor( aDefaultColor );
     aPlotter->SetCurrentLineWidth( aDefaultPensize );
-    aPlotter->PlotImage( *m_image, aPos, GetScalingFactor() );
+    aPlotter->PlotImage( *m_image, aPos, GetScalingFactor(), 1.0 );
 }
 
 
@@ -646,6 +692,7 @@ void BITMAP_BASE::updateImageDataBuffer()
         if( !m_image->SaveFile( stream, type ) )
             return;
 
+        dropImageData();
         m_imageData.GetWriteBuf( stream.GetLength() );
         stream.CopyTo( m_imageData.GetData(), stream.GetLength() );
         m_imageData.SetDataLen( stream.GetLength() );

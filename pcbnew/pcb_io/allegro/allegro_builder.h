@@ -63,10 +63,28 @@ public:
 
     bool BuildBoard();
 
+    /**
+     * Build a single footprint from a .dra package symbol drawing.
+     *
+     * The footprint will be built onto the KiCad board managed by this builder,
+     * and the board may be modified as a result.
+     *
+     * @return the footprint, or nullptr if the drawing has no usable content.
+     */
+    std::unique_ptr<FOOTPRINT> BuildFootprint();
+
 private:
     VECTOR2I scale( const VECTOR2I& aVector ) const;
     VECTOR2I scaleSize( const VECTOR2I& aSize ) const;
     int scale( int aVal ) const;
+
+    /**
+     * Convert the line width a segment block carries into KiCad units.
+     *
+     * Allegro stores the width on each 0x01 arc and 0x15/0x16/0x17 segment.
+     * A block with no width of its own gets the layer's default.
+     */
+    int shapeWidth( uint32_t aAllegroWidth, PCB_LAYER_ID aLayer ) const;
 
     /**
      * Get a block by its key, and check that it is of the expected type.
@@ -161,6 +179,16 @@ private:
     wxString get0x30StringValue( uint32_t a0x30Key ) const;
 
     /**
+     * Get the pin number held by the 0x30 text referenced from an 0x29 PIN block.
+     *
+     * This differs from pads in .brd files, when a pad number in a footprint
+     * comes from an 0x0D PAD block (from m_NameStrId).
+     *
+     * @return the pin number, or an empty string if the text is missing.
+     */
+    wxString getPinNumber( uint32_t a0x30Key ) const;
+
+    /**
      * Build a single line segment
      */
     std::unique_ptr<PCB_SHAPE> buildLineSegment( const BLK_0x15_16_17_SEGMENT& aSegment, const LAYER_INFO& aLayerInfo,
@@ -177,6 +205,25 @@ private:
     std::unique_ptr<PCB_TEXT>  buildPcbText( const BLK_0x30_STR_WRAPPER& aStrWrapper, BOARD_ITEM_CONTAINER& aParent );
 
     /**
+     * Add a 0x30 text object to a footprint, either as one of the built-in fields or as a
+     * graphic, depending on the Allegro class it is on.
+     *
+     * The text whose key matches @a aRefDesFieldKey becomes the REFERENCE field, and the one
+     * matching @a aValueFieldKey becomes the VALUE field.
+     * Every other text becomes text items.
+     */
+    void addFootprintText( FOOTPRINT& aFp, GRAPHIC_DEDUP& aGraphics, const BLK_0x30_STR_WRAPPER& aStrWrapper,
+                           uint32_t aRefDesFieldKey, uint32_t aValueFieldKey );
+
+    /**
+     * Build the pads of a .dra package symbol.
+     *
+     * @return a list of the 0x30 keys that hold pin numbers, so the text pass
+     *         can leave them out of the footprint graphics.
+     */
+    std::unordered_set<uint32_t> buildPadsFromPins( FOOTPRINT& aFp );
+
+    /**
      * Build a rectangular shape from a 0x24 RECT block.
      */
     std::unique_ptr<PCB_SHAPE> buildRect( const BLK_0x24_RECT& aRect, BOARD_ITEM_CONTAINER& aParent );
@@ -189,13 +236,16 @@ private:
 
     /**
      * Build a graphic polygon from a 0x28 SHAPE block.
+     *
+     * A shape that encloses an area becomes one polygon, with holes from its 0x34 keepout
+     * chain, so that it can be filled.
      */
-    std::unique_ptr<PCB_SHAPE> buildPolygon( const BLK_0x28_SHAPE& aShape, BOARD_ITEM_CONTAINER& aParent );
+    std::vector<std::unique_ptr<PCB_SHAPE>> buildShape( const BLK_0x28_SHAPE& aShape, BOARD_ITEM_CONTAINER& aParent );
 
     /**
-     * Build graphics from an 0x28 SHAPE, with separate items per segment/arc
+     * Build the segments of a 0x28 SHAPE as individual items, for edge contours.
      */
-    std::vector<std::unique_ptr<PCB_SHAPE>> buildPolygonShapes( const BLK_0x28_SHAPE& aShape,
+    std::vector<std::unique_ptr<PCB_SHAPE>> buildShapeSegments( const BLK_0x28_SHAPE& aShape, PCB_LAYER_ID aLayer,
                                                                 BOARD_ITEM_CONTAINER& aParent );
 
     /**
@@ -211,10 +261,37 @@ private:
                                                                 BOARD_ITEM_CONTAINER& aParent );
 
     /**
+     * Get the KiCad shape properties from a 0x1C padstack component.
+     *
+     * @param aComp the component to convert
+     * @param aContext names the padstack and the component within it, for trace output
+     * @return the properties, or null when the component carries no shape KiCad can draw
+     */
+    std::unique_ptr<PADSTACK::COPPER_LAYER_PROPS> propsFromComponent( const PADSTACK_COMPONENT& aComp,
+                                                                      const wxString&           aContext );
+
+    /**
      * Construct "pad" items for a given 0x1C PADSTACK block.
+     *
+     * @param aBackSide is true when the footprint is flipped to the bottom after its pads are built.
      */
     std::vector<std::unique_ptr<BOARD_ITEM>> buildPadItems( const BLK_0x1C_PADSTACK& aPadstack, FOOTPRINT& aFp,
-                                                            const wxString& aPadName, int aNetcode );
+                                                            const wxString& aPadName, int aNetcode, bool aBackSide );
+
+    /**
+     * Place everything a padstack describes into a footprint.
+     *
+     * A padstack can yield more than one item, so the number added is returned rather than a
+     * single item. The position and orientation are footprint-relative, leaving KiCad to apply
+     * the instance transform once the footprint is placed.
+     *
+     * @param aDedup, when given, drops items coincident with one already in the footprint.
+     * @return the number of items added to @a aFp.
+     */
+    int addPadsFromPadstack( FOOTPRINT& aFp, const BLK_0x1C_PADSTACK& aPadstack, const wxString& aPadName, int aNetCode,
+                             bool aBackSide, const VECTOR2I& aLocalPos, const EDA_ANGLE& aLocalRot,
+                             GRAPHIC_DEDUP* aDedup = nullptr );
+
     std::unique_ptr<FOOTPRINT>               buildFootprint( const BLK_0x2D_FOOTPRINT_INST& aFpInstance );
     std::vector<std::unique_ptr<BOARD_ITEM>> buildTrack( const BLK_0x05_TRACK& aBlock, int aNetcode );
     std::unique_ptr<BOARD_ITEM>              buildVia( const BLK_0x33_VIA& aBlock, int aNetcode );
@@ -254,9 +331,14 @@ private:
                                         const TRANSFORM_TRS& aXform = TRANSFORM_TRS() ) const;
 
     /**
-     * Get blocks that are related to the BOUNDARY shape, i.e. NET and SHAPE (fill) info.
+     * Follow a BOUNDARY shape's table pointer (including 0x26 group indirection) to its 0x2C TABLE.
      */
-    std::vector<const BLOCK_BASE*> getShapeRelatedBlocks( const BLK_0x28_SHAPE& aShape ) const;
+    const BLK_0x2C_TABLE* resolveBoundaryTable( const BLK_0x28_SHAPE& aShape ) const;
+
+    /**
+     * Get blocks that are related to a BOUNDARY shape's 0x2C TABLE, i.e. NET and SHAPE (fill) info.
+     */
+    std::vector<const BLOCK_BASE*> getShapeRelatedBlocks( const BLK_0x2C_TABLE* aTable ) const;
 
     /**
      * Follow m_MatchGroupPtr through the 0x26/0x2C pointer chain to get
@@ -270,6 +352,13 @@ private:
     wxString resolveMatchGroupName( const BLK_0x1B_NET& aNet ) const;
 
     /**
+     * Follow a net's match group pointer to its 0x2C TABLE.
+     *
+     * @return the table, or nullptr if the net is in no match group
+     */
+    const BLK_0x2C_TABLE* resolveMatchGroupTable( const BLK_0x1B_NET& aNet ) const;
+
+    /**
      * Extract constraint set name from a 0x03 FIELD block pointer.
      *
      * Some boards store the constraint set name in a FIELD block referenced by m_FieldPtr in
@@ -277,6 +366,17 @@ private:
      * cross-reference like "@lib.xxx(view):\CONSTRAINT_SET_NAME\".
      */
     wxString resolveConstraintSetNameFromField( uint32_t aFieldKey ) const;
+
+    /**
+     * Process a net assignment block, creating the corresponding board items
+     * and adding them to the board and the newItems container.
+     *
+     * @param aAssign The net assignment block to process.
+     * @param aNetCode The KiCad net code corresponding to the Allegro net.
+     * @param newItems a container for the newly created board items.
+     */
+    void processNetAssignment( const BLK_0x04_NET_ASSIGNMENT& aAssign, int aNetCode,
+                               std::vector<BOARD_ITEM*>& newItems );
 
     void cacheFontDefs();
     void setupLayers();
@@ -286,6 +386,7 @@ private:
     void createBoardText();
     void createZones();
     void createTables();
+    void createPlaneVoidAreas();
     void applyZoneFills();
     void enablePadTeardrops();
     void applyConstraintSets();
@@ -328,6 +429,9 @@ private:
 
     // Keys that have been used as zone fills already
     std::unordered_set<uint32_t> m_usedZoneFillShapes;
+
+    // Void geometry drawn on negative plane layers, which the plane fill must keep clear
+    std::map<PCB_LAYER_ID, SHAPE_POLY_SET> m_planeVoids;
 
     std::unique_ptr<LAYER_MAPPER> m_layerMapper;
 

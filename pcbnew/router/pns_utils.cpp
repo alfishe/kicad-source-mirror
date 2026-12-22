@@ -27,6 +27,7 @@
 #include "pns_arc.h"
 #include "pns_node.h"
 
+#include <core/kicad_algo.h>
 #include <core/minoptmax.h>
 
 #include <geometry/shape_arc.h>
@@ -181,11 +182,17 @@ template <typename T> int sgn(T val) {
 }
 
 
+bool SegmentHullUsesNormalBranch( const SHAPE_SEGMENT& aSeg, int aClearance )
+{
+    const SEG& seg = aSeg.GetSeg();
+
+    return seg.A != seg.B && seg.Length() > aClearance / 10;
+}
+
+
 const SHAPE_LINE_CHAIN SegmentHull ( const SHAPE_SEGMENT& aSeg, int aClearance,
                                      int aWalkaroundThickness )
 {
-    const int kinkThreshold = aClearance / 10;
-
     int cl = aClearance + aWalkaroundThickness / 2;
     double d = (double)aSeg.GetWidth() / 2.0 + cl;
     double x = 2.0 / ( 1.0 + M_SQRT2 ) * d;
@@ -194,7 +201,7 @@ const SHAPE_LINE_CHAIN SegmentHull ( const SHAPE_SEGMENT& aSeg, int aClearance,
 
     const VECTOR2I a = aSeg.GetSeg().A;
     VECTOR2I b = aSeg.GetSeg().B;
-    int len = aSeg.GetSeg().Length();
+    const bool normalBranch = SegmentHullUsesNormalBranch( aSeg, aClearance );
     int w = b.x - a.x;
     int h = b.y - a.y;
 
@@ -211,7 +218,7 @@ const SHAPE_LINE_CHAIN SegmentHull ( const SHAPE_SEGMENT& aSeg, int aClearance,
     {
         if ( !IsSegment45Degree( aSeg.GetSeg() ) )
         {
-            if ( len <= kinkThreshold && len > 0 )
+            if ( !normalBranch )
             {
                 int ll = std::max( std::abs( w ), std::abs( h ) );
 
@@ -220,7 +227,7 @@ const SHAPE_LINE_CHAIN SegmentHull ( const SHAPE_SEGMENT& aSeg, int aClearance,
         }
         else
         {
-            if( len <= kinkThreshold )
+            if( !normalBranch )
             {
                 int delta45 = std::abs( std::abs(w) - std::abs(h) );
                 if( std::abs(w) <= 1 ) // almost vertical
@@ -396,16 +403,16 @@ OPT_BOX2I ChangedArea( const LINE& aLineA, const LINE& aLineB )
 
 
 void HullIntersection( const SHAPE_LINE_CHAIN& hull, const SHAPE_LINE_CHAIN& line,
-                       SHAPE_LINE_CHAIN::INTERSECTIONS& ips )
+                       std::vector<SHAPE_LINE_CHAIN::INTERSECTION>& ips )
 {
-    SHAPE_LINE_CHAIN::INTERSECTIONS ips_raw;
+    std::vector<SHAPE_LINE_CHAIN::INTERSECTION> ips_raw;
 
     if( line.PointCount() < 2 )
         return;
 
     hull.Intersect( line, ips_raw );
 
-    for( auto& p : ips_raw )
+    for( SHAPE_LINE_CHAIN::INTERSECTION& p : ips_raw )
     {
         SHAPE_LINE_CHAIN::INTERSECTION ipp;
 
@@ -550,12 +557,14 @@ void NodeStats( DEBUG_DECORATOR* dbg, wxString label, PNS::NODE *node )
     node->GetUpdatedItems( removed, added );
 
     PNS_DBG( dbg, BeginGroup, wxString::Format( "node:%s this=%p depth=%d added=%d removed=%d",
-        label, node, node->Depth(), (int)added.size(), (int) removed.size() ), 0 );
+                                                label, node, node->Depth(), (int) added.size(), (int) removed.size() ),
+             0 );
 
-    for( auto& item : added )
-        PNS_DBG( dbg, AddItem, item, BLUE, 10000, wxT("added-item") );
-    for( auto& item : removed )
-        PNS_DBG( dbg, AddItem, item, RED, 10000, wxString::Format("removed-item") );
+    for( ITEM* item : added )
+        PNS_DBG( dbg, AddItem, item, BLUE, 10000, wxT( "added-item" ) );
+
+    for( ITEM* item : removed )
+        PNS_DBG( dbg, AddItem, item, RED, 10000, wxT( "removed-item" ) );
 
     PNS_DBGN( dbg, EndGroup );
 }
@@ -575,6 +584,12 @@ bool SplitAdjacentSegments( NODE* aNode, ITEM* aSeg, const VECTOR2I& aP )
     {
         return false;
     }
+
+    // Shove may have already replaced aSeg in this branch, so splitting it would resurrect it
+    const JOINT* owner = aNode->FindJoint( aSeg->Anchor( 0 ), aSeg );
+
+    if( !owner || !alg::contains( owner->LinkList(), aSeg ) )
+        return false;
 
     SEGMENT* s_old = static_cast<SEGMENT*>( aSeg );
 
@@ -614,6 +629,11 @@ bool SplitAdjacentArcs( NODE* aNode, ITEM* aArc, const VECTOR2I& aP )
     const JOINT* jt = aNode->FindJoint( aP, aArc );
 
     if( jt && jt->LinkCount() >= 1 )
+        return false;
+
+    const JOINT* owner = aNode->FindJoint( aArc->Anchor( 0 ), aArc );
+
+    if( !owner || !alg::contains( owner->LinkList(), aArc ) )
         return false;
 
     ARC*             a_old = static_cast<ARC*>( aArc );
@@ -671,7 +691,7 @@ const SEG LongestCoveringSegment( const SEG& a, const SEG& b )
     };
     
     SEG::ecoord maxDist = std::numeric_limits<SEG::ecoord>::min();
-    int farthest;
+    int         farthest = -1;
 
     for( int i = 0; i < 4; i++ )
     {

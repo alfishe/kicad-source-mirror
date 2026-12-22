@@ -339,15 +339,14 @@ void MICROWAVE_TOOL::createInductorBetween( const VECTOR2I& aStart, const VECTOR
     }
 
     // Generate footprint. the value is also used as footprint name.
-    wxString             value = wxT( "L" );
-    WX_TEXT_ENTRY_DIALOG cmpdlg( &editFrame, _( "Component value:" ), _( "Create Microwave Footprint" ), value );
-    cmpdlg.SetTextValidator( FOOTPRINT_NAME_VALIDATOR( &value ) );
+    WX_TEXT_ENTRY_DIALOG cmpdlg( &editFrame, _( "Component value:" ), _( "Create Microwave Footprint" ), wxT( "L" ) );
+    cmpdlg.SetTextValidator( LIB_ITEM_NAME_VALIDATOR() );
 
-    if( ( cmpdlg.ShowQuasiModal() != wxID_OK ) || value.IsEmpty() )
+    if( ( cmpdlg.ShowModal() != wxID_OK ) || cmpdlg.GetValue().IsEmpty() )
         return;    //  Aborted by user
 
     wxString errorMessage;
-    auto     inductorFP = std::unique_ptr<FOOTPRINT>( CreateMicrowaveInductor( board(), pattern, value,
+    auto     inductorFP = std::unique_ptr<FOOTPRINT>( CreateMicrowaveInductor( board(), pattern, cmpdlg.GetValue(),
                                                                                 &errorMessage ) );
 
     if( !inductorFP )
@@ -424,7 +423,7 @@ FOOTPRINT* CreateMicrowaveInductor( BOARD* aBoard, const MICROWAVE_INDUCTOR_PATT
         return fail( error );
 
     // the value is also used as footprint name
-    FOOTPRINT* footprint = NewFootprintFromDefaults( aBoard, aValue, FP_SMD );
+    FOOTPRINT* footprint = NewFootprintFromDefaults( aBoard, LIB_ID::FixIllegalLibItemChars( aValue ), FP_SMD );
 
     footprint->SetFPID( LIB_ID( wxEmptyString, wxT( "mw_inductor" ) ) );
     footprint->SetAttributes( FP_EXCLUDE_FROM_POS_FILES | FP_EXCLUDE_FROM_BOM );

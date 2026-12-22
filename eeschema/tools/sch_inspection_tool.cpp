@@ -353,7 +353,7 @@ void SCH_INSPECTION_TOOL::DiffSymbol( SCH_SYMBOL* symbol )
     dialog->DeleteAllPages();
     dialog->SetUserItemID( symbol->m_Uuid );
 
-    wxString symbolDesc = wxString::Format( _( "Symbol %s" ), symbol->GetField( FIELD_T::REFERENCE )->GetText() );
+    wxString symbolDesc = wxString::Format( _( "Symbol %s" ), symbol->GetCurrentSheetRef() );
     LIB_ID   libId = symbol->GetLibId();
     wxString libName = libId.GetLibNickname();
     wxString symbolName = libId.GetLibItemName();
@@ -451,60 +451,11 @@ SYMBOL_DIFF_WIDGET* SCH_INSPECTION_TOOL::constructDiffPanel( wxPanel* aParentPan
 
 namespace
 {
-void buildSchOverrides( const KICAD_DIFF::DOCUMENT_DIFF& aDiff, const KICAD_DIFF::DIFF_COLOR_THEME& aTheme,
-                        std::map<KIID, KIGFX::COLOR4D>& aRefO, std::map<KIID, KIGFX::COLOR4D>& aCompO,
-                        std::map<KIID, KICAD_DIFF::CATEGORY>& aCats )
+DIALOG_KICAD_DIFF::SHEET_SWITCHER makeSchSwitcher( SCHEMATIC* aRef, SCHEMATIC* aComp, KICAD_DIFF::CHANGE_COLORS aColors,
+                                                   const KICAD_DIFF::DIFF_COLOR_THEME& aTheme )
 {
-    aRefO.clear();
-    aCompO.clear();
-    aCats.clear();
-
-    std::function<void( const KICAD_DIFF::ITEM_CHANGE& )> visit =
-            [&]( const KICAD_DIFF::ITEM_CHANGE& aChange )
-            {
-                if( !aChange.id.empty() )
-                {
-                    const KIID& kiid = aChange.id.back();
-                    aCats[kiid] = KICAD_DIFF::CategoryFor( aChange.kind );
-
-                    switch( aChange.kind )
-                    {
-                    case KICAD_DIFF::CHANGE_KIND::ADDED: aCompO[kiid] = aTheme.added; break;
-                    case KICAD_DIFF::CHANGE_KIND::REMOVED:
-                        aRefO[kiid] = aTheme.removed;
-                        aCompO[kiid] = aTheme.removed;
-                        break;
-                    case KICAD_DIFF::CHANGE_KIND::MODIFIED:
-                        aRefO[kiid] = aTheme.modified;
-                        aCompO[kiid] = aTheme.modified;
-                        break;
-                    default:
-                        aRefO[kiid] = aTheme.conflict;
-                        aCompO[kiid] = aTheme.conflict;
-                        break;
-                    }
-                }
-
-                for( const KICAD_DIFF::ITEM_CHANGE& child : aChange.children )
-                    visit( child );
-            };
-
-    for( const KICAD_DIFF::ITEM_CHANGE& change : aDiff.changes )
-        visit( change );
-}
-
-
-DIALOG_KICAD_DIFF::SHEET_SWITCHER makeSchSwitcher( SCHEMATIC* aRef, SCHEMATIC* aComp,
-                                                   std::map<KIID, KIGFX::COLOR4D>       aRefOverrides,
-                                                   std::map<KIID, KIGFX::COLOR4D>       aCompOverrides,
-                                                   std::map<KIID, KICAD_DIFF::CATEGORY> aCategories,
-                                                   const KICAD_DIFF::DIFF_COLOR_THEME&  aTheme )
-{
-    auto holder = std::make_shared<std::vector<std::unique_ptr<SCH_ITEM>>>();
-
     return [aRef, aComp, modifiedColor = aTheme.modified, removedColor = aTheme.removed,
-            refO = std::move( aRefOverrides ), compO = std::move( aCompOverrides ), cats = std::move( aCategories ),
-            holder]( WIDGET_DIFF_CANVAS& aCanvas, const KIID_PATH& aSheetPath )
+            colors = std::move( aColors )]( WIDGET_DIFF_CANVAS& aCanvas, const KIID_PATH& aSheetPath )
     {
         SCH_SCREEN* compScreen = aComp->RootScreen();
         SCH_SCREEN* refScreen = aRef->RootScreen();
@@ -518,11 +469,12 @@ DIALOG_KICAD_DIFF::SHEET_SWITCHER makeSchSwitcher( SCHEMATIC* aRef, SCHEMATIC* a
                 refScreen = sp->LastScreen();
         }
 
-        holder->clear();
+        // Removed items exist only in the reference, so the canvas keeps copies of them
+        auto removed = std::make_shared<std::vector<std::unique_ptr<SCH_ITEM>>>();
 
         if( refScreen )
         {
-            for( const auto& [kiid, c] : refO )
+            for( const auto& [kiid, c] : colors.reference )
             {
                 if( c != removedColor )
                     continue;
@@ -532,7 +484,7 @@ DIALOG_KICAD_DIFF::SHEET_SWITCHER makeSchSwitcher( SCHEMATIC* aRef, SCHEMATIC* a
                     if( item && item->m_Uuid == kiid )
                     {
                         if( auto* clone = dynamic_cast<SCH_ITEM*>( item->Clone() ) )
-                            holder->emplace_back( clone );
+                            removed->emplace_back( clone );
 
                         break;
                     }
@@ -542,11 +494,11 @@ DIALOG_KICAD_DIFF::SHEET_SWITCHER makeSchSwitcher( SCHEMATIC* aRef, SCHEMATIC* a
 
         std::vector<KIGFX::VIEW_ITEM*> extras;
 
-        for( const auto& clone : *holder )
+        for( const auto& clone : *removed )
             extras.push_back( clone.get() );
 
-        KICAD_DIFF::ConfigureSchDiffCanvasContext( aCanvas, nullptr, aComp, modifiedColor, compO, extras, cats, nullptr,
-                                                   compScreen );
+        KICAD_DIFF::ConfigureSchDiffCanvasContext( aCanvas, nullptr, aComp, modifiedColor, colors.comparison, extras,
+                                                   colors.categories, nullptr, compScreen, removed );
     };
 }
 
@@ -571,12 +523,9 @@ void reloadDrillFrame( DIALOG_KICAD_DIFF& aDlg, SCHEMATIC* aRefSch, const KICAD_
 
     KICAD_DIFF::DOCUMENT_DIFF diff = differ.Diff();
 
-    std::map<KIID, KIGFX::COLOR4D>       refO;
-    std::map<KIID, KIGFX::COLOR4D>       compO;
-    std::map<KIID, KICAD_DIFF::CATEGORY> cats;
-    buildSchOverrides( diff, aTheme, refO, compO, cats );
+    const KICAD_DIFF::CHANGE_COLORS colors = KICAD_DIFF::BuildChangeColors( diff, aTheme );
 
-    auto switcher = makeSchSwitcher( aRefSch, aFrame.compSch, refO, compO, cats, aTheme );
+    auto switcher = makeSchSwitcher( aRefSch, aFrame.compSch, colors, aTheme );
 
     SCH_SCREEN* refScreen = aFrame.editorPath.LastScreen();
     wxString    refLabel = refScreen ? refScreen->GetFileName() : wxString();
@@ -720,20 +669,14 @@ int SCH_INSPECTION_TOOL::showSchematicComparison( const wxString& aOtherPath, co
 
     const KICAD_DIFF::DIFF_COLOR_THEME theme;
 
-    std::map<KIID, KIGFX::COLOR4D>       refOverrides;
-    std::map<KIID, KIGFX::COLOR4D>       compOverrides;
-    std::map<KIID, KICAD_DIFF::CATEGORY> kiidCategories;
+    const KICAD_DIFF::CHANGE_COLORS colors = KICAD_DIFF::BuildChangeColors( result, theme );
 
-    buildSchOverrides( result, theme, refOverrides, compOverrides, kiidCategories );
+    KICAD_DIFF::DOCUMENT_GEOMETRY refGeometry =
+            KICAD_DIFF::ExtractSchematicGeometry( *mySch, theme.reference, colors.reference );
+    KICAD_DIFF::DOCUMENT_GEOMETRY compGeometry =
+            KICAD_DIFF::ExtractSchematicGeometry( *otherSchematic, theme.comparison, colors.comparison );
 
-    KICAD_DIFF::DOCUMENT_GEOMETRY refGeometry = KICAD_DIFF::ExtractSchematicGeometry( *mySch, theme.reference,
-                                                                                      refOverrides );
-    KICAD_DIFF::DOCUMENT_GEOMETRY compGeometry = KICAD_DIFF::ExtractSchematicGeometry( *otherSchematic,
-                                                                                       theme.comparison,
-                                                                                       compOverrides );
-
-    DIALOG_KICAD_DIFF::SHEET_SWITCHER initialSwitcher = makeSchSwitcher( mySch, otherSchematic.get(), refOverrides,
-                                                                         compOverrides, kiidCategories, theme );
+    DIALOG_KICAD_DIFF::SHEET_SWITCHER initialSwitcher = makeSchSwitcher( mySch, otherSchematic.get(), colors, theme );
 
     KIID_PATH   initialSheet = schEditorFrame->GetCurrentSheet().Path();
     SCH_SCREEN* currentSheetScreen = schEditorFrame->GetCurrentSheet().LastScreen();
@@ -788,8 +731,8 @@ int SCH_INSPECTION_TOOL::showSchematicComparison( const wxString& aOtherPath, co
                     }
                     else
                     {
-                        wxFileName newCompFn( wxFileName( drillCurrent.compFile ).GetPath(), sheetFile );
-                        newCompFn.MakeAbsolute();
+                        wxFileName newCompFn( sheetFile );
+                        newCompFn.MakeAbsolute( wxFileName( drillCurrent.compFile ).GetPath() );
 
                         SCHEMATIC* loaded = EESCHEMA_HELPERS::LoadSchematic( newCompFn.GetFullPath(),
                                                                              /*aSetActive*/ false,
@@ -835,6 +778,9 @@ int SCH_INSPECTION_TOOL::showSchematicComparison( const wxString& aOtherPath, co
     }
 
     dlgDiff.ShowModal();
+
+    if( WIDGET_DIFF_CANVAS* canvas = dlgDiff.DiffCanvas() )
+        canvas->SetContextItems( {} );
 
     // Detach schematics from the project before unloading so the project's
     // ERC and schematic settings release cleanly.
@@ -963,14 +909,11 @@ int SCH_INSPECTION_TOOL::CompareSchematicWithHistory( const TOOL_EVENT& aEvent )
                 view.compScope = scopeAfter;
                 view.result = differ.Diff();
 
-                std::map<KIID, KIGFX::COLOR4D>       refO;
-                std::map<KIID, KIGFX::COLOR4D>       compO;
-                std::map<KIID, KICAD_DIFF::CATEGORY> cats;
-                buildSchOverrides( view.result, theme, refO, compO, cats );
+                const KICAD_DIFF::CHANGE_COLORS colors = KICAD_DIFF::BuildChangeColors( view.result, theme );
 
-                view.refGeom = KICAD_DIFF::ExtractSchematicGeometry( *mySch, theme.reference, refO );
-                view.compGeom = KICAD_DIFF::ExtractSchematicGeometry( *aComp, theme.comparison, compO );
-                view.switcher = makeSchSwitcher( mySch, aComp, refO, compO, cats, theme );
+                view.refGeom = KICAD_DIFF::ExtractSchematicGeometry( *mySch, theme.reference, colors.reference );
+                view.compGeom = KICAD_DIFF::ExtractSchematicGeometry( *aComp, theme.comparison, colors.comparison );
+                view.switcher = makeSchSwitcher( mySch, aComp, colors, theme );
 
                 return view;
             };
@@ -1174,8 +1117,8 @@ int SCH_INSPECTION_TOOL::CompareSchematicWithHistory( const TOOL_EVENT& aEvent )
                     }
                     else
                     {
-                        wxFileName subFn( wxFileName( drillCurrent.compFile ).GetPath(), sheet->GetFileName() );
-                        subFn.MakeAbsolute();
+                        wxFileName subFn( sheet->GetFileName() );
+                        subFn.MakeAbsolute( wxFileName( drillCurrent.compFile ).GetPath() );
 
                         SCHEMATIC* loaded = nullptr;
 
@@ -1324,6 +1267,8 @@ int SCH_INSPECTION_TOOL::ShowDatasheet( const TOOL_EVENT& aEvent )
             return 0;
 
         datasheet = symbol->GetDatasheetField().GetText();
+
+        symbol->AppendParentEmbeddedFiles( filesStack );
         filesStack.push_back( symbol );
     }
     else if( m_frame->IsType( FRAME_SCH_VIEWER ) )
@@ -1334,6 +1279,8 @@ int SCH_INSPECTION_TOOL::ShowDatasheet( const TOOL_EVENT& aEvent )
             return 0;
 
         datasheet = entry->GetDatasheetField().GetText();
+
+        entry->AppendParentEmbeddedFiles( filesStack );
         filesStack.push_back( entry );
     }
     else if( m_frame->IsType( FRAME_SCH ) )
@@ -1348,10 +1295,14 @@ int SCH_INSPECTION_TOOL::ShowDatasheet( const TOOL_EVENT& aEvent )
 
         // Use GetShownText() to resolve any text variables
         datasheet = field->GetShownText( &symbol->Schematic()->CurrentSheet(), FOR_GUI );
+
         filesStack.push_back( symbol->Schematic() );
 
         if( symbol->GetLibSymbolRef() )
-            filesStack.push_back( symbol->GetLibSymbolRef().get() );
+            symbol->GetLibSymbolRef()->AppendParentEmbeddedFiles( filesStack );
+
+        if( symbol->GetEmbeddedFiles() )
+            filesStack.push_back( symbol->GetEmbeddedFiles() );
     }
 
     if( datasheet.IsEmpty() || datasheet == wxS( "~" ) )

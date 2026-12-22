@@ -109,10 +109,10 @@ protected:
         {
             wxString filter = _( "Footprint Library Tables" );
 #ifndef __WXOSX__
-            filter << wxString::Format( _( " (%s)|%s" ), FILEEXT::FootprintLibraryTableFileName,
+            filter << wxString::Format( wxS( " (%s)|%s" ), FILEEXT::FootprintLibraryTableFileName,
                                         FILEEXT::FootprintLibraryTableFileName );
 #else
-            filter << wxString::Format( _( " (%s)|%s" ), wxFileSelectorDefaultWildcardStr,
+            filter << wxString::Format( wxS( " (%s)|%s" ), wxFileSelectorDefaultWildcardStr,
                                         wxFileSelectorDefaultWildcardStr );
 #endif
             return filter;
@@ -337,11 +337,12 @@ PANEL_FP_LIB_TABLE::PANEL_FP_LIB_TABLE( DIALOG_EDIT_LIBRARY_TABLES* aParent, PRO
     for( auto& [fileType, desc] : m_supportedFpFiles )
         m_pluginChoices.Add( PCB_IO_MGR::ShowType( fileType ) );
 
+    Pgm().GetLibraryManager().ReloadChangedTables( LIBRARY_TABLE_TYPE::FOOTPRINT );
+
     std::optional<LIBRARY_TABLE*> table = Pgm().GetLibraryManager().Table( LIBRARY_TABLE_TYPE::FOOTPRINT,
                                                                            LIBRARY_TABLE_SCOPE::GLOBAL );
-    wxASSERT( table.has_value() );
-
-    AddTable( table.value(), _( "Global Libraries" ), false /* closable */ );
+    if( table.has_value() )
+        AddTable( table.value(), _( "Global Libraries" ), false /* closable */ );
 
     std::optional<LIBRARY_TABLE*> projectTable = Pgm().GetLibraryManager().Table( LIBRARY_TABLE_TYPE::FOOTPRINT,
                                                                                   LIBRARY_TABLE_SCOPE::PROJECT );
@@ -706,13 +707,13 @@ void PANEL_FP_LIB_TABLE::browseLibrariesHandler( wxCommandEvent& event )
     for( const wxString& filePath : files )
     {
         wxFileName fn( filePath );
-        wxString   nickname = LIB_ID::FixIllegalChars( fn.GetName(), true );
+        wxString   nickname = LIB_ID::FixIllegalLibNicknameChars( fn.GetName() );
         bool       doAdd    = true;
 
         if( fileType == PCB_IO_MGR::KICAD_SEXP
             && fn.GetExt() != FILEEXT::KiCadFootprintLibPathExtension )
         {
-            nickname = LIB_ID::FixIllegalChars( fn.GetFullName(), true ).wx_str();
+            nickname = LIB_ID::FixIllegalLibNicknameChars( fn.GetFullName() ).wx_str();
         }
 
         if( cur_model()->ContainsNickname( nickname ) )
@@ -761,10 +762,10 @@ void PANEL_FP_LIB_TABLE::onNotebookPageCloseRequest( wxAuiNotebookEvent& aEvent 
 
     if( LIB_TABLE_NOTEBOOK_PANEL* panel = dynamic_cast<LIB_TABLE_NOTEBOOK_PANEL*>( page ) )
     {
-        if( panel->GetClosable() )
+        if( panel->GetClosable() && panel->GetCanClose() )
         {
-            if( !panel->GetCanClose() )
-                aEvent.Veto();
+            m_parent->m_ProjectTableChanged = true;
+            m_parent->m_GlobalTableChanged = true;
         }
         else
         {
@@ -832,7 +833,7 @@ void PANEL_FP_LIB_TABLE::onReset( wxCommandEvent& event )
 
     std::optional<LIBRARY_TABLE*> newTable = Pgm().GetLibraryManager().Table( LIBRARY_TABLE_TYPE::FOOTPRINT,
                                                                               LIBRARY_TABLE_SCOPE::GLOBAL );
-    wxASSERT( newTable );
+    wxCHECK2( newTable, return );
 
     FOOTPRINT_LIBRARY_ADAPTER* adapter = PROJECT_PCB::FootprintLibAdapter( m_project );
 
@@ -892,10 +893,14 @@ bool PANEL_FP_LIB_TABLE::TransferDataFromWindow()
 
     if( globalTable.has_value() && get_model( 0 )->Table() != *globalTable.value() )
     {
+        if( !m_parent->ConfirmOverwrite( *globalTable.value() ) )
+            return false;
+
         m_parent->m_GlobalTableChanged = true;
+        manager.AbortAsyncLoads( LIBRARY_TABLE_TYPE::FOOTPRINT );
         *globalTable.value() = get_model( 0 )->Table();
 
-        globalTable.value()->Save().map_error(
+        globalTable.value()->Save( true ).map_error(
                 [&success]( const LIBRARY_ERROR& aError )
                 {
                     wxMessageBox( _( "Error saving global library table:\n\n" ) + aError.message,
@@ -913,10 +918,14 @@ bool PANEL_FP_LIB_TABLE::TransferDataFromWindow()
 
         if( get_model( 1 )->Table() != *projectTable.value() )
         {
+            if( !m_parent->ConfirmOverwrite( *projectTable.value() ) )
+                return false;
+
             m_parent->m_ProjectTableChanged = true;
+            manager.AbortAsyncLoads( LIBRARY_TABLE_TYPE::FOOTPRINT );
             *projectTable.value() = get_model( 1 )->Table();
 
-            projectTable.value()->Save().map_error(
+            projectTable.value()->Save( true ).map_error(
                     [&success]( const LIBRARY_ERROR& aError )
                     {
                         wxMessageBox( _( "Error saving project library table:\n\n" ) + aError.message,
@@ -931,7 +940,12 @@ bool PANEL_FP_LIB_TABLE::TransferDataFromWindow()
         LIB_TABLE_NOTEBOOK_PANEL* panel = static_cast<LIB_TABLE_NOTEBOOK_PANEL*>( m_notebook->GetPage( ii ) );
 
         if( panel->TableModified() )
+        {
             success &= panel->SaveTable();
+
+            m_parent->m_ProjectTableChanged = true;
+            m_parent->m_GlobalTableChanged = true;
+        }
     }
 
     m_suppressNotebookPageEvents = success;
@@ -1026,12 +1040,18 @@ void InvokePcbLibTableEditor( KIWAY* aKiway, wxWindow* aCaller )
         Pgm().GetLibraryManager().ProjectChanged();
     }
 
+    ReloadFootprintLibraries( aKiway );
+}
+
+
+void ReloadFootprintLibraries( KIWAY* aKiway )
+{
     // Trigger a reload in case any libraries have been added or removed
     if( KIFACE *face = aKiway->KiFACE( KIWAY::FACE_PCB ) )
         face->PreloadLibraries( aKiway );
 
+    // CvPcb blocks until every library loads, so it waits for the preload's own reload mail
     std::string payload = "";
     aKiway->ExpressMail( FRAME_FOOTPRINT_EDITOR, MAIL_RELOAD_LIB, payload );
     aKiway->ExpressMail( FRAME_FOOTPRINT_VIEWER, MAIL_RELOAD_LIB, payload );
-    aKiway->ExpressMail( FRAME_CVPCB, MAIL_RELOAD_LIB, payload );
 }

@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <optional>
 #include <cstdio> // snprintf
 #include <stack>
 #include <ranges>
@@ -50,7 +51,10 @@
 
 #include <plotters/pdf_stroke_font.h>
 #include <plotters/pdf_outline_font.h>
+#include <plotters/pdf_unicode.h>
 #include <plotters/plotters_pslike.h>
+#include <geometry/geometry_predicates.h>
+#include <geometry/seg.h>
 #include <geometry/shape_rect.h>
 #include <text_eval/text_eval_wrapper.h>
 
@@ -64,12 +68,60 @@ PDF_PLOTTER::~PDF_PLOTTER() = default;
 #include <glm/gtx/euler_angles.hpp>
 
 
+namespace
+{
+
+// The segment covered by @a aCorners when they all lie on one line, else nothing
+std::optional<SEG> collinearExtent( const std::vector<VECTOR2I>& aCorners )
+{
+    const VECTOR2I& origin = aCorners.front();
+    auto other = std::find_if( aCorners.begin(), aCorners.end(),
+                               [&]( const VECTOR2I& aPt )
+                               {
+                                   return aPt != origin;
+                               } );
+
+    if( other == aCorners.end() )
+        return std::nullopt;
+
+    // On a line that is not vertical, x alone orders the points
+    bool     alongX = other->x != origin.x;
+    VECTOR2I lo = origin;
+    VECTOR2I hi = origin;
+    int64_t  loT = 0;
+    int64_t  hiT = 0;
+
+    for( const VECTOR2I& pt : aCorners )
+    {
+        if( KIGEOM::OrientationSign( origin, *other, pt ) != 0 )
+            return std::nullopt;
+
+        int64_t t = alongX ? int64_t( pt.x ) - origin.x : int64_t( pt.y ) - origin.y;
+
+        if( t < loT )
+        {
+            loT = t;
+            lo = pt;
+        }
+        else if( t > hiT )
+        {
+            hiT = t;
+            hi = pt;
+        }
+    }
+
+    return SEG( lo, hi );
+}
+
+} // namespace
+
+
 std::string PDF_PLOTTER::encodeStringForPlotter( const wxString& aText )
 {
     // returns a string compatible with PDF string convention from a unicode string.
     // if the initial text is only ASCII7, return the text between ( and ) for a good readability
-    // if the initial text contains non ASCII7, return the text between < and > encoded using 16
-    // bit hexadecimal (4 digits) per wide char (unicode 16)
+    // if the initial text contains non ASCII7, return the text between < and > encoded using
+    // UTF-16 BE (big-endian).
     std::string result;
 
     // Is aText only ASCII7 ?
@@ -88,22 +140,25 @@ std::string PDF_PLOTTER::encodeStringForPlotter( const wxString& aText )
     {
         result = '(';
 
-        for( unsigned ii = 0; ii < aText.Len(); ii++ )
+        for( size_t ii = 0; ii < aText.Len(); ii++ )
         {
             unsigned int code = aText[ii];
 
-            // These characters must be escaped
-            switch( code )
+            if( code == '(' || code == ')' || code == '\\' )
             {
-            case '(':
-            case ')':
-            case '\\':
+                // These characters must be escaped.
                 result += '\\';
-                KI_FALLTHROUGH;
-
-            default:
-                result += code;
-                break;
+                result += static_cast<char>( code );
+            }
+            else if( code < 0x20 )
+            {
+                // Control characters (inc. null) are not illegal in principle,
+                // but we use octal escapes for them to avoid confusing parsers.
+                result += fmt::format( "\\{:03o}", code );
+            }
+            else
+            {
+                result += static_cast<char>( code );
             }
         }
 
@@ -111,12 +166,13 @@ std::string PDF_PLOTTER::encodeStringForPlotter( const wxString& aText )
     }
     else
     {
+        // UTF-16BE text string with BOM.
         result = "<FEFF";
 
         for( size_t ii = 0; ii < aText.Len(); ii++ )
         {
             unsigned int code = aText[ii];
-            result += fmt::format("{:04X}", code);
+            result += FormatPdfUtf16Hex( static_cast<uint32_t>( code ) );
         }
 
         result += '>';
@@ -215,7 +271,7 @@ void PDF_PLOTTER::SetViewport( const VECTOR2I& aOffset, double aIusPerDecimil, d
 
 void PDF_PLOTTER::SetCurrentLineWidth( int aWidth, void* aData )
 {
-    wxASSERT( m_workFile );
+    wxCHECK2( m_workFile, return );
 
     if( aWidth == DO_NOT_SET_LINE_WIDTH )
         return;
@@ -234,28 +290,43 @@ void PDF_PLOTTER::SetCurrentLineWidth( int aWidth, void* aData )
 }
 
 
+int PDF_PLOTTER::getExtGStateHandleForAlpha( double aAlpha )
+{
+    auto [it, inserted] = m_alphaToExtGStateHandles.try_emplace( aAlpha );
+
+    if( inserted )
+        it->second = allocPdfObject();
+
+    return it->second;
+}
+
+
 void PDF_PLOTTER::emitSetRGBColor( double r, double g, double b, double a )
 {
-    wxASSERT( m_workFile );
-
-    // PDF treats all colors as opaque, so the best we can do with alpha is generate an
-    // appropriate blended color assuming white paper.
-    if( a < 1.0 )
-    {
-        r = ( r * a ) + ( 1 - a );
-        g = ( g * a ) + ( 1 - a );
-        b = ( b * a ) + ( 1 - a );
-    }
+    wxCHECK2( m_workFile, return );
 
     fmt::println( m_workFile, "{} {} {} rg {} {} {} RG",
                   encodeDoubleForPlotter( r ), encodeDoubleForPlotter( g ), encodeDoubleForPlotter( b ),
                   encodeDoubleForPlotter( r ), encodeDoubleForPlotter( g ), encodeDoubleForPlotter( b ) );
+
+    // PDF sets opacity through the graphics state
+    // It is 'sticky' and remains in effect until changed by another graphics state operator
+    // So change it if it differs from the current alpha value
+    if( a != m_currentAlpha )
+    {
+        const int extGStateHandle = getExtGStateHandleForAlpha( a );
+
+        // Apply that ExtGState to this context.
+        fmt::println( m_workFile, "/GS{} gs", extGStateHandle );
+
+        m_currentAlpha = a;
+    }
 }
 
 
 void PDF_PLOTTER::SetDash( int aLineWidth, LINE_STYLE aLineStyle )
 {
-    wxASSERT( m_workFile );
+    wxCHECK2( m_workFile, return );
 
     std::vector<int> pattern;
 
@@ -290,7 +361,9 @@ void PDF_PLOTTER::SetDash( int aLineWidth, LINE_STYLE aLineStyle )
     // whose stroke is dotted. Fall back to a solid line in that case.
     bool allZero = std::all_of( pattern.begin(), pattern.end(), []( int v ) { return v == 0; } );
 
-    if( pattern.empty() || allZero )
+    m_solidStroke = pattern.empty() || allZero;
+
+    if( m_solidStroke )
     {
         fmt::println( m_workFile, "[] 0 d" );
         return;
@@ -302,7 +375,7 @@ void PDF_PLOTTER::SetDash( int aLineWidth, LINE_STYLE aLineStyle )
 
 void PDF_PLOTTER::Rect( const VECTOR2I& p1, const VECTOR2I& p2, FILL_T fill, int width, int aCornerRadius )
 {
-    wxASSERT( m_workFile );
+    wxCHECK2( m_workFile, return );
 
     if( fill == FILL_T::NO_FILL && width == 0 )
         return;
@@ -367,7 +440,7 @@ void PDF_PLOTTER::Rect( const VECTOR2I& p1, const VECTOR2I& p2, FILL_T fill, int
 
 void PDF_PLOTTER::Circle( const VECTOR2I& pos, int diametre, FILL_T aFill, int width )
 {
-    wxASSERT( m_workFile );
+    wxCHECK2( m_workFile, return );
 
     if( aFill == FILL_T::NO_FILL && width == 0 )
         return;
@@ -465,7 +538,7 @@ std::vector<VECTOR2D> PDF_PLOTTER::arcPath( const VECTOR2D& aCenter, const EDA_A
 void PDF_PLOTTER::Arc( const VECTOR2D& aCenter, const EDA_ANGLE& aStartAngle,
                        const EDA_ANGLE& aAngle, double aRadius, FILL_T aFill, int aWidth )
 {
-    wxASSERT( m_workFile );
+    wxCHECK2( m_workFile, return );
 
     SetCurrentLineWidth( aWidth );
 
@@ -507,7 +580,7 @@ void PDF_PLOTTER::Arc( const VECTOR2D& aCenter, const EDA_ANGLE& aStartAngle,
 void PDF_PLOTTER::PlotPoly( const std::vector<VECTOR2I>& aCornerList, FILL_T aFill, int aWidth,
                             void* aData )
 {
-    wxASSERT( m_workFile );
+    wxCHECK2( m_workFile, return );
 
     if( aCornerList.size() <= 1 )
         return;
@@ -516,6 +589,22 @@ void PDF_PLOTTER::PlotPoly( const std::vector<VECTOR2I>& aCornerList, FILL_T aFi
         return;
 
     SetCurrentLineWidth( aWidth );
+
+    // A stroke that doubles back on itself reaches Windows printers as a bitmap, and a polygon with no
+    // area fills nothing, so collinear corners are drawn as the segment they cover, which looks the same
+    std::optional<SEG> extent = m_solidStroke ? collinearExtent( aCornerList ) : std::nullopt;
+
+    if( extent )
+    {
+        if( aWidth != 0 )
+        {
+            VECTOR2D start = userToDeviceCoordinates( extent->A );
+            VECTOR2D end = userToDeviceCoordinates( extent->B );
+            fmt::println( m_workFile, "{:f} {:f} m {:f} {:f} l S", start.x, start.y, end.x, end.y );
+        }
+
+        return;
+    }
 
     VECTOR2D pos = userToDeviceCoordinates( aCornerList[0] );
     fmt::print( m_workFile, "{:f} {:f} m ", pos.x, pos.y );
@@ -595,7 +684,7 @@ void PDF_PLOTTER::PlotPoly( const SHAPE_LINE_CHAIN& aLineChain, FILL_T aFill, in
 
 void PDF_PLOTTER::PenTo( const VECTOR2I& pos, char plume )
 {
-    wxASSERT( m_workFile );
+    wxCHECK2( m_workFile, return );
 
     if( plume == 'Z' )
     {
@@ -624,9 +713,9 @@ void PDF_PLOTTER::PenTo( const VECTOR2I& pos, char plume )
 }
 
 
-void PDF_PLOTTER::PlotImage( const wxImage& aImage, const VECTOR2I& aPos, double aScaleFactor )
+void PDF_PLOTTER::PlotImage( const wxImage& aImage, const VECTOR2I& aPos, double aScaleFactor, double aAlpha )
 {
-    wxASSERT( m_workFile );
+    wxCHECK2( m_workFile, return );
     VECTOR2I pix_size( aImage.GetWidth(), aImage.GetHeight() );
 
     // Requested size (in IUs)
@@ -703,6 +792,10 @@ void PDF_PLOTTER::PlotImage( const wxImage& aImage, const VECTOR2I& aPos, double
                   encodeDoubleForPlotter( dev_start.x ),
                   encodeDoubleForPlotter( dev_start.y ) );
 
+    // Apply any global alpha setting for this image (on top of the image's own alpha)
+    if( m_currentAlpha != aAlpha )
+        fmt::println( m_workFile, "/GS{} gs", getExtGStateHandleForAlpha( aAlpha ) );
+
     fmt::println( m_workFile, "/Im{} Do", imgHandle );
     fmt::println( m_workFile, "Q" );
 }
@@ -710,20 +803,22 @@ void PDF_PLOTTER::PlotImage( const wxImage& aImage, const VECTOR2I& aPos, double
 
 int PDF_PLOTTER::allocPdfObject()
 {
-    m_xrefTable.push_back( 0 );
-    return m_xrefTable.size() - 1;
+    return m_xrefTable.Allocate();
 }
 
 
 int PDF_PLOTTER::startPdfObject( int aHandle )
 {
-    wxASSERT( m_outputFile );
+    wxCHECK( m_outputFile, 0 );
     wxASSERT( !m_workFile );
 
-    if( aHandle < 0 )
+    if( !m_xrefTable.IsValid( aHandle ) )
+    {
+        wxASSERT_MSG( aHandle < 0, "PDF object handle given was not previously allocated" );
         aHandle = allocPdfObject();
+    }
 
-    m_xrefTable[aHandle] = ftell( m_outputFile );
+    m_xrefTable.SetOffset( aHandle, ftell( m_outputFile ) );
     fmt::println( m_outputFile, "{} 0 obj", aHandle );
     return aHandle;
 }
@@ -731,7 +826,7 @@ int PDF_PLOTTER::startPdfObject( int aHandle )
 
 void PDF_PLOTTER::closePdfObject()
 {
-    wxASSERT( m_outputFile );
+    wxCHECK2( m_outputFile, return );
     wxASSERT( !m_workFile );
     fmt::println( m_outputFile, "endobj" );
 }
@@ -739,7 +834,7 @@ void PDF_PLOTTER::closePdfObject()
 
 int PDF_PLOTTER::startPdfStream( int aHandle )
 {
-    wxASSERT( m_outputFile );
+    wxCHECK( m_outputFile, 0 );
     wxASSERT( !m_workFile );
     int handle = startPdfObject( aHandle );
 
@@ -836,7 +931,7 @@ void PDF_PLOTTER::closePdfStream()
 void PDF_PLOTTER::StartPage( const wxString& aPageNumber, const wxString& aPageName,
                              const wxString& aParentPageNumber, const wxString& aParentPageName )
 {
-    wxASSERT( m_outputFile );
+    wxCHECK2( m_outputFile, return );
     wxASSERT( !m_workFile );
 
     m_pageNumbers.push_back( aPageNumber );
@@ -859,6 +954,10 @@ void PDF_PLOTTER::StartPage( const wxString& aPageNumber, const wxString& aPageN
     // Set m_currentPenWidth to a unused value to ensure the pen width
     // will be initialized to a the right value in pdf file by the first item to plot
     m_currentPenWidth = 0;
+
+    // Each page content stream starts with a default graphics state
+    m_currentAlpha = 1.0;
+    m_solidStroke = true;
 
     if( !m_3dExportMode )
     {
@@ -955,7 +1054,7 @@ void PDF_PLOTTER::ClosePage()
     // non 3d exports need this
     if( m_pageStreamHandle != -1 )
     {
-        wxASSERT( m_workFile );
+        wxCHECK2( m_workFile, return );
 
         // Close the page stream (and compress it)
         closePdfStream();
@@ -967,6 +1066,28 @@ void PDF_PLOTTER::ClosePage()
     const double PTsPERMIL = 0.072;
     VECTOR2D     psPaperSize = VECTOR2D( m_pageInfo.GetSizeMils() ) * PTsPERMIL;
 
+    auto iuToPdfUserSpace =
+            [&]( const VECTOR2I& aCoord ) -> VECTOR2D
+            {
+                VECTOR2D pos = ( aCoord - m_plotOffset ) * m_plotScale;
+                pos *= PTsPERMIL / ( m_IUsPerDecimil * 10 );
+
+                // PDF y=0 is at bottom of page, invert coordinate
+                VECTOR2D retval( pos.x, psPaperSize.y - pos.y );
+
+                // The pdf plot can be mirrored (from left to right). So mirror the
+                // x coordinate if m_plotMirror is set
+                if( m_plotMirror )
+                {
+                    if( m_mirrorIsHorizontal )
+                        retval.x = ( psPaperSize.x - pos.x );
+                    else
+                        retval.y = pos.y;
+                }
+
+                return retval;
+            };
+
     // Handle annotations (at the moment only "link" type objects)
     std::vector<int> annotHandles;
 
@@ -977,8 +1098,8 @@ void PDF_PLOTTER::ClosePage()
         const BOX2I&    box = linkPair.first;
         const wxString& url = linkPair.second;
 
-        VECTOR2D bottomLeft = userToDeviceCoordinates( box.GetPosition() );
-        VECTOR2D topRight = userToDeviceCoordinates( box.GetEnd() );
+        VECTOR2D bottomLeft = iuToPdfUserSpace( box.GetPosition() );
+        VECTOR2D topRight = iuToPdfUserSpace( box.GetEnd() );
 
         BOX2D userSpaceBox;
         userSpaceBox.SetOrigin( bottomLeft );
@@ -994,8 +1115,8 @@ void PDF_PLOTTER::ClosePage()
         const BOX2I&                 box = menuPair.first;
         const std::vector<wxString>& urls = menuPair.second;
 
-        VECTOR2D bottomLeft = userToDeviceCoordinates( box.GetPosition() );
-        VECTOR2D topRight = userToDeviceCoordinates( box.GetEnd() );
+        VECTOR2D bottomLeft = iuToPdfUserSpace( box.GetPosition() );
+        VECTOR2D topRight = iuToPdfUserSpace( box.GetEnd() );
 
         BOX2D userSpaceBox;
         userSpaceBox.SetOrigin( bottomLeft );
@@ -1050,11 +1171,13 @@ void PDF_PLOTTER::ClosePage()
                 "/Resources <<\n"
                 "    /ProcSet [/PDF /Text /ImageC /ImageB]\n"
                 "    /Font {} 0 R\n"
-                "    /XObject {} 0 R >>\n"
+                "    /XObject {} 0 R\n"
+                "    /ExtGState {} 0 R >>\n"
                 "/MediaBox [0 0 {} {}]\n",
                 m_pageTreeHandle,
                 m_fontResDictHandle,
                 m_imgResDictHandle,
+                m_extGStateResDictHandle,
                 encodeDoubleForPlotter( psPaperSize.x ),
                 encodeDoubleForPlotter( psPaperSize.y ) );
 
@@ -1134,8 +1257,8 @@ void PDF_PLOTTER::ClosePage()
             const BOX2I&    box = bookmarkPair.first;
             const wxString& ref = bookmarkPair.second;
 
-            VECTOR2I bottomLeft = userToDeviceCoordinates( box.GetPosition() );
-            VECTOR2I topRight = userToDeviceCoordinates( box.GetEnd() );
+            VECTOR2I bottomLeft = iuToPdfUserSpace( box.GetPosition() );
+            VECTOR2I topRight = iuToPdfUserSpace( box.GetEnd() );
 
             actionHandle = emitGoToAction( pageHandle, bottomLeft, topRight );
 
@@ -1164,12 +1287,11 @@ bool PDF_PLOTTER::StartPlot( const wxString& aPageNumber )
 
 bool PDF_PLOTTER::StartPlot( const wxString& aPageNumber, const wxString& aPageName )
 {
-    wxASSERT( m_outputFile );
+    wxCHECK( m_outputFile, false );
 
     // First things first: the customary null object
     m_pageHandles.clear();
-    m_xrefTable.clear();
-    m_xrefTable.push_back( 0 );
+    m_xrefTable.Reset();
     m_pageNumbers.clear();
     m_hyperlinksInPage.clear();
     m_hyperlinkMenusInPage.clear();
@@ -1177,6 +1299,7 @@ bool PDF_PLOTTER::StartPlot( const wxString& aPageNumber, const wxString& aPageN
     m_hyperlinkMenuHandles.clear();
     m_bookmarksInPage.clear();
     m_imageHandles.clear();
+    m_alphaToExtGStateHandles.clear();
     m_totalOutlineNodes = 0;
     m_usedBase14Fonts = false;
 
@@ -1205,6 +1328,8 @@ bool PDF_PLOTTER::StartPlot( const wxString& aPageNumber, const wxString& aPageN
     m_fontResDictHandle = allocPdfObject();
 
     m_imgResDictHandle = allocPdfObject();
+
+    m_extGStateResDictHandle = allocPdfObject();
 
     m_jsNamesHandle = allocPdfObject();
 
@@ -1595,6 +1720,31 @@ void PDF_PLOTTER::endPlotEmitResources()
 
     fmt::println( m_outputFile, ">>" );
     closePdfObject();
+
+    // Graphics state objects.
+    // For now, we have only alpha-setting graphics state objects.
+    // If we we had other types of graphics state objects, we would handle them here as well.
+    // We re-use the handle as the resource name: handle 42 -> '/GS42'
+    {
+        // First, write out all the external graphics state objects one at a time
+        for( const auto& [alpha, handle] : m_alphaToExtGStateHandles )
+        {
+            startPdfObject( handle );
+            fmt::println( m_outputFile, "<< /Type /ExtGState /ca {} /CA {} >>", encodeDoubleForPlotter( alpha ),
+                          encodeDoubleForPlotter( alpha ) );
+            closePdfObject();
+        }
+
+        // Now write out the external graphics state resource dictionary
+        startPdfObject( m_extGStateResDictHandle );
+        fmt::println( m_outputFile, "<<" );
+
+        for( const auto& [alpha, handle] : m_alphaToExtGStateHandles )
+            fmt::println( m_outputFile, "    /GS{} {} 0 R", handle, handle );
+
+        fmt::println( m_outputFile, ">>" );
+        closePdfObject();
+    }
 
     // Emit images with optional SMask for transparency
     for( const auto& [imgHandle, image] : m_imageHandles )
@@ -2089,14 +2239,16 @@ bool PDF_PLOTTER::EndPlot()
        be 20 bytes long, and object zero must be done in that way). Also
        the offset must be kept along for the trailer */
     long xref_start = ftell( m_outputFile );
+    const std::vector<long>& xrefEntries = m_xrefTable.Entries();
+
     fmt::print( m_outputFile,
                 "xref\n"
                 "0 {}\n"
                 "0000000000 65535 f \n",
-                m_xrefTable.size() );
+                xrefEntries.size() );
 
-    for( unsigned i = 1; i < m_xrefTable.size(); i++ )
-        fmt::print( m_outputFile, "{:010d} 00000 n \n", m_xrefTable[i] );
+    for( unsigned i = 1; i < xrefEntries.size(); i++ )
+        fmt::print( m_outputFile, "{:010d} 00000 n \n", xrefEntries[i] );
 
     // Done the xref, go for the trailer
     fmt::print( m_outputFile,
@@ -2105,7 +2257,7 @@ bool PDF_PLOTTER::EndPlot()
                 "startxref\n"
                 "{}\n" // The offset we saved before
                 "%%EOF\n",
-                m_xrefTable.size(),
+                xrefEntries.size(),
                 catalogHandle,
                 infoDictHandle,
                 xref_start );
@@ -2125,6 +2277,13 @@ void PDF_PLOTTER::Text( const VECTOR2I& aPos, const COLOR4D& aColor, const wxStr
     // PDF files do not like 0 sized texts which create broken files.
     if( aSize.x == 0 || aSize.y == 0 )
         return;
+
+    if( m_textAsPaths )
+    {
+        PLOTTER::Text( aPos, aColor, aText, aOrient, aSize, aH_justify, aV_justify, aWidth, aItalic, aBold,
+                       aMultilineAllowed, aFont, aFontMetrics, aData );
+        return;
+    }
 
     wxString text( aText );
 
@@ -2953,11 +3112,13 @@ void PDF_PLOTTER::Plot3DModel( const wxString& aSourcePath, const std::vector<PD
         int viewHandle = allocPdfObject();
         startPdfObject( viewHandle );
 
+        const std::string encodedName = encodeStringForPlotter( wxString::FromUTF8( view.m_name ) );
+
         fmt::print( m_outputFile,
                     "<<\n"
                     "/Type /3DView\n"
-                    "/XN ({})\n"
-                    "/IN ({})\n"
+                    "/XN {}\n"
+                    "/IN {}\n"
                     "/MS /M\n"
                     "/C2W [{:f} {:f} {:f} {:f} {:f} {:f} {:f} {:f} {:f} {:f} {:f} {:f}]\n"
                     "/CO {:f}\n"
@@ -2972,7 +3133,8 @@ void PDF_PLOTTER::Plot3DModel( const wxString& aSourcePath, const std::vector<PD
                     "/Type /3DLightingScheme\n"
                     "/Subtype /CAD>>\n"
                     ">>\n",
-                    view.m_name, view.m_name, view.m_cameraMatrix[0],
+                    encodedName, encodedName,
+                    view.m_cameraMatrix[0],
                     view.m_cameraMatrix[1],
                     view.m_cameraMatrix[2], view.m_cameraMatrix[3], view.m_cameraMatrix[4],
                     view.m_cameraMatrix[5], view.m_cameraMatrix[6], view.m_cameraMatrix[7],

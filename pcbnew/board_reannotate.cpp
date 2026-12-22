@@ -25,7 +25,6 @@
 
 #include <footprint.h>
 #include <pcb_field.h>
-#include <refdes_utils.h>
 #include <string_utils.h>  // StrNumCmp
 
 
@@ -111,6 +110,21 @@ bool changeArrayCompare( const REFDES_CHANGE& aA, const REFDES_CHANGE& aB )
     return ( StrNumCmp( aA.OldRefDesString, aB.OldRefDesString ) < 0 );
 }
 
+
+/// The number of a reference, which a sheet suffix may follow
+int refDesNumber( const wxString& aRefDes )
+{
+    size_t firstnum = aRefDes.find_first_of( wxS( "0123456789" ) );
+
+    if( firstnum == wxString::npos )
+        return -1;
+
+    long number = 0;
+    aRefDes.Mid( firstnum, aRefDes.find_first_not_of( wxS( "0123456789" ), firstnum ) - firstnum )
+            .ToLong( &number );
+    return static_cast<int>( number );
+}
+
 } // namespace
 
 
@@ -160,6 +174,10 @@ bool BOARD_REANNOTATOR::Plan( const std::vector<FOOTPRINT*>& aFootprints )
     m_duplicates.clear();
     m_tooManyErrors = false;
 
+    const std::map<KIID, FOOTPRINT_REF_SPLIT> splits =
+            SplitRefSuffixes( FOOTPRINTS( aFootprints.begin(), aFootprints.end() ),
+                              m_options.SheetSuffixes ? &*m_options.SheetSuffixes : nullptr, m_options.SuffixMode );
+
     REFDES_INFO fpData;
 
     for( FOOTPRINT* footprint : aFootprints )
@@ -175,6 +193,13 @@ bool BOARD_REANNOTATOR::Plan( const std::vector<FOOTPRINT*>& aFootprints )
         fpData.roundedy     = RoundToGrid( fpData.y, m_options.SortGrid.y );
         fpData.Front        = footprint->GetLayer() == F_Cu;
         fpData.Action       = UPDATE_REFDES; // Usually good
+
+        const FOOTPRINT_REF_SPLIT& split = splits.at( footprint->m_Uuid );
+
+        fpData.Suffix         = split.Suffix;
+        fpData.Representative = split.Representative;
+        fpData.Shared         = split.Shared;
+        fpData.Held           = footprint->IsLocked() && m_options.ExcludeLocked;
 
         if( fpData.RefDesString.IsEmpty() )
         {
@@ -199,12 +224,14 @@ bool BOARD_REANNOTATOR::Plan( const std::vector<FOOTPRINT*>& aFootprints )
                 if( fpData.RefDesString.Matches( excluded ) )
                 {
                     fpData.Action = EXCLUDE_REFDES;
+                    fpData.Held = true;
                     break;
                 }
             }
             else if( excluded == fpData.RefDesPrefix )
             {
                 fpData.Action = EXCLUDE_REFDES;
+                fpData.Held = true;
                 break;
             }
         }
@@ -224,11 +251,16 @@ bool BOARD_REANNOTATOR::Plan( const std::vector<FOOTPRINT*>& aFootprints )
                 fpData.Action = fpData.Front ? EXCLUDE_REFDES : UPDATE_REFDES;
         }
 
+        if( fpData.Action == UPDATE_REFDES && split.Unknown )
+            fpData.Action = UNKNOWN_SUFFIX_REFDES;
+
         if( fpData.Front )
             m_frontFootprints.push_back( fpData );
         else
             m_backFootprints.push_back( fpData );
     }
+
+    resolveSharedBases();
 
     int sortCode = m_options.Direction;
 
@@ -253,6 +285,9 @@ bool BOARD_REANNOTATOR::Plan( const std::vector<FOOTPRINT*>& aFootprints )
 
     m_refDesPrefixInfos.clear();
     m_changeArray.clear();
+    m_newBases.clear();
+    m_takenRefs.clear();
+    m_suffixedRefs.clear();
 
     buildUnavailableRefsList();
 
@@ -266,6 +301,12 @@ bool BOARD_REANNOTATOR::Plan( const std::vector<FOOTPRINT*>& aFootprints )
     {
         buildChangeArray( m_backFootprints, m_options.BackStart, m_options.BackPrefix,
                           m_options.RemoveBackPrefix );
+    }
+
+    for( REFDES_CHANGE& change : m_changeArray )
+    {
+        if( change.Action == UPDATE_REFDES && change.Representative != change.Uuid )
+            change.NewRefDes = m_newBases.at( change.Representative ) + change.Suffix;
     }
 
     if( !m_changeArray.empty() )
@@ -300,28 +341,72 @@ bool BOARD_REANNOTATOR::Plan( const std::vector<FOOTPRINT*>& aFootprints )
 }
 
 
+void BOARD_REANNOTATOR::resolveSharedBases()
+{
+    // Copies on reused sheets share one base, so any copy in scope renumbers all of them and a locked
+    // or explicitly excluded copy holds the whole group
+    std::map<KIID, ACTION_CODE> groupActions;
+    std::set<KIID>              scopedGroups;
+    std::set<KIID>              heldGroups;
+    m_groupSuffixes.clear();
+
+    for( const std::vector<REFDES_INFO>* side : { &m_frontFootprints, &m_backFootprints } )
+    {
+        for( const REFDES_INFO& info : *side )
+        {
+            if( !info.Shared )
+                continue;
+
+            if( info.Representative == info.Uuid )
+                groupActions[info.Uuid] = info.Action;
+
+            if( info.Action == UPDATE_REFDES )
+                scopedGroups.insert( info.Representative );
+
+            if( info.Held )
+                heldGroups.insert( info.Representative );
+        }
+    }
+
+    for( std::vector<REFDES_INFO>* side : { &m_frontFootprints, &m_backFootprints } )
+    {
+        for( REFDES_INFO& info : *side )
+        {
+            if( !info.Shared )
+                continue;
+
+            if( heldGroups.count( info.Representative ) )
+                info.Action = EXCLUDE_REFDES;
+            else if( scopedGroups.count( info.Representative ) )
+                info.Action = UPDATE_REFDES;
+            else
+                info.Action = groupActions.at( info.Representative );
+
+            m_groupSuffixes[info.Representative].push_back( info.Suffix );
+        }
+    }
+}
+
+
 void BOARD_REANNOTATOR::buildUnavailableRefsList()
 {
-    std::vector<REFDES_INFO> excludedFootprints;
-
-    for( const REFDES_INFO& fpData : m_frontFootprints )
+    for( const std::vector<REFDES_INFO>* side : { &m_frontFootprints, &m_backFootprints } )
     {
-        if( fpData.Action == EXCLUDE_REFDES )
-            excludedFootprints.push_back( fpData );
-    }
-
-    for( const REFDES_INFO& fpData : m_backFootprints )
-    {
-        if( fpData.Action == EXCLUDE_REFDES )
-            excludedFootprints.push_back( fpData );
-    }
-
-    for( const REFDES_INFO& fpData : excludedFootprints )
-    {
-        if( fpData.Action == EXCLUDE_REFDES )
+        for( const REFDES_INFO& fpData : *side )
         {
-            REFDES_PREFIX_INFO* refDesInfo = getOrBuildRefDesInfo( fpData.RefDesPrefix );
-            refDesInfo->UnavailableRefs.insert( UTIL::GetRefDesNumber( fpData.RefDesString ) );
+            if( fpData.Action == UPDATE_REFDES )
+                continue;
+
+            m_takenRefs.insert( fpData.RefDesString );
+
+            if( !fpData.Suffix.IsEmpty() || fpData.Action == UNKNOWN_SUFFIX_REFDES )
+                m_suffixedRefs.insert( fpData.RefDesString );
+
+            if( fpData.Action == EXCLUDE_REFDES || fpData.Action == UNKNOWN_SUFFIX_REFDES )
+            {
+                REFDES_PREFIX_INFO* refDesInfo = getOrBuildRefDesInfo( fpData.RefDesPrefix );
+                refDesInfo->UnavailableRefs.insert( refDesNumber( fpData.RefDesString ) );
+            }
         }
     }
 }
@@ -353,6 +438,8 @@ void BOARD_REANNOTATOR::buildChangeArray( std::vector<REFDES_INFO>& aFootprints,
         change.OldRefDesString = fpData.RefDesString;
         change.NewRefDes       = fpData.RefDesString;
         change.Front           = fpData.Front;
+        change.Suffix          = fpData.Suffix;
+        change.Representative  = fpData.Representative;
 
         if( fpData.RefDesString.IsEmpty() )
             fpData.Action = EMPTY_REFDES;
@@ -361,6 +448,13 @@ void BOARD_REANNOTATOR::buildChangeArray( std::vector<REFDES_INFO>& aFootprints,
         {
             m_changeArray.push_back( change );
             m_badRefDes.push_back( fpData );
+            continue;
+        }
+
+        // A copy on a reused sheet takes the base its representative is given
+        if( change.Action == UPDATE_REFDES && fpData.Representative != fpData.Uuid )
+        {
+            m_changeArray.push_back( change );
             continue;
         }
 
@@ -377,10 +471,42 @@ void BOARD_REANNOTATOR::buildChangeArray( std::vector<REFDES_INFO>& aFootprints,
             REFDES_PREFIX_INFO* refDesInfo = getOrBuildRefDesInfo( fpData.RefDesPrefix, aStartRefDes );
             unsigned int  newRefDesNumber = refDesInfo->LastUsedRefDes + 1;
 
-            while( refDesInfo->UnavailableRefs.count( newRefDesNumber ) )
-                newRefDesNumber++;
+            std::vector<wxString> suffixes = { fpData.Suffix };
 
-            change.NewRefDes = refDesInfo->RefDesPrefix + std::to_string( newRefDesNumber );
+            if( auto it = m_groupSuffixes.find( fpData.Uuid ); it != m_groupSuffixes.end() )
+                suffixes = it->second;
+
+            // A digit suffix makes R1 with suffix 2 read as R12, so suffixed and bare references are compared whole
+            auto clashes =
+                    [&]( const wxString& aBase )
+                    {
+                        for( const wxString& suffix : suffixes )
+                        {
+                            if( ( suffix.IsEmpty() ? m_suffixedRefs : m_takenRefs ).count( aBase + suffix ) )
+                                return true;
+                        }
+
+                        return false;
+                    };
+
+            while( refDesInfo->UnavailableRefs.count( newRefDesNumber )
+                   || clashes( refDesInfo->RefDesPrefix + std::to_string( newRefDesNumber ) ) )
+            {
+                newRefDesNumber++;
+            }
+
+            wxString base = refDesInfo->RefDesPrefix + std::to_string( newRefDesNumber );
+
+            for( const wxString& suffix : suffixes )
+            {
+                m_takenRefs.insert( base + suffix );
+
+                if( !suffix.IsEmpty() )
+                    m_suffixedRefs.insert( base + suffix );
+            }
+
+            m_newBases[fpData.Uuid] = base;
+            change.NewRefDes = base + fpData.Suffix;
             refDesInfo->LastUsedRefDes = newRefDesNumber;
         }
 

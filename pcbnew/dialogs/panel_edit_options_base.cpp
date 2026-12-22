@@ -69,6 +69,11 @@ PANEL_EDIT_OPTIONS_BASE::PANEL_EDIT_OPTIONS_BASE( wxWindow* parent, wxWindowID i
 	m_arcEditMode->SetSelection( 0 );
 	bSizerUniversal->Add( m_arcEditMode, 0, wxEXPAND|wxBOTTOM|wxRIGHT|wxLEFT, 5 );
 
+	m_cbAreaAnchorPick = new wxCheckBox( this, wxID_ANY, _("Show and edit anchor points on multi-selections"), wxDefaultPosition, wxDefaultSize, 0 );
+	m_cbAreaAnchorPick->SetToolTip( _("If checked, selecting multiple items shows their anchor points. Anchor points can be picked by click, box, or lasso, and dragging a picked point moves all picked points as one block.") );
+
+	bSizerUniversal->Add( m_cbAreaAnchorPick, 0, wxBOTTOM|wxLEFT, 5 );
+
 
 	bMiddleLeftSizer->Add( bSizerUniversal, 0, wxEXPAND|wxALL, 5 );
 
@@ -186,6 +191,12 @@ PANEL_EDIT_OPTIONS_BASE::PANEL_EDIT_OPTIONS_BASE( wxWindow* parent, wxWindowID i
 	m_rbHighlightNet = new wxRadioButton( this, wxID_ANY, _("Highlight net (for pads/tracks)"), wxDefaultPosition, wxDefaultSize, 0 );
 	bSizer16->Add( m_rbHighlightNet, 0, wxTOP, 2 );
 
+	m_stCtrlToggleSel = new wxStaticText( this, wxID_ANY, _("Toggle selection"), wxDefaultPosition, wxDefaultSize, 0 );
+	m_stCtrlToggleSel->Wrap( -1 );
+	m_stCtrlToggleSel->Hide();
+
+	bSizer16->Add( m_stCtrlToggleSel, 0, wxRIGHT, 5 );
+
 
 	fgSizerCmdsWinLin->Add( bSizer16, 1, wxEXPAND|wxLEFT, 5 );
 
@@ -259,6 +270,12 @@ PANEL_EDIT_OPTIONS_BASE::PANEL_EDIT_OPTIONS_BASE( wxWindow* parent, wxWindowID i
 
 	m_rbHighlightNetMac = new wxRadioButton( this, wxID_ANY, _("Highlight net (for pads/tracks)"), wxDefaultPosition, wxDefaultSize, 0 );
 	bSizer161->Add( m_rbHighlightNetMac, 0, wxTOP, 2 );
+
+	m_stCtrlToggleSelMac = new wxStaticText( this, wxID_ANY, _("Toggle selection"), wxDefaultPosition, wxDefaultSize, 0 );
+	m_stCtrlToggleSelMac->Wrap( -1 );
+	m_stCtrlToggleSelMac->Hide();
+
+	bSizer161->Add( m_stCtrlToggleSelMac, 0, wxRIGHT, 5 );
 
 
 	fgSizerCmdsOSX->Add( bSizer161, 1, wxEXPAND|wxLEFT, 5 );

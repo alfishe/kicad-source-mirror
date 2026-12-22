@@ -62,6 +62,7 @@
 #include <pcb_target.h>
 #include <pcb_shape.h>
 #include <pcb_barcode.h>
+#include <pcb_3d_body.h>
 #include <pcb_text.h>
 #include <pcb_textbox.h>
 #include <pcb_table.h>
@@ -103,6 +104,7 @@ BOARD::BOARD() :
         m_LegacyNetclassesLoaded( false ),
         m_boardUse( BOARD_USE::NORMAL ),
         m_timeStamp( 1 ),
+        m_itemIndex( *this ),
         m_paper( PAGE_SIZE_TYPE::A4 ),
         m_project( nullptr ),
         m_userUnits( EDA_UNITS::MM ),
@@ -331,7 +333,7 @@ void BOARD::bumpDrillModelFor( const std::vector<BOARD_ITEM*>& aItems )
 
 BOARD::~BOARD()
 {
-    // Clears m_boardCacheOwner as it goes. Items that outlive the board rely on that to know
+    // Clears m_owningIndex as it goes. Items that outlive the board rely on that to know
     // ~BOARD_ITEM must not walk their parent chain back into freed memory
     ClearItemByIdCache();
 
@@ -391,7 +393,7 @@ void BOARD::SetProject( PROJECT* aProject, bool aReferenceOnly )
         PROJECT_FILE& project = aProject->GetProjectFile();
 
         // Link the design settings object to the project file
-        project.m_BoardSettings = &GetDesignSettings();
+        project.m_BoardSettings = m_designSettings;
 
         // Set parent, which also will load the values from JSON stored in the project if we don't
         // have legacy design settings loaded already
@@ -427,10 +429,7 @@ void BOARD::ClearProject()
     // Release this board's own design settings, not project.m_BoardSettings; a second board
     // sharing the project (e.g. diffing a file against itself) overwrites m_BoardSettings, so
     // trusting it would orphan our settings as a dangling entry in the project's nested list
-    project.ReleaseNestedSettings( &GetDesignSettings() );
-
-    if( project.m_BoardSettings == &GetDesignSettings() )
-        project.m_BoardSettings = nullptr;
+    project.ReleaseNestedSettings( m_designSettings.get() );
 
     GetDesignSettings().m_NetSettings = nullptr;
     m_project = nullptr;
@@ -616,8 +615,8 @@ void BOARD::RecordDRCExclusions()
     {
         if( PROJECT_FILE* projectFile = &m_project->GetProjectFile() )
         {
-            if( BOARD_DESIGN_SETTINGS* prjSettings = projectFile->m_BoardSettings )
-                prjSettings->m_DrcExclusions = m_designSettings->m_DrcExclusions;
+            if( projectFile->m_BoardSettings )
+                projectFile->m_BoardSettings->m_DrcExclusions = m_designSettings->m_DrcExclusions;
         }
     }
 }
@@ -630,6 +629,9 @@ std::vector<PCB_MARKER*> BOARD::ResolveDRCExclusions( bool aCreateMarkers )
 
     for( PCB_MARKER* marker : GetBoard()->Markers() )
     {
+        if( !marker->GetRCItem() )
+            continue;
+
         DRC_EXCLUSION lookup = DRC_EXCLUSION::FromMarker( *marker );
 
         if( auto it = exclusions.find( lookup ); it != exclusions.end() )
@@ -655,20 +657,14 @@ std::vector<PCB_MARKER*> BOARD::ResolveDRCExclusions( bool aCreateMarkers )
 
             std::vector<KIID> ids = marker->GetRCItem()->GetIDs();
 
-            int uuidCount = 0;
-
             for( const KIID& uuid : ids )
             {
-                if( uuidCount < 1 || uuid != niluuid )
+                if( uuid != niluuid && !ResolveItem( uuid, true ) )
                 {
-                    if( !ResolveItem( uuid, true ) )
-                    {
-                        delete marker;
-                        marker = nullptr;
-                        break;
-                    }
+                    delete marker;
+                    marker = nullptr;
+                    break;
                 }
-                uuidCount++;
             }
 
             if( marker )
@@ -678,6 +674,31 @@ std::vector<PCB_MARKER*> BOARD::ResolveDRCExclusions( bool aCreateMarkers )
                 m_designSettings->m_DrcExclusions.insert( exclusion );
             }
         }
+    }
+
+    return newMarkers;
+}
+
+
+std::vector<PCB_MARKER*> BOARD::ReloadDRCExclusions( std::vector<PCB_MARKER*>& aStale )
+{
+    std::vector<PCB_MARKER*> wereExcluded;
+
+    for( PCB_MARKER* marker : m_markers )
+    {
+        if( marker->IsExcluded() )
+        {
+            wereExcluded.push_back( marker );
+            marker->SetExcluded( false );
+        }
+    }
+
+    std::vector<PCB_MARKER*> newMarkers = ResolveDRCExclusions( true );
+
+    for( PCB_MARKER* marker : wereExcluded )
+    {
+        if( !marker->IsExcluded() )
+            aStale.push_back( marker );
     }
 
     return newMarkers;
@@ -733,10 +754,11 @@ bool BOARD::ResolveTextVar( wxString* token, const wxString& aVariantName, int a
             FOOTPRINT* refFP = static_cast<FOOTPRINT*>( refItem );
 
             if( refFP->ResolveTextVar( &remainder, aVariantName, aDepth + 1 ) )
-            {
                 *token = std::move( remainder );
-                return true;
-            }
+            else
+                *token = wxString::Format( wxT( "<Unresolved: %s:%s>" ), refFP->GetReference(), remainder );
+
+            return true;
         }
 
         // If UUID resolution failed, try to resolve by reference designator
@@ -747,24 +769,19 @@ bool BOARD::ResolveTextVar( wxString* token, const wxString& aVariantName, int a
             {
                 if( footprint->GetReference().CmpNoCase( ref ) == 0 )
                 {
-                    wxString remainderCopy = remainder;
-
-                    if( footprint->ResolveTextVar( &remainderCopy, aVariantName, aDepth + 1 ) )
-                    {
-                        *token = std::move( remainderCopy );
-                    }
+                    if( footprint->ResolveTextVar( &remainder, aVariantName, aDepth + 1 ) )
+                        *token = std::move( remainder );
                     else
-                    {
-                        // Field/function not found on footprint
-                        *token = wxString::Format( wxT( "<Unresolved: %s:%s>" ), footprint->GetReference(), remainder );
-                    }
+                        *token = wxString::Format( wxT( "<Unresolved: %s:%s>" ), ref, remainder );
 
                     return true;
                 }
             }
+        }
 
-            // Reference not found - show error message
-            *token = wxString::Format( wxT( "<Unknown reference: %s>" ), ref );
+        if( !refItem )
+        {
+            *token = wxString::Format( wxT( "<Unresolved: %s:%s>" ), ref, remainder );
             return true;
         }
     }
@@ -1328,7 +1345,13 @@ bool BOARD::IsFootprintLayerVisible( PCB_LAYER_ID aLayer ) const
 }
 
 
-BOARD_DESIGN_SETTINGS& BOARD::GetDesignSettings() const
+BOARD_DESIGN_SETTINGS& BOARD::GetDesignSettings()
+{
+    return *m_designSettings;
+}
+
+
+const BOARD_DESIGN_SETTINGS& BOARD::GetDesignSettings() const
 {
     return *m_designSettings;
 }
@@ -1509,16 +1532,17 @@ void BOARD::FixupEmbeddedData()
 
 wxString BOARD::GetUniqueZoneName( const wxString& aBaseName, const ZONE* aExclude ) const
 {
-    auto inUse = [&]( const wxString& aName )
-    {
-        for( const ZONE* zone : m_zones )
-        {
-            if( zone != aExclude && zone->GetZoneName() == aName )
-                return true;
-        }
+    auto inUse =
+            [&]( const wxString& aName )
+            {
+                for( const ZONE* zone : m_zones )
+                {
+                    if( zone != aExclude && zone->GetZoneName() == aName )
+                        return true;
+                }
 
-        return false;
-    };
+                return false;
+            };
 
     return MakeUniqueZoneName( aBaseName, inUse );
 }
@@ -1572,7 +1596,10 @@ void BOARD::Add( BOARD_ITEM* aBoardItem, ADD_MODE aMode, bool aSkipConnectivity 
     switch( aBoardItem->Type() )
     {
     case PCB_NETINFO_T:
-        m_NetInfo.AppendNet( (NETINFO_ITEM*) aBoardItem );
+        // A duplicate net is deleted here, so nothing below may touch it
+        if( !m_NetInfo.AppendNet( (NETINFO_ITEM*) aBoardItem ) )
+            return;
+
         break;
 
     // this one uses a vector
@@ -1651,6 +1678,7 @@ void BOARD::Add( BOARD_ITEM* aBoardItem, ADD_MODE aMode, bool aSkipConnectivity 
     case PCB_TEXTBOX_T:
     case PCB_TABLE_T:
     case PCB_DRILL_CHART_T:
+    case PCB_STACKUP_TABLE_T:
     case PCB_DRILL_MAP_T:
     case PCB_TARGET_T:
     case PCB_GRID_ITEM_T:
@@ -1680,10 +1708,10 @@ void BOARD::Add( BOARD_ITEM* aBoardItem, ADD_MODE aMode, bool aSkipConnectivity 
 
     // Index only after the item is accepted and parented, so a rejected item never lingers as a
     // dangling cache entry and an indexed item can always reach its board through its parent.
-    CacheItemById( aBoardItem );
+    CacheItemById( *aBoardItem );
 
     if( aBoardItem->Type() == PCB_FOOTPRINT_T || BaseType( aBoardItem->Type() ) == PCB_TABLE_T )
-        CacheChildrenById( aBoardItem );
+        CacheChildrenById( *aBoardItem );
 
     if( !aSkipConnectivity )
         m_connectivity->Add( aBoardItem );
@@ -1721,7 +1749,7 @@ void BOARD::BulkRemoveStaleTeardrops( BOARD_COMMIT& aCommit )
 
         if( zone->IsTeardropArea() && zone->HasFlag( STRUCT_DELETED ) )
         {
-            UncacheItemById( zone->m_Uuid );
+            m_itemIndex.Unbind( zone->m_Uuid );
             m_zones.erase( m_zones.begin() + ii );
             IncrementTimeStamp();
             m_connectivity->Remove( zone );
@@ -1735,7 +1763,7 @@ void BOARD::BulkRemoveStaleTeardrops( BOARD_COMMIT& aCommit )
 void BOARD::Remove( BOARD_ITEM* aBoardItem, REMOVE_MODE aRemoveMode )
 {
     // find these calls and fix them!  Don't send me no stinking' nullptr.
-    wxASSERT( aBoardItem );
+    wxCHECK2( aBoardItem, return );
 
     // This is redundant with BOARD_COMMIT::Push but necessary to support SWIG interaction
     // until the SWIG API is completely removed (since it doesn't use the commit system)
@@ -1745,7 +1773,7 @@ void BOARD::Remove( BOARD_ITEM* aBoardItem, REMOVE_MODE aRemoveMode )
         parentGroup->RemoveItem( aBoardItem );
     }
 
-    UncacheItemById( aBoardItem->m_Uuid );
+    m_itemIndex.Unbind( aBoardItem->m_Uuid );
 
     switch( aBoardItem->Type() )
     {
@@ -1790,7 +1818,7 @@ void BOARD::Remove( BOARD_ITEM* aBoardItem, REMOVE_MODE aRemoveMode )
 
     case PCB_FOOTPRINT_T:
         std::erase( m_footprints, aBoardItem );
-        UncacheChildrenById( aBoardItem );
+        UncacheChildrenById( *aBoardItem );
 
         break;
 
@@ -1813,13 +1841,14 @@ void BOARD::Remove( BOARD_ITEM* aBoardItem, REMOVE_MODE aRemoveMode )
     case PCB_TEXTBOX_T:
     case PCB_TABLE_T:
     case PCB_DRILL_CHART_T:
+    case PCB_STACKUP_TABLE_T:
     case PCB_DRILL_MAP_T:
     case PCB_TARGET_T:
     case PCB_GRID_ITEM_T:
         std::erase( m_drawings, aBoardItem );
 
         if( BaseType( aBoardItem->Type() ) == PCB_TABLE_T )
-            UncacheChildrenById( aBoardItem );
+            UncacheChildrenById( *aBoardItem );
 
         break;
 
@@ -1928,6 +1957,7 @@ void BOARD::RemoveAll( std::initializer_list<KICAD_T> aTypes )
         case PCB_TEXTBOX_T:
         case PCB_TABLE_T:
         case PCB_DRILL_CHART_T:
+        case PCB_STACKUP_TABLE_T:
         case PCB_DRILL_MAP_T:
         case PCB_TARGET_T:
         case PCB_BARCODE_T:
@@ -1938,6 +1968,9 @@ void BOARD::RemoveAll( std::initializer_list<KICAD_T> aTypes )
             wxFAIL_MSG( wxT( "BOARD::RemoveAll() needs more ::Type() support" ) );
         }
     }
+
+    for( BOARD_ITEM* item : removed )
+        m_connectivity->Remove( item );
 
     ClearItemByIdCache();
 
@@ -2107,7 +2140,7 @@ void BOARD::UpdateUserUnits( BOARD_ITEM* aItem, KIGFX::VIEW* aView )
 void BOARD::DeleteMARKERs()
 {
     for( PCB_MARKER* marker : m_markers )
-        UncacheItemById( marker->m_Uuid );
+        m_itemIndex.Unbind( marker->m_Uuid );
 
     for( PCB_MARKER* marker : m_markers )
         delete marker;
@@ -2127,7 +2160,7 @@ void BOARD::DeleteMARKERs( bool aWarningsAndErrors, bool aExclusions )
         if( ( marker->GetSeverity() == RPT_SEVERITY_EXCLUSION && aExclusions )
             || ( marker->GetSeverity() != RPT_SEVERITY_EXCLUSION && aWarningsAndErrors ) )
         {
-            UncacheItemById( marker->m_Uuid );
+            m_itemIndex.Unbind( marker->m_Uuid );
             delete marker;
         }
         else
@@ -2185,8 +2218,19 @@ BOARD_ITEM* BOARD::ResolveItem( const KIID& aID, bool aAllowNullptrReturn ) cons
     if( aID == niluuid )
         return nullptr;
 
-    if( BOARD_ITEM* cached = GetCachedItemById( aID ) )
+    if( BOARD_ITEM* cached = m_itemIndex.Find( aID ) )
         return cached;
+
+    // Cache the item and return it.
+    // The item MUST match the requested UUID.
+    const auto cacheAndReturn =
+            [&]( BOARD_ITEM& aItem ) -> BOARD_ITEM*
+            {
+                wxASSERT_MSG( aItem.m_Uuid == aID,
+                              wxT( "BOARD::ResolveItem() must only return an item that carries the requested UUID" ) );
+                CacheItemById( aItem );
+                return &aItem;
+            };
 
     // Linear scan fallback for items not in the cache.  Any hit is cached so
     // subsequent lookups for the same item are O(1).
@@ -2194,36 +2238,36 @@ BOARD_ITEM* BOARD::ResolveItem( const KIID& aID, bool aAllowNullptrReturn ) cons
     for( PCB_GROUP* group : m_groups )
     {
         if( group->m_Uuid == aID )
-            return CacheAndReturnItemById( aID, group );
+            return cacheAndReturn( *group );
     }
 
     for( PCB_CONSTRAINT* constraint : m_constraints )
     {
         if( constraint->m_Uuid == aID )
-            return CacheAndReturnItemById( aID, constraint );
+            return cacheAndReturn( *constraint );
     }
 
     for( PCB_GENERATOR* generator : m_generators )
     {
         if( generator->m_Uuid == aID )
-            return CacheAndReturnItemById( aID, generator );
+            return cacheAndReturn( *generator );
     }
 
     for( PCB_TRACK* track : Tracks() )
     {
         if( track->m_Uuid == aID )
-            return CacheAndReturnItemById( aID, track );
+            return cacheAndReturn( *track );
     }
 
     for( FOOTPRINT* footprint : Footprints() )
     {
         if( footprint->m_Uuid == aID )
-            return CacheAndReturnItemById( aID, footprint );
+            return cacheAndReturn( *footprint );
 
         for( PAD* pad : footprint->Pads() )
         {
             if( pad->m_Uuid == aID )
-                return CacheAndReturnItemById( aID, pad );
+                return cacheAndReturn( *pad );
         }
 
         for( PCB_FIELD* field : footprint->GetFields() )
@@ -2231,74 +2275,80 @@ BOARD_ITEM* BOARD::ResolveItem( const KIID& aID, bool aAllowNullptrReturn ) cons
             wxCHECK2( field, continue );
 
             if( field && field->m_Uuid == aID )
-                return CacheAndReturnItemById( aID, field );
+                return cacheAndReturn( *field );
         }
 
         for( BOARD_ITEM* drawing : footprint->GraphicalItems() )
         {
             if( PCB_TABLECELL* cell = findTableCell( drawing, aID ) )
-                return CacheAndReturnItemById( aID, cell );
+                return cacheAndReturn( *cell );
 
             if( drawing->m_Uuid == aID )
-                return CacheAndReturnItemById( aID, drawing );
+                return cacheAndReturn( *drawing );
         }
 
         for( BOARD_ITEM* zone : footprint->Zones() )
         {
             if( zone->m_Uuid == aID )
-                return CacheAndReturnItemById( aID, zone );
+                return cacheAndReturn( *zone );
         }
 
         for( PCB_GROUP* group : footprint->Groups() )
         {
             if( group->m_Uuid == aID )
-                return CacheAndReturnItemById( aID, group );
+                return cacheAndReturn( *group );
         }
 
         for( PCB_CONSTRAINT* constraint : footprint->Constraints() )
         {
             if( constraint->m_Uuid == aID )
-                return CacheAndReturnItemById( aID, constraint );
+                return cacheAndReturn( *constraint );
         }
 
         for( PCB_POINT* point : footprint->Points() )
         {
             if( point->m_Uuid == aID )
-                return CacheAndReturnItemById( aID, point );
+                return cacheAndReturn( *point );
+        }
+
+        for( PCB_3D_BODY* body : footprint->Bodies() )
+        {
+            if( body->m_Uuid == aID )
+                return cacheAndReturn( *body );
         }
     }
 
     for( ZONE* zone : Zones() )
     {
         if( zone->m_Uuid == aID )
-            return CacheAndReturnItemById( aID, zone );
+            return cacheAndReturn( *zone );
     }
 
     for( BOARD_ITEM* drawing : Drawings() )
     {
         if( PCB_TABLECELL* cell = findTableCell( drawing, aID ) )
-            return CacheAndReturnItemById( aID, cell );
+            return cacheAndReturn( *cell );
 
         if( drawing->m_Uuid == aID )
-            return CacheAndReturnItemById( aID, drawing );
+            return cacheAndReturn( *drawing );
     }
 
     for( PCB_MARKER* marker : m_markers )
     {
         if( marker->m_Uuid == aID )
-            return CacheAndReturnItemById( aID, marker );
+            return cacheAndReturn( *marker );
     }
 
     for( PCB_POINT* point : m_points )
     {
         if( point->m_Uuid == aID )
-            return CacheAndReturnItemById( aID, point );
+            return cacheAndReturn( *point );
     }
 
     for( NETINFO_ITEM* netInfo : m_NetInfo )
     {
         if( netInfo->m_Uuid == aID )
-            return CacheAndReturnItemById( aID, netInfo );
+            return cacheAndReturn( *netInfo );
     }
 
     if( m_Uuid == aID )
@@ -2311,191 +2361,6 @@ BOARD_ITEM* BOARD::ResolveItem( const KIID& aID, bool aAllowNullptrReturn ) cons
     return DELETED_BOARD_ITEM::GetInstance();
 }
 
-
-BOARD_ITEM* BOARD::GetCachedItemById( const KIID& aId ) const
-{
-    auto it = m_itemByIdCache.find( aId );
-
-    if( it == m_itemByIdCache.end() )
-        return nullptr;
-
-    BOARD_ITEM* item = it->second;
-
-    if( item && item->m_Uuid == aId )
-        return item;
-
-    UncacheItemById( aId );
-    return nullptr;
-}
-
-
-void BOARD::CacheItemById( BOARD_ITEM* aItem ) const
-{
-    if( IsFootprintHolder() )
-        return;
-
-    // Hand the item to this board. A stale owner cannot evict it.
-    if( aItem->m_boardCacheOwner && aItem->m_boardCacheOwner != this )
-        aItem->m_boardCacheOwner->UncacheItemByPtr( aItem );
-
-    // Called once per item on load, so probe and insert in one lookup per map and pay for the
-    // aliasing fixups only when a key was already taken
-    auto [idIt, idInserted] = m_itemByIdCache.try_emplace( aItem->m_Uuid, aItem );
-    auto [itemIt, itemInserted] = m_cachedIdByItem.try_emplace( aItem, aItem->m_Uuid );
-
-    if( !itemInserted && itemIt->second != aItem->m_Uuid )
-    {
-        // The item was indexed under an older UUID; drop that forward alias
-        auto prevIt = m_itemByIdCache.find( itemIt->second );
-
-        if( prevIt != m_itemByIdCache.end() && prevIt->second == aItem )
-            m_itemByIdCache.erase( prevIt );
-
-        itemIt->second = aItem->m_Uuid;
-    }
-
-    if( !idInserted && idIt->second != aItem )
-    {
-        // Another item already claims this UUID; evict it
-        if( auto prev = m_cachedIdByItem.find( idIt->second );
-            prev != m_cachedIdByItem.end() && prev->second == aItem->m_Uuid )
-        {
-            idIt->second->m_boardCacheOwner = nullptr;
-            m_cachedIdByItem.erase( prev );
-        }
-
-        idIt->second = aItem;
-    }
-
-    // Set owner last, see CacheAndReturnItemById()
-    aItem->m_boardCacheOwner = const_cast<BOARD*>( this );
-}
-
-
-void BOARD::UncacheItemById( const KIID& aId ) const
-{
-    auto it = m_itemByIdCache.find( aId );
-
-    if( it == m_itemByIdCache.end() )
-        return;
-
-    const BOARD_ITEM* item = it->second;
-
-    m_itemByIdCache.erase( it );
-
-    if( auto cached = m_cachedIdByItem.find( item );
-        cached != m_cachedIdByItem.end() && cached->second == aId )
-    {
-        item->m_boardCacheOwner = nullptr;
-        m_cachedIdByItem.erase( cached );
-    }
-}
-
-
-BOARD_ITEM* BOARD::CacheAndReturnItemById( const KIID& aId, BOARD_ITEM* aItem ) const
-{
-    if( IsFootprintHolder() )
-        return aItem;
-
-    // Hand the item to this board. A stale owner cannot evict it.
-    if( aItem->m_boardCacheOwner && aItem->m_boardCacheOwner != this )
-        aItem->m_boardCacheOwner->UncacheItemByPtr( aItem );
-
-    // catches a future alias between the cache key and the cached item's own UUID
-    wxASSERT_MSG( aItem && aItem->m_Uuid == aId,
-                  wxT( "BOARD identity cache key must be the item's own UUID" ) );
-
-    if( auto prev = m_cachedIdByItem.find( aItem );
-        prev != m_cachedIdByItem.end() && prev->second != aId )
-    {
-        auto prevIt = m_itemByIdCache.find( prev->second );
-
-        if( prevIt != m_itemByIdCache.end() && prevIt->second == aItem )
-            m_itemByIdCache.erase( prevIt );
-    }
-
-    if( auto existing = m_itemByIdCache.find( aId );
-        existing != m_itemByIdCache.end() && existing->second != aItem )
-    {
-        if( auto prev = m_cachedIdByItem.find( existing->second );
-            prev != m_cachedIdByItem.end() && prev->second == aId )
-        {
-            existing->second->m_boardCacheOwner = nullptr;
-            m_cachedIdByItem.erase( prev );
-        }
-    }
-
-    m_itemByIdCache.insert_or_assign( aId, aItem );
-    m_cachedIdByItem.insert_or_assign( aItem, aId );
-
-    // Set owner last, a half-done update then reads as not indexed
-    aItem->m_boardCacheOwner = const_cast<BOARD*>( this );
-
-    return aItem;
-}
-
-
-void BOARD::UncacheItemByPtr( const BOARD_ITEM* aItem )
-{
-    const bool owned = aItem->m_boardCacheOwner == this;
-
-    // Clear owner first, the item no longer points to this board
-    aItem->m_boardCacheOwner = nullptr;
-
-    if( auto cached = m_cachedIdByItem.find( aItem ); cached != m_cachedIdByItem.end() )
-    {
-        auto it = m_itemByIdCache.find( cached->second );
-
-        if( it != m_itemByIdCache.end() && it->second == aItem )
-            m_itemByIdCache.erase( it );
-
-        m_cachedIdByItem.erase( cached );
-        return;
-    }
-
-    // Every cached item is owned by this board: a detached copy is in no map, and scanning the
-    // whole cache for each of its children made the library parity check O(board items)
-    if( !owned )
-        return;
-
-    std::erase_if( m_itemByIdCache, [aItem]( const auto& entry ) { return entry.second == aItem; } );
-}
-
-
-void BOARD::ClearItemByIdCache()
-{
-    for( const auto& [item, id] : m_cachedIdByItem )
-        item->m_boardCacheOwner = nullptr;
-
-    m_itemByIdCache.clear();
-    m_cachedIdByItem.clear();
-}
-
-
-void BOARD::RebindItemUuid( BOARD_ITEM* aItem, const KIID& aNewId )
-{
-    wxCHECK_RET( aItem, "BOARD::RebindItemUuid() requires a valid item" );
-
-    if( IsFootprintHolder() )
-        return;
-
-    if( aItem->m_Uuid == aNewId )
-    {
-        CacheAndReturnItemById( aNewId, aItem );
-        return;
-    }
-
-    if( BOARD_ITEM* existing = GetCachedItemById( aNewId ); existing && existing != aItem )
-    {
-        wxFAIL_MSG( wxString::Format( "BOARD::RebindItemUuid() duplicate target UUID: %s",
-                                      aNewId.AsString() ) );
-        return;
-    }
-
-    UncacheItemByPtr( aItem );
-    aItem->SetUuidDirect( aNewId );
-    CacheAndReturnItemById( aNewId, aItem );
-}
 
 
 int BOARD::RepairDuplicateItemUuids( std::vector<std::pair<BOARD_ITEM*, KIID>>* aReplaced, bool aDryRun )
@@ -2518,7 +2383,7 @@ int BOARD::RepairDuplicateItemUuids( std::vector<std::pair<BOARD_ITEM*, KIID>>* 
                     if( aDryRun )
                         return;
 
-                    RebindItemUuid( aItem, KIID() );
+                    RebindItemUuid( *aItem, KIID() );
                 }
 
                 ids.insert( aItem->m_Uuid );
@@ -2549,6 +2414,9 @@ int BOARD::RepairDuplicateItemUuids( std::vector<std::pair<BOARD_ITEM*, KIID>>* 
         for( BOARD_ITEM* item : footprint->GraphicalItems() )
             processItem( item );
 
+        for( PCB_3D_BODY* body : footprint->Bodies() )
+            processItem( body );
+
         for( ZONE* zone : footprint->Zones() )
             processItem( zone );
 
@@ -2575,51 +2443,6 @@ int BOARD::RepairDuplicateItemUuids( std::vector<std::pair<BOARD_ITEM*, KIID>>* 
     }
 
     return duplicates;
-}
-
-
-void BOARD::FillItemMap( std::map<KIID, EDA_ITEM*>& aMap )
-{
-    // the board itself
-    aMap[m_Uuid] = this;
-
-    for( PCB_TRACK* track : Tracks() )
-        aMap[track->m_Uuid] = track;
-
-    for( FOOTPRINT* footprint : Footprints() )
-    {
-        aMap[footprint->m_Uuid] = footprint;
-
-        for( PAD* pad : footprint->Pads() )
-            aMap[pad->m_Uuid] = pad;
-
-        aMap[footprint->Reference().m_Uuid] = &footprint->Reference();
-        aMap[footprint->Value().m_Uuid] = &footprint->Value();
-
-        for( BOARD_ITEM* drawing : footprint->GraphicalItems() )
-            aMap[drawing->m_Uuid] = drawing;
-    }
-
-    for( ZONE* zone : Zones() )
-        aMap[zone->m_Uuid] = zone;
-
-    for( BOARD_ITEM* drawing : Drawings() )
-        aMap[drawing->m_Uuid] = drawing;
-
-    for( PCB_MARKER* marker : m_markers )
-        aMap[marker->m_Uuid] = marker;
-
-    for( PCB_GROUP* group : m_groups )
-        aMap[group->m_Uuid] = group;
-
-    for( PCB_CONSTRAINT* constraint : m_constraints )
-        aMap[constraint->m_Uuid] = constraint;
-
-    for( PCB_POINT* point : m_points )
-        aMap[point->m_Uuid] = point;
-
-    for( PCB_GENERATOR* generator : m_generators )
-        aMap[generator->m_Uuid] = generator;
 }
 
 
@@ -2852,9 +2675,10 @@ BOX2I BOARD::ComputeBoundingBox( bool aBoardEdgesOnly, bool aPhysicalLayersOnly 
                 bbox.Merge( aZone->GetBoundingBox() );
         }
 
-        for( PCB_POINT* point : m_points )
+        if( !aPhysicalLayersOnly )
         {
-            bbox.Merge( point->GetBoundingBox() );
+            for( PCB_POINT* point : m_points )
+                bbox.Merge( point->GetBoundingBox() );
         }
     }
 
@@ -2949,6 +2773,7 @@ INSPECT_RESULT BOARD::Visit( INSPECTOR inspector, void* testData, const std::vec
         case PCB_TEXTBOX_T:
         case PCB_TABLE_T:
         case PCB_DRILL_CHART_T:
+        case PCB_STACKUP_TABLE_T:
         case PCB_DRILL_MAP_T:
         case PCB_TABLECELL_T:
         case PCB_DIM_ALIGNED_T:
@@ -3085,6 +2910,17 @@ NETINFO_ITEM* BOARD::FindNet( const wxString& aNetname ) const
 }
 
 
+NETINFO_ITEM* BOARD::FindOrAddNet( const wxString& aNetName, int aNetCode, ADD_MODE aMode, bool aSkipConnectivity )
+{
+    if( NETINFO_ITEM* existing = FindNet( aNetName ) )
+        return existing;
+
+    NETINFO_ITEM* net = new NETINFO_ITEM( this, aNetName, aNetCode );
+    Add( net, aMode, aSkipConnectivity );
+    return net;
+}
+
+
 int BOARD::MatchDpSuffix( const wxString& aNetName, wxString& aComplementNet )
 {
     wxString base;
@@ -3138,12 +2974,9 @@ PAD* BOARD::FindPadByUuid( const KIID& aUuid ) const
     if( aUuid == niluuid )
         return nullptr;
 
-    // Read-only probe: GetCachedItemById() would drop stale entries, this may run off the main thread
-    if( auto it = m_itemByIdCache.find( aUuid ); it != m_itemByIdCache.end() && it->second
-            && it->second->Type() == PCB_PAD_T && it->second->m_Uuid == aUuid )
-    {
-        return static_cast<PAD*>( it->second );
-    }
+    // Peek() drops no stale entries: this may run off the main thread
+    if( BOARD_ITEM* item = m_itemIndex.Peek( aUuid ); item && item->Type() == PCB_PAD_T )
+        return static_cast<PAD*>( item );
 
     for( FOOTPRINT* footprint : m_footprints )
     {
@@ -3246,7 +3079,9 @@ void BOARD::AddVariant( const wxString& aVariantName )
     if( aVariantName.IsEmpty()
         || aVariantName.CmpNoCase( GetDefaultVariantName() ) == 0
         || HasVariant( aVariantName ) )
+    {
         return;
+    }
 
     m_variantNames.push_back( aVariantName );
 }
@@ -3499,16 +3334,51 @@ void BOARD::SynchronizeNetsAndNetClasses( bool aResetTrackAndViaSizes )
             bds.SetCustomDiffPairViaGap( bds.GetCustomDiffPairGap() );
     }
 
+    NET_LISTENER_VIEW view;
+    view.nets.reserve( m_NetInfo.GetNetCount() );
+
+    for( NETINFO_ITEM* net : m_NetInfo )
+    {
+        wxString netclasses;
+
+        if( const NETCLASS* netclass = net->GetNetClass() )
+        {
+            for( const NETCLASS* constituent : netclass->GetConstituentNetclasses() )
+                netclasses << constituent->GetName() << '\n';
+        }
+
+        view.nets.emplace_back( net->GetNetCode(), net->GetNetname(), net->GetNetChain(), netclasses );
+    }
+
+    auto addNetclass = [&]( const NETCLASS& aNetclass )
+    {
+        view.netclasses.emplace_back( aNetclass.GetName(), aNetclass.GetPriority(), aNetclass.GetPcbColor(),
+                                      aNetclass.GetTuningProfile() );
+    };
+
+    addNetclass( *defaultNetClass );
+
+    for( const auto& [name, netclass] : bds.m_NetSettings->GetNetclasses() )
+        addNetclass( *netclass );
+
+    view.netColors = bds.m_NetSettings->GetNetColorAssignments();
+
+    // Listeners rebuild every net, so spare them syncs that change nothing they show
+    if( view == m_notifiedNetView )
+        return;
+
+    m_notifiedNetView = std::move( view );
     InvokeListeners( &BOARD_LISTENER::OnBoardNetSettingsChanged, *this );
 }
 
 
 bool BOARD::SynchronizeComponentClasses( const std::unordered_set<wxString>& aNewSheetPaths ) const
 {
-    std::shared_ptr<COMPONENT_CLASS_SETTINGS> settings = GetProject()->GetProjectFile().ComponentClassSettings();
+    COMPONENT_CLASS_SETTINGS* settings = GetProject()->GetProjectFile().ComponentClassSettings().get();
 
-    return m_componentClassManager->SyncDynamicComponentClassAssignments(
-            settings->GetComponentClassAssignments(), settings->GetEnableSheetComponentClasses(), aNewSheetPaths );
+    return m_componentClassManager->SyncDynamicComponentClassAssignments( settings->GetComponentClassAssignments(),
+                                                                          settings->GetEnableSheetComponentClasses(),
+                                                                          aNewSheetPaths );
 }
 
 
@@ -3876,7 +3746,24 @@ bool BOARD::GetBoardPolygonOutlines( SHAPE_POLY_SET& aOutlines, bool aInferOutli
     }
 
     // Make polygon strictly simple to avoid issues (especially in 3D viewer)
-    aOutlines.Simplify();
+    if( aOutlines.ArcCount() > 0 && aOutlines.OutlineCount() > 1 )
+    {
+        // Boolean ops keep arcs only within a single outline, so simplify each island alone
+        SHAPE_POLY_SET simplified;
+
+        for( int ii = 0; ii < aOutlines.OutlineCount(); ++ii )
+        {
+            SHAPE_POLY_SET island( aOutlines.Polygon( ii ) );
+            island.Simplify();
+            simplified.Append( island );
+        }
+
+        aOutlines = std::move( simplified );
+    }
+    else
+    {
+        aOutlines.Simplify();
+    }
 
     return success;
 }
@@ -4132,14 +4019,17 @@ void BOARD::ResetNetHighLight()
 
 void BOARD::SetHighLightNet( int aNetCode, bool aMulti )
 {
-    bool already = m_highLight.m_netCodes.count( aNetCode );
+    std::set<int>& codes = m_highLight.m_netCodes;
 
-    if( !already )
+    // A single net replaces a multi-net highlight even when it is one of its nets
+    const bool unchanged = aMulti ? codes.contains( aNetCode ) : codes.size() == 1 && codes.contains( aNetCode );
+
+    if( !unchanged )
     {
         if( !aMulti )
-            m_highLight.m_netCodes.clear();
+            codes.clear();
 
-        m_highLight.m_netCodes.insert( aNetCode );
+        codes.insert( aNetCode );
         InvokeListeners( &BOARD_LISTENER::OnBoardHighlightNetChanged, *this );
     }
 }
@@ -4322,7 +4212,8 @@ bool BOARD::cmp_drawings::operator()( const BOARD_ITEM* aFirst, const BOARD_ITEM
 
 
 void BOARD::ConvertBrdLayerToPolygonalContours( PCB_LAYER_ID aLayer, SHAPE_POLY_SET& aOutlines,
-                                                KIGFX::RENDER_SETTINGS* aRenderSettings ) const
+                                                KIGFX::RENDER_SETTINGS* aRenderSettings,
+                                                const std::function<bool( const BOARD_ITEM& )>& aFPItemFilter ) const
 {
     int maxError = GetDesignSettings().m_MaxError;
 
@@ -4332,7 +4223,9 @@ void BOARD::ConvertBrdLayerToPolygonalContours( PCB_LAYER_ID aLayer, SHAPE_POLY_
         if( !track->IsOnLayer( aLayer ) )
             continue;
 
-        track->TransformShapeToPolygon( aOutlines, aLayer, 0, maxError, ERROR_INSIDE );
+        int margin = IsSolderMaskLayer( aLayer ) ? track->GetSolderMaskExpansion() : 0;
+
+        track->TransformShapeToPolygon( aOutlines, aLayer, margin, maxError, ERROR_INSIDE );
     }
 
     // convert pads and other copper items in footprints
@@ -4342,7 +4235,8 @@ void BOARD::ConvertBrdLayerToPolygonalContours( PCB_LAYER_ID aLayer, SHAPE_POLY_
 
         footprint->TransformFPShapesToPolySet( aOutlines, aLayer, 0, maxError, ERROR_INSIDE, true, /* include text */
                                                true,                                               /* include shapes */
-                                               false /* include private items */ );
+                                               false, /* include private items */
+                                               aFPItemFilter );
 
         for( const ZONE* zone : footprint->Zones() )
         {
@@ -4400,6 +4294,7 @@ void BOARD::ConvertBrdLayerToPolygonalContours( PCB_LAYER_ID aLayer, SHAPE_POLY_
 
         case PCB_TABLE_T:
         case PCB_DRILL_CHART_T:
+        case PCB_STACKUP_TABLE_T:
         {
             const PCB_TABLE* table = static_cast<const PCB_TABLE*>( item );
             table->TransformGraphicItemsToPolySet( aOutlines, maxError, ERROR_INSIDE, aRenderSettings );
@@ -4644,13 +4539,14 @@ void BOARD::SaveToHistory( const wxString& aProjectPath, std::vector<HISTORY_FIL
         return;
     }
 
-    wxString boardPath = GetFileName();
-
-    if( boardPath.IsEmpty() )
+    if( GetFileName().IsEmpty() )
         return; // unsaved board
 
+    // A loaded board's name uses forward slashes, which never prefix a Windows project path
+    wxString boardPath = wxFileName( GetFileName() ).GetFullPath();
+
     // Derive relative path from project root.
-    if( !boardPath.StartsWith( projPath ) )
+    if( !boardPath.Left( projPath.length() ).IsSameAs( projPath, wxFileName::IsCaseSensitive() ) )
     {
         wxLogTrace( traceAutoSave, wxS( "[history] pcb saver skipping - board not under project: %s" ), boardPath );
         return; // not under project
@@ -4680,6 +4576,7 @@ void BOARD::SaveToHistory( const wxString& aProjectPath, std::vector<HISTORY_FIL
     }
     catch( const IO_ERROR& ioe )
     {
-        wxLogTrace( traceAutoSave, wxS( "[history] pcb saver serialize failed: %s" ), wxString::FromUTF8( ioe.What() ) );
+        wxLogTrace( traceAutoSave, wxS( "[history] pcb saver serialize failed: %s" ),
+                    wxString::FromUTF8( ioe.What() ) );
     }
 }

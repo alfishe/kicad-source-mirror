@@ -23,7 +23,7 @@ PANEL_SETUP_TRACKS_AND_VIAS_BASE::PANEL_SETUP_TRACKS_AND_VIAS_BASE( wxWindow* pa
 	wxStaticText* stTracksLabel;
 	stTracksLabel = new wxStaticText( this, wxID_ANY, _("Tracks"), wxDefaultPosition, wxDefaultSize, 0 );
 	stTracksLabel->Wrap( -1 );
-	bSizerTracks->Add( stTracksLabel, 0, wxALL, 5 );
+	bSizerTracks->Add( stTracksLabel, 0, wxBOTTOM, 5 );
 
 	m_trackWidthsGrid = new WX_GRID( this, wxID_ANY, wxDefaultPosition, wxDefaultSize, 0 );
 
@@ -51,25 +51,34 @@ PANEL_SETUP_TRACKS_AND_VIAS_BASE::PANEL_SETUP_TRACKS_AND_VIAS_BASE( wxWindow* pa
 
 	// Cell Defaults
 	m_trackWidthsGrid->SetDefaultCellAlignment( wxALIGN_LEFT, wxALIGN_CENTER );
-	bSizerTracks->Add( m_trackWidthsGrid, 1, wxEXPAND|wxRIGHT, 5 );
+	bSizerTracks->Add( m_trackWidthsGrid, 1, wxEXPAND, 5 );
 
 	wxBoxSizer* bSizer3;
 	bSizer3 = new wxBoxSizer( wxHORIZONTAL );
 
 	m_trackWidthsAddButton = new STD_BITMAP_BUTTON( this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxDefaultSize, wxBU_AUTODRAW|0 );
-	bSizer3->Add( m_trackWidthsAddButton, 0, wxBOTTOM|wxRIGHT, 5 );
+	m_trackWidthsAddButton->SetToolTip( _("Add a track width") );
+
+	bSizer3->Add( m_trackWidthsAddButton, 0, wxRIGHT, 5 );
 
 	m_trackWidthsSortButton = new STD_BITMAP_BUTTON( this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxDefaultSize, wxBU_AUTODRAW|0 );
+	m_trackWidthsSortButton->SetToolTip( _("Sort track widths by increasing width") );
+
 	bSizer3->Add( m_trackWidthsSortButton, 0, wxRIGHT|wxLEFT, 5 );
 
+
+	bSizer3->Add( 20, 0, 0, wxEXPAND, 5 );
+
 	m_trackWidthsRemoveButton = new STD_BITMAP_BUTTON( this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxDefaultSize, wxBU_AUTODRAW|0 );
-	bSizer3->Add( m_trackWidthsRemoveButton, 0, wxLEFT|wxRIGHT, 25 );
+	m_trackWidthsRemoveButton->SetToolTip( _("Delete the selected track widths") );
+
+	bSizer3->Add( m_trackWidthsRemoveButton, 0, wxLEFT|wxRIGHT, 5 );
 
 
 	bSizerTracks->Add( bSizer3, 0, wxEXPAND|wxTOP, 3 );
 
 
-	bMainSizer->Add( bSizerTracks, 1, wxEXPAND, 5 );
+	bMainSizer->Add( bSizerTracks, 1, wxALL|wxEXPAND, 5 );
 
 	wxBoxSizer* bSizerVias;
 	bSizerVias = new wxBoxSizer( wxVERTICAL );
@@ -77,7 +86,7 @@ PANEL_SETUP_TRACKS_AND_VIAS_BASE::PANEL_SETUP_TRACKS_AND_VIAS_BASE( wxWindow* pa
 	wxStaticText* stViasLabel;
 	stViasLabel = new wxStaticText( this, wxID_ANY, _("Vias"), wxDefaultPosition, wxDefaultSize, 0 );
 	stViasLabel->Wrap( -1 );
-	bSizerVias->Add( stViasLabel, 0, wxALL, 5 );
+	bSizerVias->Add( stViasLabel, 0, wxBOTTOM, 5 );
 
 	m_viaSizesGrid = new WX_GRID( this, wxID_ANY, wxDefaultPosition, wxDefaultSize, 0 );
 
@@ -107,28 +116,34 @@ PANEL_SETUP_TRACKS_AND_VIAS_BASE::PANEL_SETUP_TRACKS_AND_VIAS_BASE( wxWindow* pa
 
 	// Cell Defaults
 	m_viaSizesGrid->SetDefaultCellAlignment( wxALIGN_LEFT, wxALIGN_CENTER );
-	bSizerVias->Add( m_viaSizesGrid, 1, wxEXPAND|wxRIGHT, 5 );
+	bSizerVias->Add( m_viaSizesGrid, 1, wxEXPAND, 5 );
 
 	wxBoxSizer* bSizer4;
 	bSizer4 = new wxBoxSizer( wxHORIZONTAL );
 
 	m_viaSizesAddButton = new STD_BITMAP_BUTTON( this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxDefaultSize, wxBU_AUTODRAW|0 );
-	bSizer4->Add( m_viaSizesAddButton, 0, wxBOTTOM|wxRIGHT, 5 );
+	m_viaSizesAddButton->SetToolTip( _("Add a via size") );
+
+	bSizer4->Add( m_viaSizesAddButton, 0, wxRIGHT, 5 );
 
 	m_viaSizesSortButton = new STD_BITMAP_BUTTON( this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxDefaultSize, wxBU_AUTODRAW|0 );
+	m_viaSizesSortButton->SetToolTip( _("Sort via sizes by increasing diameter, then hole") );
+
 	bSizer4->Add( m_viaSizesSortButton, 0, wxRIGHT|wxLEFT, 5 );
 
 
 	bSizer4->Add( 20, 0, 0, wxEXPAND, 5 );
 
 	m_viaSizesRemoveButton = new STD_BITMAP_BUTTON( this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxDefaultSize, wxBU_AUTODRAW|0 );
+	m_viaSizesRemoveButton->SetToolTip( _("Delete the selected via sizes") );
+
 	bSizer4->Add( m_viaSizesRemoveButton, 0, wxLEFT|wxRIGHT, 5 );
 
 
 	bSizerVias->Add( bSizer4, 0, wxEXPAND|wxTOP, 3 );
 
 
-	bMainSizer->Add( bSizerVias, 2, wxEXPAND, 5 );
+	bMainSizer->Add( bSizerVias, 2, wxALL|wxEXPAND, 5 );
 
 	wxBoxSizer* bSizerDiffPairs;
 	bSizerDiffPairs = new wxBoxSizer( wxVERTICAL );
@@ -136,7 +151,7 @@ PANEL_SETUP_TRACKS_AND_VIAS_BASE::PANEL_SETUP_TRACKS_AND_VIAS_BASE( wxWindow* pa
 	wxStaticText* stDiffPairsLabel;
 	stDiffPairsLabel = new wxStaticText( this, wxID_ANY, _("Differential Pairs"), wxDefaultPosition, wxDefaultSize, 0 );
 	stDiffPairsLabel->Wrap( -1 );
-	bSizerDiffPairs->Add( stDiffPairsLabel, 0, wxALL, 5 );
+	bSizerDiffPairs->Add( stDiffPairsLabel, 0, wxBOTTOM, 5 );
 
 	m_diffPairsGrid = new WX_GRID( this, wxID_ANY, wxDefaultPosition, wxDefaultSize, 0 );
 
@@ -175,22 +190,28 @@ PANEL_SETUP_TRACKS_AND_VIAS_BASE::PANEL_SETUP_TRACKS_AND_VIAS_BASE( wxWindow* pa
 	bSizer5 = new wxBoxSizer( wxHORIZONTAL );
 
 	m_diffPairsAddButton = new STD_BITMAP_BUTTON( this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxDefaultSize, wxBU_AUTODRAW|0 );
-	bSizer5->Add( m_diffPairsAddButton, 0, wxBOTTOM|wxRIGHT, 5 );
+	m_diffPairsAddButton->SetToolTip( _("Add a differential pair dimension") );
+
+	bSizer5->Add( m_diffPairsAddButton, 0, wxRIGHT, 5 );
 
 	m_diffPairsSortButton = new STD_BITMAP_BUTTON( this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxDefaultSize, wxBU_AUTODRAW|0 );
+	m_diffPairsSortButton->SetToolTip( _("Sort differential pairs by increasing width, then gap") );
+
 	bSizer5->Add( m_diffPairsSortButton, 0, wxRIGHT|wxLEFT, 5 );
 
 
 	bSizer5->Add( 20, 0, 0, wxEXPAND, 5 );
 
 	m_diffPairsRemoveButton = new STD_BITMAP_BUTTON( this, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxDefaultSize, wxBU_AUTODRAW|0 );
+	m_diffPairsRemoveButton->SetToolTip( _("Delete the selected differential pair dimensions") );
+
 	bSizer5->Add( m_diffPairsRemoveButton, 0, wxLEFT|wxRIGHT, 5 );
 
 
 	bSizerDiffPairs->Add( bSizer5, 0, wxEXPAND|wxTOP, 3 );
 
 
-	bMainSizer->Add( bSizerDiffPairs, 3, wxEXPAND, 5 );
+	bMainSizer->Add( bSizerDiffPairs, 3, wxALL|wxEXPAND, 5 );
 
 
 	this->SetSizer( bMainSizer );

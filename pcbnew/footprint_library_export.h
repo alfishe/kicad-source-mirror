@@ -55,6 +55,7 @@ struct FOOTPRINT_EXPORT_RESULT
 {
     FOOTPRINT* m_Footprint = nullptr;
     bool       m_Saved = false;
+    bool       m_Released = false;  ///< refused: a released footprint of a team library
     wxString   m_Error;     ///< empty when saved or skipped (no library name)
 };
 
@@ -62,7 +63,8 @@ struct FOOTPRINT_EXPORT_RESULT
 /**
  * Export Footprints to Library without the dialogs: each board footprint with a library name is
  * saved into the library @a aNickname in library form (REF**, no group, zones relative to the
- * footprint), overwriting a footprint of that name.  Relinking the board is left to the caller.
+ * footprint), overwriting a footprint of that name unless it is a released one of a team library.
+ * Relinking the board is left to the caller.
  */
 std::vector<FOOTPRINT_EXPORT_RESULT> ExportFootprintsToLibrary( BOARD& aBoard, FOOTPRINT_LIBRARY_ADAPTER& aAdapter,
                                                                 const wxString& aNickname );

@@ -146,11 +146,7 @@ public:
     {
         return IsMandatory() ? (int) m_id : m_ordinal;
     }
-    void SetOrdinal( int aOrdinal, FIELD_T aType )
-    {
-        m_id = aType;
-        m_ordinal = aOrdinal;
-    }
+    void SetOrdinal( int aOrdinal, FIELD_T aType );
 
     /**
      * Get the field's name as displayed on the schematic or in the symbol fields table. This is
@@ -362,6 +358,12 @@ protected:
                                const wxString& aVariantName = wxEmptyString ) const;
 
 private:
+    /**
+     * Return true if the given text axis, after text mirroring and the parent transform, points
+     * against the direction it is drawn in.
+     */
+    bool isAxisFlipped( const VECTOR2I& aAxis ) const;
+
     FIELD_T  m_id;               ///< Field id, @see enum FIELD_T
     int      m_ordinal;          ///< Sort order for non-mandatory fields
     wxString m_name;

@@ -69,7 +69,7 @@ static void runLineEndingMatrixDrcTest( SETTINGS_MANAGER& aSettingsManager, std:
                 }
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
     bds.m_DRCEngine->ClearViolationHandler();
 
     if( (int) violations.size() == aExpectedViolationCount )
@@ -81,16 +81,18 @@ static void runLineEndingMatrixDrcTest( SETTINGS_MANAGER& aSettingsManager, std:
     UNITS_PROVIDER unitsProvider( pcbIUScale, EDA_UNITS::INCH );
 
     wxString                  report;
-    std::map<KIID, EDA_ITEM*> itemMap;
-    aBoard->FillItemMap( itemMap );
+    BOARD_RC_ITEM_RESOLVER    resolver( *aBoard );
 
     for( const DRC_ITEM& item : violations )
-        report += item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, itemMap );
+        report += item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, resolver );
 
     BOOST_ERROR( wxString::Format( "DRC line ending matrix: %s\n"
                                    "%d violations found (expected %d)\n"
                                    "%s",
-                                   aBoardName, (int) violations.size(), aExpectedViolationCount, report ) );
+                                   aBoardName,
+                                   (int) violations.size(),
+                                   aExpectedViolationCount,
+                                   report ) );
 }
 
 
@@ -125,7 +127,7 @@ BOOST_FIXTURE_TEST_CASE( DRCCopperGraphicsTest, DRC_COPPER_GRAPHICS_TEST_FIXTURE
                     violations.push_back( *aItem );
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
     const int expected_err_cnt = 4;  // "What" copper text shorting zone
                                      // Copper knockout text shorting two zones twice (but not
@@ -144,11 +146,10 @@ BOOST_FIXTURE_TEST_CASE( DRCCopperGraphicsTest, DRC_COPPER_GRAPHICS_TEST_FIXTURE
         UNITS_PROVIDER unitsProvider( pcbIUScale, EDA_UNITS::INCH );
 
         wxString report;
-        std::map<KIID, EDA_ITEM*> itemMap;
-        m_board->FillItemMap( itemMap );
+        BOARD_RC_ITEM_RESOLVER resolver( *m_board );
 
         for( const DRC_ITEM& item : violations )
-            report += item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, itemMap );
+            report += item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, resolver );
 
         BOOST_ERROR( wxString::Format( "DRC copper graphics: %s\n"
                                        "%d violations found (expected %d)\n"
@@ -175,9 +176,7 @@ BOOST_FIXTURE_TEST_CASE( DRCCopperGraphicLineEndingMatrix, DRC_COPPER_GRAPHICS_T
     };
 
     for( const MATRIX_CASE& testCase : cases )
-    {
         runLineEndingMatrixDrcTest( m_settingsManager, m_board, testCase.boardName, testCase.expectedViolations );
-    }
 }
 
 
@@ -191,24 +190,25 @@ BOOST_FIXTURE_TEST_CASE( DRCCopperGraphicLineEndingAgainstTrack, DRC_COPPER_GRAP
     m_board->Add( netA );
     m_board->Add( netB );
 
-    auto addPad = [&]( const VECTOR2I& aPos, NETINFO_ITEM* aNet )
-    {
-        FOOTPRINT* fp = new FOOTPRINT( m_board.get() );
-        fp->SetPosition( aPos );
-        m_board->Add( fp );
+    auto addPad =
+            [&]( const VECTOR2I& aPos, NETINFO_ITEM* aNet )
+            {
+                FOOTPRINT* fp = new FOOTPRINT( m_board.get() );
+                fp->SetPosition( aPos );
+                m_board->Add( fp );
 
-        PAD* pad = new PAD( fp );
-        pad->SetPadstackMode( PADSTACK::MODE::NORMAL );
-        pad->SetAttribute( PAD_ATTRIB::SMD );
-        pad->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::CIRCLE );
-        pad->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( pcbIUScale.mmToIU( 0.4 ), pcbIUScale.mmToIU( 0.4 ) ) );
-        pad->SetLayerSet( LSET( { F_Cu } ) );
-        pad->SetPosition( aPos );
-        pad->SetNet( aNet );
-        fp->Add( pad );
+                PAD* pad = new PAD( fp );
+                pad->SetPadstackMode( PADSTACK::MODE::NORMAL );
+                pad->SetAttribute( PAD_ATTRIB::SMD );
+                pad->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::CIRCLE );
+                pad->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( pcbIUScale.mmToIU( 0.4 ), pcbIUScale.mmToIU( 0.4 ) ) );
+                pad->SetLayerSet( LSET( { F_Cu } ) );
+                pad->SetPosition( aPos );
+                pad->SetNet( aNet );
+                fp->Add( pad );
 
-        return pad;
-    };
+                return pad;
+            };
 
     PCB_SHAPE* graphic = new PCB_SHAPE( m_board.get(), SHAPE_T::SEGMENT );
     graphic->SetLayer( F_Cu );
@@ -284,7 +284,7 @@ BOOST_FIXTURE_TEST_CASE( DRCCopperGraphicLineEndingAgainstTrack, DRC_COPPER_GRAP
                 }
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
     bds.m_DRCEngine->ClearViolationHandler();
 
     BOOST_REQUIRE( m_board->m_CopperItemRTreeCache );

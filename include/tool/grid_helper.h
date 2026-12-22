@@ -85,6 +85,7 @@ public:
         m_constructionGeomPreview.ClearSnapLine();
         m_snapManager.Clear();
         m_anchors.clear();
+        m_snapItem.reset();
         m_retainedAngleBranch.reset();
         m_stickySnapIds.clear();
         m_layoutReferencePreference = {};
@@ -155,10 +156,18 @@ public:
     void SetSnapLineOrigin( const VECTOR2I& aOrigin );
     void SetSnapLineEnd( const std::optional<VECTOR2I>& aEnd );
     void ClearSnapLine();
+
+    /**
+     * Snap to the nearest snap line through the snap line origin.
+     *
+     * @param aSnapRange is the distance at which a snap line captures the point.
+     * @param aReleaseRange is the distance at which the active snap line lets go of the point.
+     */
     std::optional<VECTOR2I> SnapToConstructionLines( const VECTOR2I& aPoint,
                                                      const VECTOR2I& aNearestGrid,
                                                      const VECTOR2D& aGrid,
-                                                     double aSnapRange ) const;
+                                                     double aSnapRange,
+                                                     double aReleaseRange ) const;
 
     void SetMask( int aMask ) { m_maskTypes = aMask; }
     void SetMaskFlag( int aFlag ) { m_maskTypes |= aFlag; }
@@ -169,17 +178,10 @@ public:
     /**
      * Restrict snapping to a set of angle branches emanating from an origin.
      *
-     * Passing an empty origin clears the restriction and any retained branch so the next resolve
-     * starts fresh.
+     * Passing an empty origin clears the restriction.  Any change of origin or step drops the
+     * retained branch so the next resolve starts fresh.
      */
-    void SetAngleRestriction( std::optional<VECTOR2I> aOrigin, double aStepDegrees )
-    {
-        m_angleOrigin = aOrigin;
-        m_angleStepDegrees = aStepDegrees;
-
-        if( !m_angleOrigin )
-            m_retainedAngleBranch.reset();
-    }
+    void SetAngleRestriction( std::optional<VECTOR2I> aOrigin, double aStepDegrees );
 
     void SetPointEditProfile( bool aEnabled ) { m_pointEditProfile = aEnabled; }
 
@@ -220,10 +222,15 @@ protected:
          *               unwanted anchors per the settings).
          * @param aPointTypes The point types that this anchor represents in geometric terms.
          * @param aItems The items to which the anchor belongs.
+         * @param aTargets The snap identities of the non-null items in \a aItems.
          */
-        ANCHOR( const VECTOR2I& aPos, int aFlags, int aPointTypes, std::vector<EDA_ITEM*> aItems ) :
-                pos( aPos ), flags( aFlags ), pointTypes( aPointTypes ),
-                items( std::move( aItems ) )
+        ANCHOR( const VECTOR2I& aPos, int aFlags, int aPointTypes, std::vector<EDA_ITEM*> aItems,
+                std::vector<SNAP_TARGET_ID> aTargets ) :
+                pos( aPos ),
+                flags( aFlags ),
+                pointTypes( aPointTypes ),
+                items( std::move( aItems ) ),
+                targets( std::move( aTargets ) )
         {
         }
 
@@ -234,6 +241,10 @@ protected:
         /// Items that are associated with this anchor (can be more than one, e.g. for an
         /// intersection).
         std::vector<EDA_ITEM*> items;
+
+        /// Snap identities of #items, captured while they are alive.  A retained anchor can
+        /// outlive its items, so its identity must never be read back through #items.
+        std::vector<SNAP_TARGET_ID> targets;
 
         double Distance( const VECTOR2I& aP ) const
         {
@@ -252,11 +263,17 @@ protected:
         addAnchor( aPos, aFlags, std::vector<EDA_ITEM*>{ aItem }, aPointTypes );
     }
 
+    void addAnchor( const VECTOR2I& aPos, int aFlags, std::vector<EDA_ITEM*> aItems, int aPointTypes );
+
+    /**
+     * Add an anchor whose items may no longer be alive, so their snap identities are supplied
+     * by the caller rather than read from the items.
+     */
     void addAnchor( const VECTOR2I& aPos, int aFlags, std::vector<EDA_ITEM*> aItems,
-                    int aPointTypes )
+                    std::vector<SNAP_TARGET_ID> aTargets, int aPointTypes )
     {
         if( ( aFlags & m_maskTypes ) == aFlags )
-            m_anchors.emplace_back( ANCHOR( aPos, aFlags, aPointTypes, std::move( aItems ) ) );
+            m_anchors.emplace_back( ANCHOR( aPos, aFlags, aPointTypes, std::move( aItems ), std::move( aTargets ) ) );
     }
 
     void clearAnchors()
@@ -296,9 +313,12 @@ protected:
      * Emit the angle-restriction snap candidates (the two branches bracketing the cursor angle)
      * into the current frame. Shared by the derived helpers so the stringly-typed "angle" protocol
      * lives in one place.
+     *
+     * With \a aGrid set, each branch also gets the grid crossing nearest the cursor's projection
+     * onto it.
      */
     void emitAngleBranchCandidates( std::vector<SNAP_CANDIDATE>& aCandidates, const VECTOR2I& aOrigin,
-                                    double aSnapScale ) const;
+                                    double aSnapScale, std::optional<GRID_HELPER_GRIDS> aGrid ) const;
 
     /**
      * Emit the point editor's unchanged self-geometry and the independent grid axes.

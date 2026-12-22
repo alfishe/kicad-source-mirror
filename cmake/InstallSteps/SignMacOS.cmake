@@ -16,7 +16,7 @@ function( sign_kicad_bundle target signing_id use_secure_timestamp use_hardened_
     set( sign_list "${target}/Contents/Applications/eeschema.app/Contents/MacOS/eeschema"
             "${target}/Contents/Applications/eeschema.app"
             "${target}/Contents/Applications/gerbview.app/Contents/MacOS/gerbview"
-            "${target}/Contents/Applications/gerbview.app"  "${target}/Contents/Applications/pcbnew.app/Contents/MacOS/pcbnew" "${target}/Contents/Applications/pcbnew.app" "${target}/Contents/Applications/bitmap2component.app/Contents/MacOS/bitmap2component" "${target}/Contents/Applications/bitmap2component.app" "${target}/Contents/Applications/pcb_calculator.app/Contents/MacOS/pcb_calculator" "${target}/Contents/Applications/pcb_calculator.app" "${target}/Contents/Applications/pl_editor.app/Contents/MacOS/pl_editor" "${target}/Contents/Applications/pl_editor.app")
+            "${target}/Contents/Applications/gerbview.app"  "${target}/Contents/Applications/pcbnew.app/Contents/MacOS/pcbnew" "${target}/Contents/Applications/pcbnew.app" "${target}/Contents/Applications/pcb_calculator.app/Contents/MacOS/pcb_calculator" "${target}/Contents/Applications/pcb_calculator.app" "${target}/Contents/Applications/pl_editor.app/Contents/MacOS/pl_editor" "${target}/Contents/Applications/pl_editor.app")
 
     # add all the dylibs from contents/frameworks
     file( GLOB framework_dylibs "${target}/Contents/Frameworks/*.dylib" )
@@ -29,11 +29,9 @@ function( sign_kicad_bundle target signing_id use_secure_timestamp use_hardened_
 
     # add all the files in Contents/MacOS/
     # But we've gotta sign kicad-cli before signing kicad, at least on x86_64
-    set( kicad_bins "${target}/Contents/MacOS/dxf2idf"
-            "${target}/Contents/MacOS/idf2vrml"
-            "${target}/Contents/MacOS/idfcyl"
-            "${target}/Contents/MacOS/idfrect"
-            "${target}/Contents/MacOS/kicad-cli"
+    file( GLOB mdw_backends "${target}/Contents/MacOS/kicad-mdw-*" )
+    set( kicad_bins "${target}/Contents/MacOS/kicad-cli"
+            ${mdw_backends}
             "${target}/Contents/MacOS/kicad")
 
     if( use_sentry )

@@ -214,28 +214,33 @@ void PCB_BASE_EDIT_FRAME::SetBoard( BOARD* aBoard, PROGRESS_REPORTER* aReporter 
         GetCanvas()->GetView()->InitPreview();
     }
 
-    PCB_BASE_FRAME::SetBoard( aBoard, aReporter );
-
-    GetCanvas()->GetGAL()->SetGridOrigin( VECTOR2D( aBoard->GetDesignSettings().GetGridOrigin() ) );
-
-    if( is_new_board )
     {
-        BOARD_DESIGN_SETTINGS& bds = aBoard->GetDesignSettings();
-        bds.m_DRCEngine            = std::make_shared<DRC_ENGINE>( aBoard, &bds );
-    }
+        // Tools hold the old board until the last reset, and DisplayBoard() yields to the event loop
+        TOOL_MANAGER::DISPATCH_BLOCKER dispatchBlocker( is_new_board ? m_toolManager : nullptr );
 
-    // update the tool manager with the new board and its view.
-    if( m_toolManager )
-    {
-        GetCanvas()->DisplayBoard( aBoard, aReporter );
+        PCB_BASE_FRAME::SetBoard( aBoard, aReporter );
 
-        GetCanvas()->UpdateColors();
-        m_toolManager->SetEnvironment( aBoard, GetCanvas()->GetView(),
-                                       GetCanvas()->GetViewControls(), config(), this );
+        GetCanvas()->GetGAL()->SetGridOrigin( VECTOR2D( aBoard->GetDesignSettings().GetGridOrigin() ) );
 
         if( is_new_board )
-            m_toolManager->ResetTools( TOOL_BASE::MODEL_RELOAD );
+        {
+            BOARD_DESIGN_SETTINGS& bds = aBoard->GetDesignSettings();
+            bds.m_DRCEngine = std::make_shared<DRC_ENGINE>( aBoard, &bds );
+        }
+
+        // update the tool manager with the new board and its view.
+        if( m_toolManager )
+        {
+            GetCanvas()->DisplayBoard( aBoard, aReporter );
+
+            GetCanvas()->UpdateColors();
+            m_toolManager->SetEnvironment( aBoard, GetCanvas()->GetView(), GetCanvas()->GetViewControls(), config(),
+                                           this );
+        }
     }
+
+    if( m_toolManager && is_new_board )
+        m_toolManager->ResetTools( TOOL_BASE::MODEL_RELOAD );
 }
 
 
@@ -299,10 +304,10 @@ void PCB_BASE_EDIT_FRAME::onDarkModeToggle( wxSysColourChangedEvent& aEvent )
     if( m_appearancePanel )
         m_appearancePanel->OnDarkModeToggle();
 
-    EDA_3D_VIEWER_FRAME* viewer = Get3DViewerFrame();
+    if( EDA_3D_VIEWER_FRAME* our3DViewer = GetOur3DViewerFrame() )
+        our3DViewer->OnDarkModeToggle();
 
-    if( viewer )
-        viewer->OnDarkModeToggle();
+    aEvent.Skip();
 }
 
 
@@ -393,7 +398,7 @@ void PCB_BASE_EDIT_FRAME::configureToolbars()
                 aToolbar->Bind( wxEVT_COMBOBOX,
                                 [this]( wxCommandEvent& aEvent )
                                     {
-                                        SetActiveLayer( ToLAYER_ID( m_SelLayerBox->GetLayerSelection() ) );
+                                        SetActiveLayer( m_SelLayerBox->GetLayerIDSelection() );
 
                                         if( GetDisplayOptions().m_ContrastModeDisplay != HIGH_CONTRAST_MODE::NORMAL )
                                             GetCanvas()->Refresh();

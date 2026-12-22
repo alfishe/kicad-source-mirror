@@ -148,7 +148,9 @@ bool DIALOG_SYMBOL_REMAP::backupProject( SYMBOL_REMAPPER& aRemapper, REPORTER& a
     dlg.SetYesNoLabels( KICAD_MESSAGE_DIALOG::ButtonLabel( _( "Continue with Rescue" ) ),
                         KICAD_MESSAGE_DIALOG::ButtonLabel( _( "Abort Rescue" ) ) );
 
-    return dlg.ShowModal() != wxID_NO;
+    dlg.SetEscapeId( wxID_NO );
+
+    return dlg.ShowModal() == wxID_YES;
 }
 
 

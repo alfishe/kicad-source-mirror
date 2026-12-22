@@ -94,8 +94,7 @@ void testEnums( bool aPartiallyMapped = false, std::optional<KiCadEnum> aNullMap
                 {
                     result = ToProtoEnum<KiCadEnum, ProtoEnum>( value );
 
-                    // Release builds (wxDEBUG_LEVEL=0) do not assert: an unmapped value comes back as
-                    // the zero ("unknown") value instead
+                    // wx builds with asserts compiled out return unknown instead of throwing
                     unmapped = result == static_cast<ProtoEnum>( 0 ) && !( aNullMapping && *aNullMapping == value );
                 }
                 catch( KI_TEST::WX_ASSERT_ERROR )

@@ -81,13 +81,17 @@ private:
     ITEM_DESCRIPTOR makeDescriptor( const BOARD_ITEM* aItem ) const;
 
     /// Construct a child-level diff for nested items inside a footprint pair.
-    std::vector<ITEM_CHANGE> diffFootprintChildren( const FOOTPRINT* aBefore, const FOOTPRINT* aAfter ) const;
+    std::vector<ITEM_CHANGE> diffFootprintChildren( const FOOTPRINT* aBefore, const FOOTPRINT* aAfter,
+                                                    PROGRESS_SPAN& aSpan ) const;
 
     /// Stable, deterministic sort of ITEM_CHANGEs (by id, then typeName, then kind).
     static void sortChanges( std::vector<ITEM_CHANGE>& aChanges );
 
     /// Convert the dynamic class string for an item into the type name used in diffs.
     static wxString itemTypeName( const BOARD_ITEM* aItem );
+
+    /// Translated type name shown to the user.
+    static wxString itemTypeLabel( const BOARD_ITEM* aItem );
 
     /// Extract a presentation label: footprint refdes, or routing net name for tracks/vias.
     static std::optional<wxString> itemRefdes( const BOARD_ITEM* aItem );

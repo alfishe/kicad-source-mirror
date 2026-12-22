@@ -22,8 +22,10 @@
 #include <board.h>
 #include <env_paths.h>
 #include <footprint.h>
+#include <footprint_edit_frame.h>
 #include <footprint_library_adapter.h>
 #include <ki_exception.h>
+#include <lib_id.h>
 #include <libraries/library_manager.h>
 #include <libraries/library_table_edit.h>
 #include <pcb_io/pcb_io_mgr.h>
@@ -34,6 +36,7 @@
 #include <zone.h>
 
 #include <wx/filename.h>
+#include <wx/intl.h>
 
 #include <memory>
 
@@ -58,10 +61,10 @@ wxString FootprintLibraryNickname( const wxString& aLibPath )
     if( FootprintLibraryType( aLibPath ) == PCB_IO_MGR::ShowType( PCB_IO_MGR::KICAD_SEXP )
         && fn.GetExt() != FILEEXT::KiCadFootprintLibPathExtension )
     {
-        return fn.GetFullName();
+        return LIB_ID::FixIllegalLibNicknameChars( fn.GetFullName() ).wx_str();
     }
 
-    return fn.GetName();
+    return LIB_ID::FixIllegalLibNicknameChars( fn.GetName() ).wx_str();
 }
 
 
@@ -115,7 +118,17 @@ std::vector<FOOTPRINT_EXPORT_RESULT> ExportFootprintsToLibrary( BOARD& aBoard, F
 
         try
         {
-            if( !footprint->GetFPID().GetLibItemName().empty() )    // Handle old boards.
+            LIB_ID destination( aNickname, footprint->GetFPID().GetLibItemName() );
+
+            // Exporting over a released library footprint would replace it without a Revise
+            if( aBoard.GetProject() && !destination.GetLibItemName().empty()
+                && FOOTPRINT_EDIT_FRAME::IsReleasedTeamPart( *aBoard.GetProject(), destination ) )
+            {
+                result.m_Released = true;
+                result.m_Error = wxString::Format( _( "Footprint '%s' is released in '%s' and was not replaced." ),
+                                                   destination.GetUniStringLibItemName(), aNickname );
+            }
+            else if( !footprint->GetFPID().GetLibItemName().empty() )    // Handle old boards.
             {
                 std::unique_ptr<FOOTPRINT> fpCopy(
                         static_cast<FOOTPRINT*>( footprint->Duplicate( IGNORE_PARENT_GROUP ) ) );

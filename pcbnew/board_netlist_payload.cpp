@@ -19,69 +19,14 @@
 
 #include <board_netlist_payload.h>
 
+#include <api/api_pcb_annotation.h>
 #include <board.h>
-#include <footprint.h>
-#include <netlist_reader/pcb_netlist.h>
-#include <pad.h>
-#include <pcb_field.h>
-#include <richio.h>
 
 
 std::string BoardBackAnnotationNetlist( BOARD* aBoard )
 {
-    NETLIST          netlist;
-    STRING_FORMATTER sf;
+    std::string netlist;
 
-    for( FOOTPRINT* footprint : aBoard->Footprints() )
-    {
-        if( footprint->GetAttributes() & FP_BOARD_ONLY )
-            continue; // Don't add board-only footprints to the netlist
-
-        COMPONENT* component = new COMPONENT( footprint->GetFPID(), footprint->GetReference(),
-                                              footprint->GetValue(), footprint->GetPath(), {} );
-
-        for( PAD* pad : footprint->Pads() )
-        {
-            const wxString& netname = pad->GetShortNetname();
-
-            if( !netname.IsEmpty() )
-            {
-                component->AddNet( pad->GetNumber(), netname, pad->GetPinFunction(),
-                                   pad->GetPinType() );
-            }
-        }
-
-        nlohmann::ordered_map<wxString, wxString> fields;
-
-        for( PCB_FIELD* field : footprint->GetFields() )
-        {
-            wxCHECK2( field, continue );
-
-            fields[field->GetUntranslatedName()] = field->GetText();
-        }
-
-        component->SetFields( fields );
-
-        // Add DNP and exclusion properties
-        std::map<wxString, wxString> properties;
-
-        if( footprint->GetAttributes() & FP_DNP )
-            properties.emplace( "dnp", "" );
-
-        if( footprint->GetAttributes() & FP_EXCLUDE_FROM_BOM )
-            properties.emplace( "exclude_from_bom", "" );
-
-        if( footprint->GetAttributes() & FP_EXCLUDE_FROM_SIM )
-            properties.emplace( "exclude_from_sim", "" );
-
-        if( footprint->GetAttributes() & FP_EXCLUDE_FROM_POS_FILES )
-            properties.emplace( "exclude_from_pos_files", "" );
-
-        component->SetProperties( properties );
-
-        netlist.AddComponent( component );
-    }
-
-    netlist.Format( "pcb_netlist", &sf, 0, CTL_OMIT_FILTERS );
-    return sf.GetString();
+    GenerateBoardNetlist( *aBoard, netlist );
+    return netlist;
 }

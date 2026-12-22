@@ -19,10 +19,13 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <dialogs/dialog_export_older_version.h>
+#include <jobs/job_fp_downgrade.h>
 #include "footprint_editor_control.h"
 
 #include <memory>
 
+#include <name_validation.h>
 #include <advanced_config.h>
 #include <string_utils.h>
 #include <pgm_base.h>
@@ -54,15 +57,20 @@
 #include <dialogs/dialog_cleanup_graphics.h>
 #include <dialogs/dialog_footprint_checker.h>
 #include <dialogs/dialog_footprint_properties_fp_editor.h>
+#include <dialogs/dialog_footprint_users.h>
 #include <dialogs/dialog_lib_footprint_fields_table.h>
 #include <footprint_wizard_frame.h>
+#include <kicadopenapi_service.h>
 #include <kiway.h>
 #include <pcb_plotter.h>
 #include <project_pcb.h>
 #include <view/view_controls.h>
 #include <widgets/appearance_controls.h>
+#include <widgets/mdw_member_index.h>
 #include <dialogs/dialog_kicad_diff.h>
 #include <diff_merge/fp_lib_differ.h>
+#include <diff_merge/pcb_diff_canvas_context.h>
+#include <diff_merge/pcb_geometry_extractor.h>
 #include <libraries/library_manager.h>
 #include <wx/dirdlg.h>
 
@@ -140,6 +148,7 @@ bool FOOTPRINT_EDITOR_CONTROL::Init()
     ctxMenu.AddItem( ACTIONS::save,                   SELECTION_CONDITIONS::ShowAlways, 10 );
     ctxMenu.AddItem( ACTIONS::saveAs,                 libSelectedCondition || fpSelectedCondition, 10 );
     ctxMenu.AddItem( ACTIONS::revert,                 libSelectedCondition || libInferredCondition, 10 );
+    libraryTreeTool->AddTeamLibraryMenuItems( this, *m_menu, ctxMenu, libSelectedCondition );
 
     ctxMenu.AddSeparator( 10 );
     ctxMenu.AddItem( PCB_ACTIONS::cutFootprint,       fpSelectedCondition, 10 );
@@ -212,6 +221,9 @@ void FOOTPRINT_EDITOR_CONTROL::tryToSaveFootprintInLibrary( FOOTPRINT&    aFootp
             fpid.SetLibNickname( aTargetLib.GetLibNickname() );
             aFootprint.SetFPID( fpid );
 
+            // An empty new footprint is no edit to warn about, so the user's first real save warns instead
+            MDW_SILENT_SAVE silent;
+
             // Clear the modified flag only on a successful save, else the edits are silently
             // lost (issue #23850).
             if( m_frame->SaveFootprint( &aFootprint ) )
@@ -248,6 +260,9 @@ int FOOTPRINT_EDITOR_CONTROL::NewFootprint( const TOOL_EVENT& aEvent )
 
     canvas()->GetViewControls()->SetCrossHairCursorPosition( VECTOR2D( 0, 0 ), false );
     m_frame->AddFootprintToBoard( newFootprint );
+
+    // No file exists yet, so a baseline would read as a footprint changed on disk
+    m_frame->DiscardLoadBaseline();
 
     // Initialize data relative to nets and netclasses (for a new footprint the defaults are
     // used).  This is mandatory to handle and draw pads.
@@ -475,7 +490,8 @@ int FOOTPRINT_EDITOR_CONTROL::DuplicateFootprint( const TOOL_EVENT& aEvent )
 
 int FOOTPRINT_EDITOR_CONTROL::RenameFootprint( const TOOL_EVENT& aEvent )
 {
-    LIBRARY_EDITOR_CONTROL* libTool   = m_toolMgr->GetTool<LIBRARY_EDITOR_CONTROL>();
+    LIB_ITEM_NAME_VALIDATOR    charValidator;
+    LIBRARY_EDITOR_CONTROL*    libTool   = m_toolMgr->GetTool<LIBRARY_EDITOR_CONTROL>();
     FOOTPRINT_LIBRARY_ADAPTER* adapter = PROJECT_PCB::FootprintLibAdapter( &m_frame->Prj() );
 
     LIB_ID   fpID = m_frame->GetLibTree()->GetSelectedLibId();
@@ -494,7 +510,7 @@ int FOOTPRINT_EDITOR_CONTROL::RenameFootprint( const TOOL_EVENT& aEvent )
                             return adapter->FootprintExists( libraryName, aName );
                         } );
 
-                if( check == FOOTPRINT_RENAME_CHECK::EMPTY )
+                if( check == FOOTPRINT_RENAME_CHECK::EMPTY || check == FOOTPRINT_RENAME_CHECK::ILLEGAL )
                     return { FootprintRenameMessage( check, newName, libraryName ), false };
 
                 if( check == FOOTPRINT_RENAME_CHECK::EXISTS )
@@ -505,12 +521,17 @@ int FOOTPRINT_EDITOR_CONTROL::RenameFootprint( const TOOL_EVENT& aEvent )
                 }
 
                 return {};
-            } ) )
+            },
+            &charValidator ) )
     {
         return 0;   // canceled by user
     }
 
     if( newName == oldName )
+        return 0;
+
+    // Renaming changes a released footprint, and replacing one removes it
+    if( m_frame->RefuseReleasedChange( fpID ) || m_frame->RefuseReleasedChange( LIB_ID( libraryName, newName ) ) )
         return 0;
 
     FOOTPRINT* footprint = nullptr;
@@ -609,6 +630,60 @@ int FOOTPRINT_EDITOR_CONTROL::ImportFootprint( const TOOL_EVENT& aEvent )
 
     m_toolMgr->RunAction( ACTIONS::zoomFitScreen );
     m_frame->OnModify();
+    return 0;
+}
+
+
+int FOOTPRINT_EDITOR_CONTROL::ExportForOlderVersion( const TOOL_EVENT& aEvent )
+{
+    if( KICAD_OPENAPI_SERVICE::NoModalUi() )
+    {
+        m_frame->ShowInfoBarError( _( "Exporting for an older version asks its questions in dialogs: not available "
+                                      "while working for an agent." ),
+                                   true );
+        return 0;
+    }
+
+    const wxString title = _( "Export for Older KiCad Version" );
+    wxString       libName = m_frame->GetTargetFPID().GetLibNickname();
+
+    LIBRARY_MANAGER&        manager = Pgm().GetLibraryManager();
+    std::optional<wxString> optUri = manager.GetFullURI( LIBRARY_TABLE_TYPE::FOOTPRINT, libName, true );
+
+    if( !optUri )
+    {
+        m_frame->ShowInfoBarError( _( "Select a library first." ), true );
+        return 0;
+    }
+
+    const wxString library = *optUri;
+
+    // The export reads the files on disk, which the editor has not written yet.
+    if( m_frame->IsContentModified()
+        && wxMessageBox( _( "A library editor has unsaved changes. The export uses the last saved "
+                            "library files. Continue?" ),
+                         title, wxYES_NO | wxICON_WARNING, m_frame )
+                   != wxYES )
+    {
+        return 0;
+    }
+
+    RunExportForOlderVersion( m_frame,
+                              [&]( const DOWNGRADE_EXPORT_PASS& aPass, DOWNGRADE_EXPORT_RESULT& aResult ) -> bool
+                              {
+                                  JOB_FP_DOWNGRADE job;
+                                  job.m_libraryPath = library;
+
+                                  if( !aPass.m_dryRun )
+                                  {
+                                      wxFileName out( aPass.m_folder, wxEmptyString );
+                                      out.AppendDir( wxFileName( library ).GetFullName() );
+                                      job.m_outputLibraryPath = out.GetPath();
+                                  }
+
+                                  return RunDowngradeJob( m_frame->Kiway(), KIWAY::FACE_PCB, job, aPass, aResult );
+                              } );
+
     return 0;
 }
 
@@ -757,7 +832,18 @@ int FOOTPRINT_EDITOR_CONTROL::CompareLibraryWithFile( const TOOL_EVENT& aEvent )
     KICAD_DIFF::FP_LIB_DIFFER  differ( beforeMap, afterMap, otherPath );
     KICAD_DIFF::DOCUMENT_DIFF  result = differ.Diff();
 
-    DIALOG_KICAD_DIFF dlgDiff( m_frame, currentPath, otherPath, result );
+    const KICAD_DIFF::DIFF_COLOR_THEME theme;
+
+    DIALOG_KICAD_DIFF dlgDiff( m_frame, currentPath, otherPath, result,
+                               KICAD_DIFF::ExtractFootprintGeometry( beforeMap, theme.reference ),
+                               KICAD_DIFF::ExtractFootprintGeometry( afterMap, theme.comparison ) );
+
+    dlgDiff.DrawChosenLibraryItem(
+            [&]( WIDGET_DIFF_CANVAS& aCanvas, const wxString& aName )
+            {
+                KICAD_DIFF::ShowFootprintPair( aCanvas, beforeMap, afterMap, aName );
+            } );
+
     dlgDiff.ShowModal();
 
     return 0;
@@ -959,6 +1045,13 @@ void FOOTPRINT_EDITOR_CONTROL::editFootprintPropertiesFromLibrary( const LIB_ID&
     if( !libraryFootprint )
         return;
 
+    // The canvas lock only covers the footprint on screen, not one picked in the tree
+    if( m_frame->RefuseReleasedChange( aLibId ) )
+    {
+        delete libraryFootprint;
+        return;
+    }
+
     // Create a temporary board to hold the footprint (required by the dialog)
     std::unique_ptr<BOARD> tempBoard( new BOARD() );
 
@@ -993,7 +1086,11 @@ void FOOTPRINT_EDITOR_CONTROL::editFootprintPropertiesFromLibrary( const LIB_ID&
 
     try
     {
-        adapter->SaveFootprint( libName, tempFootprint, true );
+        if( adapter->SaveFootprint( libName, tempFootprint, true ) == FOOTPRINT_LIBRARY_ADAPTER::SAVE_OK )
+        {
+            if( std::optional<LIBRARY_TABLE_ROW*> row = adapter->GetRow( libName ) )
+                MdwWarnLocalSave( m_frame, MDW_LIBRARY_TYPE::FOOTPRINT, **row );
+        }
 
         // Update the tree view
         wxDataViewItem treeItem = m_frame->GetLibTreeAdapter()->FindItem( oldFPID );
@@ -1008,13 +1105,6 @@ void FOOTPRINT_EDITOR_CONTROL::editFootprintPropertiesFromLibrary( const LIB_ID&
         delete tempFootprint;
         m_frame->ShowInfoBarError( ioe.What(), true );
     }
-}
-
-
-int FOOTPRINT_EDITOR_CONTROL::DefaultPadProperties( const TOOL_EVENT& aEvent )
-{
-    getEditFrame<FOOTPRINT_EDIT_FRAME>()->ShowPadPropertiesDialog( nullptr );
-    return 0;
 }
 
 
@@ -1040,6 +1130,20 @@ int FOOTPRINT_EDITOR_CONTROL::CheckFootprint( const TOOL_EVENT& aEvent )
         m_checkerDialog->Show( true );
     }
 
+    return 0;
+}
+
+
+int FOOTPRINT_EDITOR_CONTROL::ShowFootprintUsers( const TOOL_EVENT& aEvent )
+{
+    const FOOTPRINT* footprint = m_frame->GetBoard()->GetFirstFootprint();
+
+    if( !footprint )
+        return 0;
+
+    DIALOG_FOOTPRINT_USERS dlg( m_frame, m_frame->Kiway(), m_frame->GetLoadedFPID(), footprint->GetPinCount() );
+
+    dlg.ShowModal();
     return 0;
 }
 
@@ -1211,6 +1315,7 @@ void FOOTPRINT_EDITOR_CONTROL::setTransitions()
     Go( &FOOTPRINT_EDITOR_CONTROL::Save,                 ACTIONS::save.MakeEvent() );
     Go( &FOOTPRINT_EDITOR_CONTROL::SaveAs,               ACTIONS::saveAs.MakeEvent() );
     Go( &FOOTPRINT_EDITOR_CONTROL::Revert,               ACTIONS::revert.MakeEvent() );
+
     Go( &FOOTPRINT_EDITOR_CONTROL::DuplicateFootprint,   PCB_ACTIONS::duplicateFootprint.MakeEvent() );
     Go( &FOOTPRINT_EDITOR_CONTROL::RenameFootprint,      PCB_ACTIONS::renameFootprint.MakeEvent() );
     Go( &FOOTPRINT_EDITOR_CONTROL::DeleteFootprint,      PCB_ACTIONS::deleteFootprint.MakeEvent() );
@@ -1222,6 +1327,7 @@ void FOOTPRINT_EDITOR_CONTROL::setTransitions()
     Go( &FOOTPRINT_EDITOR_CONTROL::PasteFootprint,       PCB_ACTIONS::pasteFootprint.MakeEvent() );
 
     Go( &FOOTPRINT_EDITOR_CONTROL::ImportFootprint,      PCB_ACTIONS::importFootprint.MakeEvent() );
+    Go( &FOOTPRINT_EDITOR_CONTROL::ExportForOlderVersion, ACTIONS::exportForOlderVersion.MakeEvent() );
     Go( &FOOTPRINT_EDITOR_CONTROL::ExportFootprint,      PCB_ACTIONS::exportFootprint.MakeEvent() );
     Go( &FOOTPRINT_EDITOR_CONTROL::ExportFootprintAsSVG, PCB_ACTIONS::exportFootprintAsSVG.MakeEvent() );
     Go( &FOOTPRINT_EDITOR_CONTROL::CompareLibraryWithFile,
@@ -1237,6 +1343,7 @@ void FOOTPRINT_EDITOR_CONTROL::setTransitions()
     Go( &FOOTPRINT_EDITOR_CONTROL::CleanupGraphics,      PCB_ACTIONS::cleanupGraphics.MakeEvent() );
 
     Go( &FOOTPRINT_EDITOR_CONTROL::CheckFootprint,       PCB_ACTIONS::checkFootprint.MakeEvent() );
+    Go( &FOOTPRINT_EDITOR_CONTROL::ShowFootprintUsers,   PCB_ACTIONS::showFootprintUsers.MakeEvent() );
     Go( &FOOTPRINT_EDITOR_CONTROL::RepairFootprint,      PCB_ACTIONS::repairFootprint.MakeEvent() );
 
     Go( &FOOTPRINT_EDITOR_CONTROL::NextTab,              PCB_ACTIONS::nextFootprintTab.MakeEvent() );
@@ -1244,7 +1351,6 @@ void FOOTPRINT_EDITOR_CONTROL::setTransitions()
     Go( &FOOTPRINT_EDITOR_CONTROL::CloseTab,             PCB_ACTIONS::closeFootprintTab.MakeEvent() );
 
     Go( &FOOTPRINT_EDITOR_CONTROL::Properties,           PCB_ACTIONS::footprintProperties.MakeEvent() );
-    Go( &FOOTPRINT_EDITOR_CONTROL::DefaultPadProperties, PCB_ACTIONS::defaultPadProperties.MakeEvent() );
     Go( &FOOTPRINT_EDITOR_CONTROL::ToggleLayersManager,  PCB_ACTIONS::showLayersManager.MakeEvent() );
     Go( &FOOTPRINT_EDITOR_CONTROL::ToggleProperties,     ACTIONS::showProperties.MakeEvent() );
     // clang-format on

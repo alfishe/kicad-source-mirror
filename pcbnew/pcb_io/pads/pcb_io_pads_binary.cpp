@@ -232,6 +232,9 @@ void PCB_IO_PADS_BINARY::loadNets()
 
     std::shared_ptr<NET_SETTINGS> netSettings = m_loadBoard->GetDesignSettings().m_NetSettings;
 
+    // Without this flag BOARD::SetProject drops the imported net classes
+    m_loadBoard->m_LegacyNetclassesLoaded = true;
+
     for( const PADS_IO::BIN_NET_CLASS_DEF& nc : netClasses )
     {
         if( nc.name.empty() || nc.nets.empty() )
@@ -259,8 +262,12 @@ void PCB_IO_PADS_BINARY::loadNets()
 
         // Label assignments are rebuilt from schematic labels on every connectivity pass, so a
         // board-side membership has to be a pattern assignment to survive
-        for( const std::string& net : nc.nets )
-            netSettings->SetNetclassPatternAssignment( PADS_COMMON::ConvertInvertedNetName( net ), className );
+        for( const std::string& netname : nc.nets )
+        {
+            wxString kicadNetname = PADS_COMMON::ConvertInvertedNetName( netname );
+            wxString literalNetnamePattern = EscapeString( kicadNetname, CTX_REGEX );
+            netSettings->SetNetclassPatternAssignment( literalNetnamePattern, className );
+        }
     }
 
     // Each differential pair becomes one DiffPair_<name> net class.
@@ -296,10 +303,10 @@ void PCB_IO_PADS_BINARY::loadNets()
 
 void PCB_IO_PADS_BINARY::loadFootprints()
 {
-    const auto& decals = m_parser->GetPartDecals();
-    const auto& parts = m_parser->GetParts();
+    const std::map<std::string, PADS_IO::PART_DECAL>& decals = m_parser->GetPartDecals();
+    const std::vector<PADS_IO::PART>&                 parts = m_parser->GetParts();
 
-    for( const auto& padsPart : parts )
+    for( const PADS_IO::PART& padsPart : parts )
     {
         FOOTPRINT* footprint = new FOOTPRINT( m_loadBoard );
         footprint->SetReference( PADS_COMMON::ConvertText( padsPart.name ) );
@@ -310,14 +317,10 @@ void PCB_IO_PADS_BINARY::loadFootprints()
         footprint->SetPath( path );
 
         std::string decalName = padsPart.decal;
+        wxString    partName = PADS_COMMON::ConvertText( !decalName.empty() ?  decalName : padsPart.name );
 
         LIB_ID fpid;
-
-        if( !decalName.empty() )
-            fpid.SetLibItemName( PADS_COMMON::ConvertText( decalName ) );
-        else
-            fpid.SetLibItemName( PADS_COMMON::ConvertText( padsPart.name ) );
-
+        fpid.SetLibItemName( LIB_ID::FixIllegalLibItemChars( partName ) );
         footprint->SetFPID( fpid );
 
         // A part referencing a *PARTTYPE alias (often a manufacturer part number) shows that
@@ -340,7 +343,8 @@ void PCB_IO_PADS_BINARY::loadFootprints()
             if( m_reporter )
             {
                 m_reporter->Report( wxString::Format( _( "Part '%s': decal '%s' not found, no pads created" ),
-                                                      padsPart.name, decalName ),
+                                                      padsPart.name,
+                                                      decalName ),
                                     RPT_SEVERITY_WARNING );
             }
         }
@@ -459,8 +463,7 @@ void PCB_IO_PADS_BINARY::buildPad( FOOTPRINT* aFootprint, const PADS_IO::PART_DE
         }
 
         bool modernZeroDefaultSmd = m_parser->GetVersion() == 0x2024 && layerDef.drill == 0 && layerDef.sizeA <= 0;
-        bool legacyZeroDefaultSmd = m_parser->GetVersion() == 0x2022 && layerDef.drill == 0
-                                    && layerDef.sizeA <= 0;
+        bool legacyZeroDefaultSmd = m_parser->GetVersion() == 0x2022 && layerDef.drill == 0 && layerDef.sizeA <= 0;
         bool zeroDefaultSmd = modernZeroDefaultSmd || legacyZeroDefaultSmd;
         bool hasExplicitLayers = stack.size() > 1 && ( layerDef.drill > 0 || zeroDefaultSmd ) && !ambiguousLayers;
         LSET layerSet;
@@ -488,13 +491,24 @@ void PCB_IO_PADS_BINARY::buildPad( FOOTPRINT* aFootprint, const PADS_IO::PART_DE
                 if( stackLayer.sizeA <= 0 )
                     continue;
 
-                // RT/ST are plane thermal-relief spoke patterns and RA/SA are anti-pad
-                // clearances. Neither is pad copper, so they must not reach the shape below.
-                // KiCad derives the relief geometry from the zone, so an RT/ST row only says
-                // that this pad connects through spokes rather than solid copper.
+                // RT/ST are plane thermal-relief spoke patterns and RA/SA are anti-pad clearances. Neither
+                // is pad copper, so they must not reach the shape below.  KiCad derives the relief geometry
+                // from the zone, so an RT/ST row only says that this pad connects through spokes rather
+                // than solid copper.
                 if( PADS_IO::IsThermalReliefPadRow( stackLayer ) )
                 {
-                    pad->SetLocalZoneConnection( ZONE_CONNECTION::THERMAL );
+                    // Note that neither the Kicad GUI nor the PADS importer currently supports these being
+                    // different on different layers.
+
+                    pad->Padstack().ForEachUniqueLayer(
+                            [&]( PCB_LAYER_ID layer )
+                            {
+                                pad->Padstack().ZoneConnection( layer ) = ZONE_CONNECTION::THERMAL;
+                            } );
+
+                    // TODO: the ASCII PADS importer also handles the spoke width, thermal gap, and spoke
+                    // angle here....
+
                     continue;
                 }
 
@@ -1149,6 +1163,7 @@ void PCB_IO_PADS_BINARY::loadCopperShapes()
         ZONE* zone = new ZONE( m_loadBoard );
         zone->SetLayer( layer );
         zone->SetIsRuleArea( false );
+        m_converter->InheritZoneClearance( zone );
         zone->Outline()->AddOutline( outline );
         zone->SetBorderDisplayStyle( ZONE_BORDER_DISPLAY_STYLE::DIAGONAL_EDGE, ZONE::GetDefaultHatchPitch(), true );
 

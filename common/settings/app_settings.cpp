@@ -36,6 +36,43 @@
 #include <zoom_defines.h>
 
 
+namespace
+{
+
+/// Widths by column header, stored as a JSON object
+PARAM_LAMBDA<nlohmann::json>* columnWidthsParam( const std::string& aPath, std::map<wxString, int>& aWidths )
+{
+    return new PARAM_LAMBDA<nlohmann::json>( aPath,
+            [&aWidths]() -> nlohmann::json
+            {
+                nlohmann::json ret = nlohmann::json::object();
+
+                for( const auto& [name, width] : aWidths )
+                    ret[std::string( name.ToUTF8() )] = width;
+
+                return ret;
+            },
+            [&aWidths]( const nlohmann::json& aJson )
+            {
+                if( !aJson.is_object() )
+                    return;
+
+                aWidths.clear();
+
+                for( const auto& entry : aJson.items() )
+                {
+                    if( !entry.value().is_number_integer() )
+                        continue;
+
+                    aWidths[entry.key()] = entry.value().get<int>();
+                }
+            },
+            {} );
+}
+
+} // namespace
+
+
 APP_SETTINGS_BASE::APP_SETTINGS_BASE( const std::string& aFilename, int aSchemaVersion ) :
         JSON_SETTINGS( aFilename, SETTINGS_LOC::USER, aSchemaVersion ),
         m_CrossProbing(),
@@ -150,34 +187,15 @@ APP_SETTINGS_BASE::APP_SETTINGS_BASE( const std::string& aFilename, int aSchemaV
     m_params.emplace_back( new PARAM_LIST<wxString>( "lib_tree.columns",
             &m_LibTree.columns, {} ) );
 
-    m_params.emplace_back( new PARAM_LAMBDA<nlohmann::json>( "lib_tree.column_widths",
-            [&]() -> nlohmann::json
-            {
-                nlohmann::json ret = nlohmann::json::object();
+    m_params.emplace_back( new PARAM_LIST<wxString>( "lib_tree.offered_columns",
+            &m_LibTree.offered_columns, {} ) );
 
-                for( const std::pair<const wxString, int>& pair : m_LibTree.column_widths )
-                    ret[std::string( pair.first.ToUTF8() )] = pair.second;
-
-                return ret;
-            },
-            [&]( const nlohmann::json& aJson )
-            {
-                if( !aJson.is_object() )
-                    return;
-
-                m_LibTree.column_widths.clear();
-
-                for( const auto& entry : aJson.items() )
-                {
-                    if( !entry.value().is_number_integer() )
-                        continue;
-
-                    m_LibTree.column_widths[ entry.key() ] = entry.value().get<int>();
-                }
-            },
-            {} ) );
+    m_params.emplace_back( columnWidthsParam( "lib_tree.column_widths", m_LibTree.column_widths ) );
 
     // Let the save drop widths for columns that no longer exist
+    m_params.back()->SetClearUnknownKeys();
+
+    m_params.emplace_back( columnWidthsParam( "lib_tree.auto_widths", m_LibTree.auto_widths ) );
     m_params.back()->SetClearUnknownKeys();
 
     m_params.emplace_back(
@@ -299,6 +317,9 @@ APP_SETTINGS_BASE::APP_SETTINGS_BASE( const std::string& aFilename, int aSchemaV
 
     m_params.emplace_back( new PARAM<bool>( "appearance.custom_toolbars",
             &m_CustomToolbars, false ) );
+
+    m_params.emplace_back(
+            new PARAM_WXSTRING_MAP( "appearance.toolbar_group_selections", &m_ToolbarGroupSelections, {} ) );
 
     m_params.emplace_back( new PARAM_ENUM<ARC_DRAW_MODE>( "editing.arc_draw_mode",
             &m_ArcDrawMode, ARC_DRAW_MODE::CENTER_START_END, ARC_DRAW_MODE::CENTER_START_END,
@@ -571,11 +592,16 @@ void APP_SETTINGS_BASE::addParamsForWindow( WINDOW_SETTINGS* aWindow, const std:
     m_params.emplace_back( new PARAM<bool>( aJsonPath + ".grid.show",
             &aWindow->grid.show, true ) );
 
-    m_params.emplace_back( new PARAM<int>( aJsonPath + ".grid.style",
-            &aWindow->grid.style, 0 ) );
+    m_params.emplace_back( new PARAM<bool>( aJsonPath + ".grid.show_major",
+            &aWindow->grid.show_major, true ) );
 
-    m_params.emplace_back( new PARAM<int>( aJsonPath + ".grid.snap",
-            &aWindow->grid.snap, 0 ) );
+    m_params.emplace_back( new PARAM_ENUM<KIGFX::GRID_STYLE>( aJsonPath + ".grid.style",
+            &aWindow->grid.style, KIGFX::GRID_STYLE::DOTS, KIGFX::GRID_STYLE::DOTS,
+            KIGFX::GRID_STYLE::SMALL_CROSS ) );
+
+    m_params.emplace_back( new PARAM_ENUM<KIGFX::GRID_SNAPPING>( aJsonPath + ".grid.snap",
+            &aWindow->grid.snap, KIGFX::GRID_SNAPPING::ALWAYS, KIGFX::GRID_SNAPPING::ALWAYS,
+            KIGFX::GRID_SNAPPING::NEVER ) );
 
     m_params.emplace_back( new PARAM<bool>( aJsonPath + ".cursor.always_show_cursor",
             &aWindow->cursor.always_show_cursor, true ) );

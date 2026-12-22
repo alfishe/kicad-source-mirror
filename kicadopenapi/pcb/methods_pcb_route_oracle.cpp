@@ -388,11 +388,11 @@ std::vector<OBSTACLE> rasteriseObstacles( BOARD* aBoard, const std::vector<PCB_L
     reachBox.Inflate( ds.GetBiggestClearanceValue() + std::max( halfWidth, viaRadius ) + aProbe.viaDrill + 2 * aDiag
                       + pcbIUScale.mmToIU( 0.1 ) );
 
-    auto far = [&]( BOARD_ITEM* aItem ) { return !aItem->GetBoundingBox().Intersects( reachBox ); };
+    auto farSpot = [&]( BOARD_ITEM* aItem ) { return !aItem->GetBoundingBox().Intersects( reachBox ); };
 
     auto addCopper = [&]( BOARD_CONNECTED_ITEM* aItem )
     {
-        if( ( aItem->GetNetCode() == aSkipNet && aSkipNet > 0 ) || far( aItem ) )
+        if( ( aItem->GetNetCode() == aSkipNet && aSkipNet > 0 ) || farSpot( aItem ) )
             return;
 
         for( int l = 0; l < L; ++l )
@@ -439,7 +439,7 @@ std::vector<OBSTACLE> rasteriseObstacles( BOARD* aBoard, const std::vector<PCB_L
                 }
             }
 
-            if( pad->HasHole() && !far( pad ) )
+            if( pad->HasHole() && !farSpot( pad ) )
                 obstacles.push_back( { pad, UNDEFINED_LAYER, 0, 0 } );
         }
     }
@@ -451,7 +451,7 @@ std::vector<OBSTACLE> rasteriseObstacles( BOARD* aBoard, const std::vector<PCB_L
 
         addCopper( t );
 
-        if( t->Type() == PCB_VIA_T && !far( t ) )
+        if( t->Type() == PCB_VIA_T && !farSpot( t ) )
             obstacles.push_back( { t, UNDEFINED_LAYER, 0, 0 } );
     }
 
@@ -464,7 +464,7 @@ std::vector<OBSTACLE> rasteriseObstacles( BOARD* aBoard, const std::vector<PCB_L
     {
         if( zone->GetIsRuleArea() )
         {
-            if( far( zone ) )
+            if( farSpot( zone ) )
                 continue;
 
             for( int l = 0; l < L; ++l )
@@ -1211,7 +1211,7 @@ static KOPENAPI_RESULT oracleRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
 
                     {
                         const int reach = edgeClr + ( mid.via ? viaRadius : halfWidth );
-                        VECTOR2I  near = at;
+                        VECTOR2I  nearSpot = at;
                         SEG::ecoord best = VECTOR2I::ECOORD_MAX;
 
                         for( auto it = outline.CIterateSegmentsWithHoles(); it; ++it )
@@ -1219,11 +1219,11 @@ static KOPENAPI_RESULT oracleRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
                             if( ( *it ).SquaredDistance( at ) < best )
                             {
                                 best = ( *it ).SquaredDistance( at );
-                                near = ( *it ).NearestPoint( at );
+                                nearSpot = ( *it ).NearestPoint( at );
                             }
                         }
 
-                        room.push_back( { edgeDistance( outline, at ) - reach, "board edge", near - at, nullptr } );
+                        room.push_back( { edgeDistance( outline, at ) - reach, "board edge", nearSpot - at, nullptr } );
                     }
 
                     for( const OBSTACLE& o : obstacles )
@@ -1250,12 +1250,12 @@ static KOPENAPI_RESULT oracleRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
                             continue;
 
                         int      dist = 0;
-                        VECTOR2I near = at;
+                        VECTOR2I nearSpot = at;
 
                         if( ruleArea )
                         {
                             const SHAPE_POLY_SET area = static_cast<ZONE*>( o.item )->GetBoardOutline();
-                            dist = area.Contains( at ) ? 0 : (int) std::sqrt( (double) area.SquaredDistance( at, false, &near ) );
+                            dist = area.Contains( at ) ? 0 : (int) std::sqrt( (double) area.SquaredDistance( at, false, &nearSpot ) );
                         }
                         else if( hole )
                         {
@@ -1264,12 +1264,12 @@ static KOPENAPI_RESULT oracleRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
                             if( !h )
                                 continue;
 
-                            h->Collide( at, std::numeric_limits<int>::max() / 2, &dist, &near );
+                            h->Collide( at, std::numeric_limits<int>::max() / 2, &dist, &nearSpot );
                         }
                         else
                         {
                             const PCB_LAYER_ID layer = mid.via ? ( o.layer == UNDEFINED_LAYER ? layers[0] : o.layer ) : layers[l];
-                            o.item->GetEffectiveShape( layer )->Collide( at, std::numeric_limits<int>::max() / 2, &dist, &near );
+                            o.item->GetEffectiveShape( layer )->Collide( at, std::numeric_limits<int>::max() / 2, &dist, &nearSpot );
                         }
 
                         std::string name = itemName( o.item ) + ( hole ? " hole" : ruleArea ? " rule area" : "" ) + " ("
@@ -1278,7 +1278,7 @@ static KOPENAPI_RESULT oracleRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
                         if( bci && !ruleArea )
                             name += " " + str( UnescapeString( bci->GetNetname() ) );
 
-                        room.push_back( { dist - reach, name, near - at, o.item } );
+                        room.push_back( { dist - reach, name, nearSpot - at, o.item } );
                     }
 
                     std::sort( room.begin(), room.end(), []( const ROOM& x, const ROOM& y ) { return x.room < y.room; } );
@@ -2754,8 +2754,8 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                     PAD*        pad = static_cast<PAD*>( item );
                     const int   reach = std::max( pad->GetSize( PADSTACK::ALL_LAYERS ).x, pad->GetSize( PADSTACK::ALL_LAYERS ).y ) / 2
                                       + pcbIUScale.mmToIU( 1.0 );
-                    BOX2I       near = pad->GetBoundingBox();
-                    near.Inflate( reach + width + job.clearance * 2 );
+                    BOX2I       nearSpot = pad->GetBoundingBox();
+                    nearSpot.Inflate( reach + width + job.clearance * 2 );
 
                     for( int l = 0; l < L; ++l )
                     {
@@ -2768,7 +2768,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
 
                         auto wall = [&]( BOARD_CONNECTED_ITEM* aItem )
                         {
-                            if( aItem->GetNetCode() == job.net || !aItem->IsOnLayer( layer ) || !near.Intersects( aItem->GetBoundingBox() ) )
+                            if( aItem->GetNetCode() == job.net || !aItem->IsOnLayer( layer ) || !nearSpot.Intersects( aItem->GetBoundingBox() ) )
                                 return;
 
                             if( aItem->Type() == PCB_PAD_T && !static_cast<PAD*>( aItem )->FlashLayer( layer ) )
@@ -2779,7 +2779,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
 
                         for( FOOTPRINT* fp : board->Footprints() )
                         {
-                            if( !near.Intersects( fp->GetBoundingBox() ) )
+                            if( !nearSpot.Intersects( fp->GetBoundingBox() ) )
                                 continue;
 
                             for( PAD* other : fp->Pads() )
@@ -2794,7 +2794,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                             for( ZONE* zone : board->Zones() )
                             {
                                 if( zone->GetIsRuleArea() || zone->GetNetCode() == job.net || !zone->IsOnLayer( layer )
-                                    || !near.Intersects( zone->GetBoundingBox() ) || !zone->HasFilledPolysForLayer( layer ) )
+                                    || !nearSpot.Intersects( zone->GetBoundingBox() ) || !zone->HasFilledPolysForLayer( layer ) )
                                 {
                                     continue;
                                 }
@@ -3104,6 +3104,8 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
     const int    margin = std::max( 1, (int) ( pcbIUScale.mmToIU( aArgs.value( "margin_mm", 3.0 ) ) / grid.cell ) );
     const double workCap = aArgs.value( "max_work_m", 20000.0 ) * 1e6;
     double       work = 0;
+    bool         halted = false; // the job was asked to stop inside a net's search: the net keeps what it joined
+    uint32_t     asked = 0;
     int          searches = 0;   // searches started (per join, again when a path's vias come too near or past the bound)
 
     COST_QUEUE open;
@@ -3470,6 +3472,13 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
 
             for( int attempt = 0;; ++attempt )
             {
+                if( halted || KopenapiJobCancelled() )
+                {
+                    halted = true;
+                    reached = -1;
+                    break;
+                }
+
                 std::fill( g.begin(), g.end(), std::numeric_limits<float>::max() );
                 std::fill( prev.begin(), prev.end(), -1 );
 
@@ -3528,6 +3537,13 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 {
                     const auto [f, s] = open.pop();
                     work++;
+
+                    if( ( ++asked & 0x3FFFF ) == 0 && KopenapiJobCancelled() )
+                    {
+                        halted = true;
+                        endState = -1;
+                        break;
+                    }
 
                     if( endState >= 0 && f >= endCost )
                         break;
@@ -3641,6 +3657,9 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 }
 
                 reached = endState;
+
+                if( halted )
+                    break;
 
                 if( reached < 0 && limited )
                 {
@@ -4013,11 +4032,11 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             };
 
             std::vector<bool>   in( ends.size(), false );
-            std::vector<double> near( ends.size(), std::numeric_limits<double>::max() );
+            std::vector<double> nearSpot( ends.size(), std::numeric_limits<double>::max() );
             std::vector<size_t> nearOf( ends.size(), 0 );
 
             if( !ends.empty() )
-                near[0] = 0;
+                nearSpot[0] = 0;
 
             for( size_t n = 0; n < ends.size(); ++n )
             {
@@ -4025,7 +4044,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
 
                 for( size_t i = 0; i < ends.size(); ++i )
                 {
-                    if( !in[i] && ( u == SIZE_MAX || near[i] < near[u] ) )
+                    if( !in[i] && ( u == SIZE_MAX || nearSpot[i] < nearSpot[u] ) )
                         u = i;
                 }
 
@@ -4054,8 +4073,8 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 {
                     const double d = ( VECTOR2D( ends[i].at ) - VECTOR2D( ends[u].at ) ).EuclideanNorm();
 
-                    if( !in[i] && d < near[i] )
-                        near[i] = d, nearOf[i] = u;
+                    if( !in[i] && d < nearSpot[i] )
+                        nearSpot[i] = d, nearOf[i] = u;
                 }
             }
         }
@@ -4215,11 +4234,13 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         }
 
         // a net with no way within the limits in its window looks past it before it takes one over them
-        if( ( !route( job, 0.f ) || job.over ) && !job.wide && work <= workCap )
+        if( ( !route( job, 0.f ) || job.over ) && !job.wide && work <= workCap && !halted )
         {
             job.wide = true;
             route( job, 0.f );
         }
+
+        stopped = halted;
 
         claim( job, 1 );
         job.routedAt = ++step;
@@ -4358,6 +4379,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             const double workBefore = work;
             const int    searchesBefore = searches;
             route( job, present );
+            stopped = halted;
             const double netMs = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - netStarted ).count();
 
             if( netMs > slowestMs )
@@ -4947,8 +4969,8 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
     struct MEMBER
     {
         int      net = 0;
-        PAD*     near = nullptr;
-        PAD*     far = nullptr;
+        PAD*     nearSpot = nullptr;
+        PAD*     farSpot = nullptr;
         double   side = 0;    // across the way at its start
         double   sideFar = 0; // across the way at its end
         int      lane = 0;
@@ -5004,7 +5026,7 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
     // part's courtyard rule) and must fit beside its neighbours' lanes
     for( const MEMBER& m : members )
     {
-        for( const PAD* p : { m.near, m.far } )
+        for( const PAD* p : { m.nearSpot, m.farSpot } )
         {
             const KOPENAPI_RULE_TRACK rt = KopenapiRuleTrack( board, m.net, p->GetPosition(), layer );
             width = std::max( width, std::max( rt.min, rt.opt ) );
@@ -5053,8 +5075,8 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
         for( const MEMBER& m : members )
         {
             busNets.insert( m.net );
-            busParts.insert( m.near->GetParentFootprint() );
-            busParts.insert( m.far->GetParentFootprint() );
+            busParts.insert( m.nearSpot->GetParentFootprint() );
+            busParts.insert( m.farSpot->GetParentFootprint() );
         }
 
         board->BuildConnectivity();
@@ -5142,13 +5164,13 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
             for( const MEMBER& m : members )
             {
-                PAD* p = aNear ? m.near : m.far;
+                PAD* p = aNear ? m.nearSpot : m.farSpot;
                 c += VECTOR2D( p->GetPosition() ) / n;
-                other += VECTOR2D( ( aNear ? m.far : m.near )->GetPosition() ) / n;
+                other += VECTOR2D( ( aNear ? m.farSpot : m.nearSpot )->GetPosition() ) / n;
                 reach = std::max( reach, (double) std::max( p->GetBoundingBox().GetWidth(), p->GetBoundingBox().GetHeight() ) / 2 );
             }
 
-            aDir = outOf( aNear ? members[0].near : members[0].far, c, other );
+            aDir = outOf( aNear ? members[0].nearSpot : members[0].farSpot, c, other );
 
             // each pin's sideways way to its lane (pins and lanes paired in order across the bus): a fan-in at
             // 45 degrees needs as much room out of the pins, and a pitch more to pass its neighbours' pads
@@ -5156,7 +5178,7 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
             std::vector<double> across;
 
             for( const MEMBER& m : members )
-                across.push_back( ( VECTOR2D( ( aNear ? m.near : m.far )->GetPosition() ) - c ).Dot( side ) );
+                across.push_back( ( VECTOR2D( ( aNear ? m.nearSpot : m.farSpot )->GetPosition() ) - c ).Dot( side ) );
 
             std::sort( across.begin(), across.end() );
             double shift = 0;
@@ -5627,8 +5649,8 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
         for( MEMBER& m : members )
         {
-            m.side = ( VECTOR2D( m.near->GetPosition() ) - way.front() ).Dot( n0 );
-            m.sideFar = ( VECTOR2D( m.far->GetPosition() ) - way.back() ).Dot( n1 );
+            m.side = ( VECTOR2D( m.nearSpot->GetPosition() ) - way.front() ).Dot( n0 );
+            m.sideFar = ( VECTOR2D( m.farSpot->GetPosition() ) - way.back() ).Dot( n1 );
         }
 
         std::vector<int> byNear( n ), byFar( n );
@@ -5655,7 +5677,7 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
         // the route quality gate on each member's whole way (fan-in, lane, fan-in)
         for( const MEMBER& m : members )
         {
-            const VECTOR2D a( m.near->GetPosition() ), b( m.far->GetPosition() );
+            const VECTOR2D a( m.nearSpot->GetPosition() ), b( m.farSpot->GetPosition() );
             double         length = ( m.points.front() - a ).EuclideanNorm() + ( b - m.points.back() ).EuclideanNorm();
 
             for( size_t k = 1; k < m.points.size(); ++k )
@@ -5686,17 +5708,17 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
         for( int i : aIdx )
         {
-            cA += VECTOR2D( members[i].near->GetPosition() ) / (double) aIdx.size();
-            cB += VECTOR2D( members[i].far->GetPosition() ) / (double) aIdx.size();
+            cA += VECTOR2D( members[i].nearSpot->GetPosition() ) / (double) aIdx.size();
+            cB += VECTOR2D( members[i].farSpot->GetPosition() ) / (double) aIdx.size();
         }
 
-        const VECTOR2D outA = outOf( members[aIdx[0]].near, cA, cB ), outB = outOf( members[aIdx[0]].far, cB, cA );
+        const VECTOR2D outA = outOf( members[aIdx[0]].nearSpot, cA, cB ), outB = outOf( members[aIdx[0]].farSpot, cB, cA );
         const VECTOR2D nA( outA.y, -outA.x ), nB( -outB.y, outB.x );
 
         for( int i : aIdx )
         {
-            members[i].side = VECTOR2D( members[i].near->GetPosition() ).Dot( nA.Resize( 1.0 ) );
-            members[i].sideFar = VECTOR2D( members[i].far->GetPosition() ).Dot( nB.Resize( 1.0 ) );
+            members[i].side = VECTOR2D( members[i].nearSpot->GetPosition() ).Dot( nA.Resize( 1.0 ) );
+            members[i].sideFar = VECTOR2D( members[i].farSpot->GetPosition() ).Dot( nB.Resize( 1.0 ) );
         }
     };
 
@@ -5743,7 +5765,7 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
         std::map<std::pair<int, int>, std::vector<int>> groups;
 
         for( size_t i = 0; i < members.size(); ++i )
-            groups[{ KopenapiPadSide( members[i].near ), KopenapiPadSide( members[i].far ) }].push_back( (int) i );
+            groups[{ KopenapiPadSide( members[i].nearSpot ), KopenapiPadSide( members[i].farSpot ) }].push_back( (int) i );
 
         std::vector<std::vector<int>> bySize;
 
@@ -5996,7 +6018,7 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
             for( const MEMBER& m : aRiver.members )
             {
-                const PAD* p = nearEnd ? m.near : m.far;
+                const PAD* p = nearEnd ? m.nearSpot : m.farSpot;
                 const int  side = KopenapiPadSide( p );
                 const int  a = along( p, side );
                 auto       it = span.find( side );
@@ -6036,7 +6058,7 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
                 const bool walls = std::any_of( aRiver.members.begin(), aRiver.members.end(),
                                                 [&]( const MEMBER& m )
                                                 {
-                                                    const PAD* q = nearEnd ? m.near : m.far;
+                                                    const PAD* q = nearEnd ? m.nearSpot : m.farSpot;
                                                     return KopenapiPadSide( q ) == side
                                                            && std::abs( along( q, side ) - along( pad, side ) ) < via / 2 + clearance + width / 2;
                                                 } );
@@ -6228,7 +6250,7 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
                 for( const MEMBER& m : aRiver.members )
                 {
-                    const PAD* pad = nearEnd ? m.near : m.far;
+                    const PAD* pad = nearEnd ? m.nearSpot : m.farSpot;
                     box.Merge( pad->GetBoundingBox() );
                     centre += VECTOR2D( pad->GetPosition() ) / (double) aRiver.members.size();
                 }
@@ -6487,7 +6509,7 @@ static KOPENAPI_RESULT h_pcb_route_bus( KOPENAPI_CONTEXT& aCtx, const nlohmann::
                     length += t->GetLength();
             }
 
-            const double straight = ( VECTOR2D( m.far->GetPosition() ) - VECTOR2D( m.near->GetPosition() ) ).EuclideanNorm();
+            const double straight = ( VECTOR2D( m.farSpot->GetPosition() ) - VECTOR2D( m.nearSpot->GetPosition() ) ).EuclideanNorm();
 
             if( over.empty() && left.empty() && ( vias > 4 || length > maxDetour * straight + detourSlack ) )
             {

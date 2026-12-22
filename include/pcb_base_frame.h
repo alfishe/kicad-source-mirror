@@ -98,7 +98,7 @@ public:
     /**
      * @return a reference to the child 3D viewer frame, when exists, or NULL
      */
-    EDA_3D_VIEWER_FRAME* Get3DViewerFrame();
+    EDA_3D_VIEWER_FRAME* GetOur3DViewerFrame();
 
     /**
      * Update the 3D view, if the viewer is opened by this frame.
@@ -165,8 +165,7 @@ public:
      */
     virtual COLOR_SETTINGS* GetColorSettings( bool aForceRefresh = false ) const override
     {
-        wxFAIL_MSG( wxT( "Color settings requested for a PCB_BASE_FRAME that does not "
-                         "override!" ) );
+        wxFAIL_MSG( wxT( "Color settings requested for a PCB_BASE_FRAME that does not override!" ) );
         return nullptr;
     }
 
@@ -211,6 +210,12 @@ public:
                          "override!" ) );
     }
 
+    /// True while the edited content must stay as it is, such as a released part nobody is revising
+    virtual bool IsContentReadOnly() const { return false; }
+
+    /// Tell the user why an edit to read-only content was just undone
+    virtual void ShowReadOnlyRefusal() {}
+
     /**
      * Set the #m_pcb member in such as way as to ensure deleting any previous #BOARD.
      */
@@ -230,7 +235,7 @@ public:
 
     void FocusOnItem( EDA_ITEM* aItem, bool aAllowScroll = true ) override;
     void FocusOnItem( BOARD_ITEM* aItem, PCB_LAYER_ID aLayer = UNDEFINED_LAYER, bool aAllowScroll = true );
-    void FocusOnItems( std::vector<BOARD_ITEM*> aItems, PCB_LAYER_ID aLayer = UNDEFINED_LAYER,
+    void FocusOnItems( const std::vector<BOARD_ITEM*>& aItems, PCB_LAYER_ID aLayer = UNDEFINED_LAYER,
                        bool aAllowScroll = true );
 
     void HideSolderMask();
@@ -286,7 +291,7 @@ public:
     void PlaceFootprint( FOOTPRINT* aFootprint, bool aRecreateRatsnest = true,
                          std::optional<VECTOR2I> aPosition = std::nullopt );
 
-    void ShowPadPropertiesDialog( PAD* aPad );
+    void ShowPadPropertiesDialog( PAD& aPad );
 
     /**
      * Open a dialog to select a footprint.

@@ -373,7 +373,7 @@ static KOPENAPI_RESULT h_pcb_view_zoom( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
 void KopenapiRefresh3D( PCB_BASE_FRAME* aFrame )
 {
-    EDA_3D_VIEWER_FRAME* viewer = aFrame ? aFrame->Get3DViewerFrame() : nullptr;
+    EDA_3D_VIEWER_FRAME* viewer = aFrame ? aFrame->GetOur3DViewerFrame() : nullptr;
 
     if( !viewer )
         return;
@@ -423,7 +423,7 @@ static EDA_3D_VIEWER_FRAME* viewer3d( KOPENAPI_CONTEXT& aCtx, bool aOpen )
 
     // the board editor's viewer is its child window, not a KIWAY player
     if( !frame && board )
-        frame = board->Get3DViewerFrame();
+        frame = board->GetOur3DViewerFrame();
 
     if( !frame && aOpen && board )
         frame = board->CreateAndShow3D_Frame();
@@ -619,7 +619,7 @@ static void paint3d( EDA_3D_VIEWER_FRAME* aFrame )
 
 static const std::map<std::string, int>& view3dLayers()
 {
-    static const std::map<std::string, int> layers = {
+    static const std::map<std::string, int> fixed = {
         { "board", LAYER_3D_BOARD },                     { "copper_top", LAYER_3D_COPPER_TOP },
         { "copper_bottom", LAYER_3D_COPPER_BOTTOM },     { "plated_barrels", LAYER_3D_PLATED_BARRELS },
         { "silkscreen_top", LAYER_3D_SILKSCREEN_TOP },   { "silkscreen_bottom", LAYER_3D_SILKSCREEN_BOTTOM },
@@ -635,7 +635,28 @@ static const std::map<std::string, int>& view3dLayers()
         { "models_not_in_pos", LAYER_3D_MODELS_NOT_IN_POS }, { "models_dnp", LAYER_3D_MODELS_MARKED_DNP },
         { "bounding_boxes", LAYER_3D_BOUNDING_BOXES },   { "off_board_silk", LAYER_3D_OFF_BOARD_SILK },
         { "navigator", LAYER_3D_NAVIGATOR } };
+
+    static const std::map<std::string, int> layers = []()
+    {
+        std::map<std::string, int> all = fixed;
+
+        for( int i = LAYER_3D_COPPER_INNER_1; i <= LAYER_3D_COPPER_INNER_30; ++i )
+            all["copper_inner_" + std::to_string( i - LAYER_3D_COPPER_INNER_1 + 1 )] = i;
+
+        return all;
+    }();
     return layers;
+}
+
+
+/// @brief Whether the shown board has this layer (inner copper past its layer count does not exist)
+static bool view3dHasLayer( const BOARD_ADAPTER& aAdapter, int aLayer )
+{
+    if( aLayer < LAYER_3D_COPPER_INNER_1 || aLayer > LAYER_3D_COPPER_INNER_30 )
+        return true;
+
+    const BOARD* board = aAdapter.GetBoard();
+    return board && aLayer - LAYER_3D_COPPER_INNER_1 < board->GetCopperLayerCount() - 2;
 }
 
 
@@ -676,6 +697,9 @@ static KOPENAPI_RESULT h_view3d_layers( KOPENAPI_CONTEXT& aCtx, const nlohmann::
     {
         if( !view3dLayers().count( name ) || !visible.is_boolean() )
             return KOPENAPI_RESULT::Error( 400, "set: {layer: true|false}, layers: see the answer's 'layers'" );
+
+        if( !view3dHasLayer( frame->GetAdapter(), view3dLayers().at( name ) ) )
+            return KOPENAPI_RESULT::Error( 400, "set: the board has no " + name );
     }
 
     if( !material.empty() && !materials.count( material ) )
@@ -726,7 +750,10 @@ static KOPENAPI_RESULT h_view3d_layers( KOPENAPI_CONTEXT& aCtx, const nlohmann::
     nlohmann::json                  layers = nlohmann::json::object();
 
     for( const auto& [name, id] : view3dLayers() )
-        layers[name] = visibleLayers.test( id );
+    {
+        if( view3dHasLayer( frame->GetAdapter(), id ) )
+            layers[name] = visibleLayers.test( id );
+    }
 
     const std::map<int, COLOR4D> layerColors = frame->GetAdapter().GetLayerColors();
     nlohmann::json               colorsNow = nlohmann::json::object();
@@ -735,7 +762,7 @@ static KOPENAPI_RESULT h_view3d_layers( KOPENAPI_CONTEXT& aCtx, const nlohmann::
     {
         auto it = layerColors.find( id );
 
-        if( it == layerColors.end() )
+        if( it == layerColors.end() || !view3dHasLayer( frame->GetAdapter(), id ) )
             continue;
 
         const wxColour c = it->second.ToColour();
@@ -937,8 +964,10 @@ static const std::vector<VIEW3D_OPTION>& view3dOptions()
                  []( CFG& c ) -> int& { return c.m_Camera.moving_speed_multiplier; }, 1, 5 );
         number( "/camera/rotation_increment_deg", A::CAMERA, []( CFG& c ) { return c.m_Camera.rotation_increment; },
                 []( CFG& c, double v ) { c.m_Camera.rotation_increment = v; }, 0, 359, false );
-        choice( "/camera/projection", A::CAMERA, []( CFG& c ) { return c.m_Camera.projection_mode; },
-                []( CFG& c, int v ) { c.m_Camera.projection_mode = v; }, { "orthographic", "perspective" } );
+        number( "/layer_spacing", A::SCENE, []( CFG& c ) { return double( c.m_Render.board_layer_thickness_scale ); },
+                []( CFG& c, double v ) { c.m_Render.board_layer_thickness_scale = float( v ); }, 1, 100, false );
+        choice( "/camera/projection", A::CAMERA, []( CFG& c ) { return int( c.m_Viewer.projection_mode ); },
+                []( CFG& c, int v ) { c.m_Viewer.projection_mode = PROJECTION_TYPE( v ); }, { "orthographic", "perspective" } );
 
         flag( "/raytracing/shadows", A::RAYTRACE, []( CFG& c ) -> bool& { return c.m_Render.raytrace_shadows; } );
         flag( "/raytracing/back_floor", A::RAYTRACE, []( CFG& c ) -> bool& { return c.m_Render.raytrace_backfloor; } );
@@ -1043,7 +1072,7 @@ static std::string setView3dOptions( EDA_3D_VIEWER_FRAME* aFrame, EDA_3D_VIEWER_
             canvas->SetAnimationEnabled( aCfg.m_Camera.animation_enabled );
             canvas->SetMovingSpeedMultiplier( aCfg.m_Camera.moving_speed_multiplier );
 
-            if( canvas->GetProjectionMode() != aCfg.m_Camera.projection_mode )
+            if( canvas->GetProjectionMode() != aCfg.m_Viewer.projection_mode )
                 aFrame->GetCurrentCamera().ToggleProjection();
 
             if( EDA_3D_CONTROLLER* ctrl = aFrame->GetToolManager()->GetTool<EDA_3D_CONTROLLER>() )
@@ -2218,7 +2247,7 @@ KOPENAPI_REGISTER( "view3d_lead_clips",
                    true, h_view3d_lead_clips );
 
 KOPENAPI_REGISTER( "view3d_layers",
-                   "3D viewer appearance: visibility of board, copper, silkscreen, soldermask, paste, user and fab "
+                   "3D viewer appearance: visibility of board, copper (copper_inner_1.. too), silkscreen, soldermask, paste, user and fab "
                    "layers, footprint texts, model kinds, model bounding boxes and the navigator; set: {layer: "
                    "true|false} applies them like clicks in the viewer's Layers panel; also its colour swatches "
                    "(colors), the stackup / editor copper colour checkboxes, layer presets and the material mode "
@@ -2239,7 +2268,7 @@ KOPENAPI_REGISTER( "view3d_options",
                    "3D viewer preferences and menu options: engine (opengl / raytracing), grid, antialiasing "
                    "(takes effect when the viewer opens next: reopen_needed), placeholders for missing models, "
                    "through-hole lead clipping, rollover highlight, selection colour, copper thickness, zones, "
-                   "silkscreen clipping, plated copper, what is left out while moving, camera (animation, speed, "
+                   "silkscreen clipping, plated copper, layer_spacing (1 to 100: layers drawn apart), what is left out while moving, camera (animation, speed, "
                    "rotation increment, projection) and the raytracing settings (lights included); set: the "
                    "same shape, only what changes (e.g. {highlight_on_rollover: false, raytracing: {shadows: "
                    "false}}), checked first, all or nothing, applied as the viewer's Preferences / menus do. "

@@ -57,6 +57,7 @@
 #include <wx/filename.h>
 #include <wx/ffile.h>
 #include <wx/timer.h>
+#include <fmt/format.h>
 
 #include <algorithm>
 #include <chrono>

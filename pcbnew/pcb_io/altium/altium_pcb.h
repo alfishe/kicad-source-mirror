@@ -22,10 +22,12 @@
 #define ALTIUM_PCB_H
 
 #include <core/utf8.h>
+#include <geometry/shape_line_chain.h>
 #include <embedded_files.h>
 #include <functional>
 #include <layer_ids.h>
 #include <map>
+#include <set>
 #include <memory>
 #include <vector>
 #include <pcb_io/common/plugin_common_layer_mapping.h>
@@ -88,6 +90,7 @@ class BOARD;
 class BOARD_ITEM;
 class EDA_TEXT;
 class FP_SHAPE;
+class PAD;
 class PCB_SHAPE;
 class PCB_TEXTBOX;
 class FOOTPRINT;
@@ -95,6 +98,7 @@ class ZONE;
 class PCB_DIM_RADIAL;
 class PROGRESS_REPORTER;
 class NET_SETTINGS;
+struct STEP_SOLID;
 
 namespace CFB
 {
@@ -167,6 +171,9 @@ public:
     std::unique_ptr<FOOTPRINT> ParseFootprint( ALTIUM_PCB_COMPOUND_FILE& altiumLibFile,
                                                const wxString&           aFootprintName );
 
+    /// Special strings in the parsed text that KiCad has no variable for.
+    const std::set<wxString>& GetSpecialStrings() const { return m_specialStrings; }
+
 private:
     void checkpoint();
 
@@ -223,7 +230,8 @@ private:
     void ConvertPads6ToFootprintItemOnNonCopper( FOOTPRINT* aFootprint, const APAD6& aElem );
     void ParseVias6Data( const ALTIUM_PCB_COMPOUND_FILE&     aAltiumPcbFile,
                          const CFB::COMPOUND_FILE_ENTRY* aEntry );
-    void ConvertVias6ToFootprintItem( FOOTPRINT* aFootprint, const AVIA6& aElem );
+    void ConvertVias6ToBoardItem( const AVIA6& aElem );
+    PAD* ConvertVias6ToFootprintItem( FOOTPRINT* aFootprint, const AVIA6& aElem );
     void ParseTracks6Data( const ALTIUM_PCB_COMPOUND_FILE&     aAltiumPcbFile,
                            const CFB::COMPOUND_FILE_ENTRY* aEntry );
     void ConvertTracks6ToBoardItem( const ATRACK6& aElem, const int aPrimitiveIndex );
@@ -237,6 +245,29 @@ private:
     void ParseUnionNamesData( const ALTIUM_PCB_COMPOUND_FILE& aAltiumPcbFile, const CFB::COMPOUND_FILE_ENTRY* aEntry );
     void HelperCreateTuningPatterns();
     void HelperSetFootprintMountingStyles();
+    void HelperSetFootprintStackups();
+
+    /**
+     * Hold copper a footprint draws until its pads exist.
+     *
+     * @param aFallback places the copper where it would otherwise go when no pad of its net touches it.
+     */
+    void HelperDeferComponentCopper( FOOTPRINT* aFootprint, PCB_LAYER_ID aLayer, uint16_t aNet,
+                                     std::unique_ptr<PCB_SHAPE> aShape, std::function<void()> aFallback );
+
+    /**
+     * Join each deferred copper shape on \a aCopper to the same-net numbered pad it touches.
+     *
+     * @param aExtensionPads copper-only pads made by earlier passes, which grow in place.
+     * @return true when any shape was joined.
+     */
+    bool HelperFoldPendingCopper( const LSET& aCopper, int aMaxError, std::set<PAD*>& aExtensionPads );
+
+    /// Run the fallback of every deferred copper shape no pad took.
+    void HelperPlaceUnfoldedCopper();
+
+    /// Join deferred component copper and vias to the same-net pads they touch.
+    void HelperFoldComponentCopperIntoPads();
 
     /// Rebuild the composite netclasses and point every net at its effective netclass.
     void HelperAssignNetclassesToNets();
@@ -260,6 +291,7 @@ private:
     void ConvertFills6ToBoardItem( const AFILL6& aElem );
     void ConvertFills6ToFootprintItem( FOOTPRINT* aFootprint, const AFILL6& aElem,
                                        const bool aIsBoardImport );
+    void ConvertFills6ToPcbShape( const AFILL6& aElem, PCB_SHAPE* aShape );
     void ConvertFills6ToBoardItemOnLayer( const AFILL6& aElem, PCB_LAYER_ID aLayer );
     void ConvertFills6ToFootprintItemOnLayer( FOOTPRINT* aFootprint, const AFILL6& aElem,
                                               PCB_LAYER_ID aLayer );
@@ -270,6 +302,10 @@ private:
     void ConvertShapeBasedRegions6ToBoardItem( const AREGION6& aElem, const int aPrimitiveIndex );
     void ConvertShapeBasedRegions6ToFootprintItem( FOOTPRINT* aFootprint, const AREGION6& aElem,
                                                    const int aPrimitiveIndex );
+
+    /// Plain copper region of a footprint; inner layers wait to join the pad they touch.
+    void ConvertShapeBasedRegions6ToFootprintCopper( FOOTPRINT* aFootprint, const AREGION6& aElem,
+                                                     const int aPrimitiveIndex, uint16_t aNet );
     void ConvertShapeBasedRegions6ToBoardItemOnLayer( const AREGION6& aElem, PCB_LAYER_ID aLayer,
                                                       const int aPrimitiveIndex );
     void ConvertShapeBasedRegions6ToFootprintItemOnLayer( FOOTPRINT*      aFootprint,
@@ -295,6 +331,8 @@ private:
     void HelperFillMechanicalLayerAssignments( const std::vector<ABOARD6_LAYER_STACKUP>& aStackup );
 
     void HelperCreateBoardOutline( const std::vector<ALTIUM_VERTICE>& aVertices );
+    void HelperCreateBoardOutline( const SHAPE_LINE_CHAIN& aOutline );
+    void HelperFinishBoardOutline();
 
     void HelperSetZoneLayers( ZONE& aZone, const ALTIUM_LAYER aAltiumLayer );
     void HelperSetZoneKeepoutRestrictions( ZONE& aZone, const uint8_t aKeepoutRestrictions );
@@ -345,10 +383,59 @@ private:
      * @param aCompressedData
      * @param aIsNew is set when the model was embedded by this call and so still owes a
      *               CompressAndEncode(), which the caller may run inline or on the pool.
+     * @return the embedded model, or nullptr when @p aCompressedData does not inflate.
      */
     std::shared_ptr<EMBEDDED_FILES::EMBEDDED_FILE>
     HelperEmbedModel( FOOTPRINT* aFootprint, const wxString& aModelName,
                       const std::vector<char>& aCompressedData, bool& aIsNew );
+
+    /**
+     * Return the layer the outlines of extruded component bodies are drawn on, picking and
+     * naming one on the first call.
+     *
+     * @return the layer, or UNDEFINED_LAYER when the import left no user layer free.
+     */
+    PCB_LAYER_ID HelperGetBodyOutlineLayer();
+
+    /**
+     * Import a component body that carries its own shape as a KiCad extruded 3D body.
+     *
+     * The outline is drawn on the body outline layer and the footprint gains a body extruding
+     * that layer.
+     *
+     * @return true when the body was imported, false when KiCad cannot extrude this shape and
+     *         the caller has to fall back to a model.
+     */
+    bool HelperConvertBody6ToExtrusion( FOOTPRINT* aFootprint, const ACOMPONENTBODY6& aElem );
+
+    /**
+     * Import the bodies of one component that carry their own shape.
+     *
+     * A component is extruded where KiCad can extrude it, which it can where the component is
+     * a single body, or several of which one covers the rest. Anything else arrives as one
+     * model, with the bodies that touch fused together.
+     *
+     * @param aBodies the component's bodies, none of which names a model file.
+     * @param aOrigin what the body positions are measured from: the footprint's own position on
+     *                a board, and the origin in a library, where the footprint is built there.
+     * @param aBoardThickness how far down a body projected onto the other side goes, in mm.
+     * @param aNewFile is set to the model when this call embedded one, which then still owes a
+     *                 CompressAndEncode(), to be run inline or on the pool.
+     */
+    void HelperConvertShapedBodies( FOOTPRINT* aFootprint, const std::vector<ACOMPONENTBODY6>& aBodies,
+                                    const VECTOR2I& aOrigin, double aBoardThickness,
+                                    std::shared_ptr<EMBEDDED_FILES::EMBEDDED_FILE>& aNewFile );
+
+    /**
+     * Return the model of @p aSolids embedded in @p aFootprint, building and embedding it first
+     * if it is not there yet.
+     *
+     * @param aIsNew is set when the model was embedded by this call and so still owes a
+     *               CompressAndEncode(), which the caller may run inline or on the pool.
+     * @return the model, or nullptr when it could not be built.
+     */
+    std::shared_ptr<EMBEDDED_FILES::EMBEDDED_FILE>
+    HelperEmbedBody6Model( FOOTPRINT* aFootprint, const std::vector<STEP_SOLID>& aSolids, bool& aIsNew );
 
     void remapUnsureLayers( std::vector<ABOARD6_LAYER_STACKUP>& aStackup );
 
@@ -356,10 +443,28 @@ private:
     std::vector<FOOTPRINT*>              m_components;
     std::vector<ZONE*>                   m_polygons;
     std::vector<PCB_DIM_RADIAL*>         m_radialDimensions;
+
+    // The outline waits for every board cutout, since a cutout can run over the board edge
+    SHAPE_LINE_CHAIN              m_boardOutline;
+    std::vector<SHAPE_LINE_CHAIN> m_boardCutouts;
+    int                           m_outlineJogCount = 0;
+    int                           m_outlineJogLargest = 0;
     std::map<uint32_t, wxString>         m_unicodeStrings;
     std::vector<int>                     m_altiumToKicadNetcodes;
     std::map<wxString, wxString>         m_schematicNetNames; // upper cased name to schematic casing
     std::map<ALTIUM_LAYER, PCB_LAYER_ID> m_layermap; // used to correctly map layers
+
+    /// Models generated from component bodies, by name, so components built the same way do
+    /// not each build one of their own
+    std::map<wxString, std::vector<char>> m_generatedModels;
+
+    /// Layer holding the outlines the extruded 3D bodies are built from, and whether one has
+    /// been looked for: there may be none free, and the search is worth making once
+    PCB_LAYER_ID                         m_bodyOutlineLayer = UNDEFINED_LAYER;
+    bool                                 m_bodyOutlineLayerSearched = false;
+
+    /// Mechanical layers the file declares, which that outline layer has to stay clear of
+    std::vector<ALTIUM_LAYER>            m_mechanicalLayers;
     std::map<ALTIUM_LAYER, wxString>     m_layerNames;
     std::map<PCB_LAYER_ID, int>          m_padstackLayerIndex;
 
@@ -372,12 +477,25 @@ private:
     std::map<uint32_t, wxString>               m_unionNames;
     std::map<int, std::vector<BOARD_ITEM*>>    m_unionToBoardItems;
 
+    struct PENDING_COMPONENT_COPPER
+    {
+        FOOTPRINT*                 footprint;
+        PCB_LAYER_ID               layer;
+        int                        netcode;
+        std::unique_ptr<PCB_SHAPE> shape;        ///< Board coordinates, released once folded
+        std::function<void()>      fallback;
+    };
+
+    std::vector<PENDING_COMPONENT_COPPER>          m_pendingComponentCopper;
+    std::vector<std::pair<FOOTPRINT*, AVIA6>>      m_pendingComponentVias;
+
     std::map<ALTIUM_LAYER, ZONE*>        m_outer_plane;
 
     LAYER_MAPPING_HANDLER   m_layerMappingHandler;
 
     PROGRESS_REPORTER* m_progressReporter;   ///< optional; may be nullptr
     REPORTER*          m_reporter;           ///< optional; may be nullptr
+    std::set<wxString> m_specialStrings;     ///< special strings in text that KiCad has no variable for
     unsigned           m_doneCount;
     unsigned           m_lastProgressCount;
     unsigned           m_totalCount;         ///< for progress reporting

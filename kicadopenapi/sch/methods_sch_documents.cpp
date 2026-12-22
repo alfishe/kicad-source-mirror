@@ -1010,7 +1010,7 @@ static bool loadHeadlessContent( KOPENAPI_CONTEXT& aCtx, const wxString& aRootCo
         // top-level sheets are found there too
         loaded = EESCHEMA_HELPERS::LoadSchematic( original.GetFullPath(),
                                                   SCH_IO_MGR::GuessPluginTypeFromSchPath( copy.GetFullPath() ),
-                                                  false, false, project, true, nullptr, copy.GetPath() );
+                                                  false, false, project, true, nullptr, nullptr, copy.GetPath() );
     }
     catch( ... )
     {

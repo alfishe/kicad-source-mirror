@@ -21,15 +21,6 @@ include_directories( BEFORE ${INC_BEFORE} )
 
 set( INC_AFTER ${INC_AFTER} ${NGSPICE_INCLUDE_DIR} )
 
-# Find out the exact libngspice file name
-get_filename_component( NGSPICE_DLL_ABSPATH "${NGSPICE_DLL}" ABSOLUTE )
-get_filename_component( NGSPICE_DLL_FILE "${NGSPICE_DLL_ABSPATH}" NAME )
-
-set_property( SOURCE sim/ngspice.cpp
-    APPEND PROPERTY COMPILE_DEFINITIONS
-    NGSPICE_DLL_FILE="${NGSPICE_DLL_FILE}"
-    )
-
 include_directories(
     ${CMAKE_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/include
@@ -58,6 +49,8 @@ set( QA_SPICE_SRCS
     test_sim_model_ngspice.cpp
     test_sim_model_source_pwl.cpp
     test_sim_regressions.cpp
+    test_sim_signal_utils.cpp
+    test_spice_value.cpp
 
     # IBIS files
     test_kibis.cpp

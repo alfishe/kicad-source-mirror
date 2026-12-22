@@ -28,6 +28,8 @@
 #include <board_commit.h>
 #include <wx/log.h>
 #include <zone_filler.h>
+#include <tool/tool_manager.h>
+#include <tools/zone_filler_tool.h>
 #include <board_design_settings.h>
 #include <drc/drc_engine.h>
 #include <pad.h>
@@ -155,7 +157,7 @@ BOOST_FIXTURE_TEST_CASE( BasicZoneFills, ZONE_FILL_TEST_FIXTURE )
                 }
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
     BOOST_CHECK_EQUAL( foundPad2Error, true );
     BOOST_CHECK_EQUAL( foundPad4Error, true );
@@ -229,7 +231,7 @@ BOOST_DATA_TEST_CASE_F( ZONE_FILL_TEST_FIXTURE, RegressionZoneFillTests,
                     violations.push_back( *aItem );
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
     if( violations.empty() )
     {
@@ -240,11 +242,10 @@ BOOST_DATA_TEST_CASE_F( ZONE_FILL_TEST_FIXTURE, RegressionZoneFillTests,
     {
         UNITS_PROVIDER unitsProvider( pcbIUScale, EDA_UNITS::INCH );
 
-        std::map<KIID, EDA_ITEM*> itemMap;
-        m_board->FillItemMap( itemMap );
+        BOARD_RC_ITEM_RESOLVER resolver( *m_board );
 
         for( const DRC_ITEM& item : violations )
-            BOOST_TEST_MESSAGE( item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, itemMap ) );
+            BOOST_TEST_MESSAGE( item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, resolver ) );
 
         BOOST_ERROR( wxString::Format( "Zone fill regression: %s failed", relPath ) );
     }
@@ -271,7 +272,7 @@ BOOST_FIXTURE_TEST_CASE( ZoneFillClearsLineEndings, ZONE_FILL_TEST_FIXTURE )
                 }
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
     bds.m_DRCEngine->ClearViolationHandler();
 
     if( violations.empty() )
@@ -281,11 +282,10 @@ BOOST_FIXTURE_TEST_CASE( ZoneFillClearsLineEndings, ZONE_FILL_TEST_FIXTURE )
     }
 
     UNITS_PROVIDER            unitsProvider( pcbIUScale, EDA_UNITS::INCH );
-    std::map<KIID, EDA_ITEM*> itemMap;
-    m_board->FillItemMap( itemMap );
+    BOARD_RC_ITEM_RESOLVER    resolver( *m_board );
 
     for( const DRC_ITEM& item : violations )
-        BOOST_TEST_MESSAGE( item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, itemMap ) );
+        BOOST_TEST_MESSAGE( item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, resolver ) );
 
     BOOST_ERROR( wxString::Format( "Zone fill line-ending regression failed with %d clearance/shorting violations",
                                    (int) violations.size() ) );
@@ -327,8 +327,7 @@ BOOST_FIXTURE_TEST_CASE( RegressionZoneClearanceWithIterativeRefill, ZONE_FILL_T
 
                 std::vector<DRC_ITEM> violations;
 
-                std::map<KIID, EDA_ITEM*> itemMap;
-                m_board->FillItemMap( itemMap );
+                BOARD_RC_ITEM_RESOLVER resolver( *m_board );
                 UNITS_PROVIDER unitsProvider( pcbIUScale, EDA_UNITS::MM );
 
                 bds.m_DRCEngine->SetViolationHandler(
@@ -345,12 +344,12 @@ BOOST_FIXTURE_TEST_CASE( RegressionZoneClearanceWithIterativeRefill, ZONE_FILL_T
                                     violations.push_back( *aItem );
 
                                     BOOST_TEST_MESSAGE( aItem->ShowReport( &unitsProvider, RPT_SEVERITY_ERROR,
-                                                                           itemMap ) );
+                                                                           resolver ) );
                                 }
                             }
                         } );
 
-                bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+                bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
                 return static_cast<int>( violations.size() );
             };
@@ -393,7 +392,7 @@ BOOST_DATA_TEST_CASE_F( ZONE_FILL_TEST_FIXTURE, RegressionSliverZoneFillTests,
                     violations.push_back( *aItem );
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
     if( violations.empty() )
     {
@@ -404,11 +403,10 @@ BOOST_DATA_TEST_CASE_F( ZONE_FILL_TEST_FIXTURE, RegressionSliverZoneFillTests,
     {
         UNITS_PROVIDER unitsProvider( pcbIUScale, EDA_UNITS::INCH );
 
-        std::map<KIID, EDA_ITEM*> itemMap;
-        m_board->FillItemMap( itemMap );
+        BOARD_RC_ITEM_RESOLVER resolver( *m_board );
 
         for( const DRC_ITEM& item : violations )
-            BOOST_TEST_MESSAGE( item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, itemMap ) );
+            BOOST_TEST_MESSAGE( item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, resolver ) );
 
         BOOST_ERROR( wxString::Format( "Zone fill copper sliver regression: %s failed", relPath ) );
     }
@@ -1059,14 +1057,13 @@ BOOST_FIXTURE_TEST_CASE( RegressionThermalReliefAnnularRing45, ZONE_FILL_TEST_FI
 
                 if( !pad->FlashLayer( layer ) )
                 {
-                    BOOST_TEST_MESSAGE(
-                            wxString::Format( "Pad %s (drill %.2f mm, spoke angle %.0f deg) on net %s is inside the "
-                                              "zone but not flashing on %s",
-                                              pad->GetNumber(),
-                                              pcbIUScale.IUTomm( pad->GetDrillSizeX() ),
-                                              pad->GetThermalSpokeAngle().AsDegrees(),
-                                              pad->GetNetname(),
-                                              m_board->GetLayerName( layer ) ) );
+                    BOOST_TEST_MESSAGE( wxString::Format( "Pad %s (drill %.2f mm, spoke angle %.0f deg) on net %s "
+                                                          "is inside the zone but not flashing on %s",
+                                                          pad->GetNumber(),
+                                                          pcbIUScale.IUTomm( pad->GetDrillSize().x ),
+                                                          pad->GetThermalSpokeAngle( PADSTACK::ALL_LAYERS ).AsDegrees(),
+                                                          pad->GetNetname(),
+                                                          m_board->GetLayerName( layer ) ) );
                     padsWithMissingFlashing++;
                 }
             }
@@ -1726,7 +1723,7 @@ BOOST_FIXTURE_TEST_CASE( ZoneViaNetClearance, ZONE_FILL_TEST_FIXTURE )
                 }
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
     BOOST_CHECK_EQUAL( violations.size(), 0 );
 }
@@ -1806,7 +1803,7 @@ BOOST_FIXTURE_TEST_CASE( ZoneLayerSpecificRules, ZONE_FILL_TEST_FIXTURE )
                 }
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
     BOOST_CHECK_EQUAL( violations.size(), 0 );
 }
@@ -2096,6 +2093,157 @@ BOOST_FIXTURE_TEST_CASE( RegressionThermalReliefsToNowhere, ZONE_FILL_TEST_FIXTU
 
     BOOST_CHECK_MESSAGE( hasValidSpoke, "GND zone fill does not contain copper at the valid spoke test point "
                                         "(5.6, 5.0). The fix may have incorrectly removed valid spokes." );
+}
+
+
+// J1 pad 1 regains its In3.Cu spokes once island removal clears the +3.3V copper round it (issue 24175)
+BOOST_FIXTURE_TEST_CASE( RegressionSpokesRecoveredAfterIslandRemoval, ZONE_FILL_TEST_FIXTURE )
+{
+    ADVANCED_CFG& cfg = const_cast<ADVANCED_CFG&>( ADVANCED_CFG::GetCfg() );
+    bool          originalIterativeRefill = cfg.m_ZoneFillIterativeRefill;
+    cfg.m_ZoneFillIterativeRefill = true;
+
+    struct ScopeGuard
+    {
+        bool& ref;
+        bool  orig;
+        ~ScopeGuard() { ref = orig; }
+    } guard{ cfg.m_ZoneFillIterativeRefill, originalIterativeRefill };
+
+    KI_TEST::LoadBoard( m_settingsManager, "issue24175/issue24175", m_board );
+
+    KI_TEST::FillZones( m_board.get() );
+
+    auto findPad =
+            [&]( const wxString& aReference ) -> PAD*
+            {
+                for( FOOTPRINT* footprint : m_board->Footprints() )
+                {
+                    if( footprint->GetReference() == aReference )
+                        return footprint->FindPadByNumber( wxT( "1" ) );
+                }
+
+                return nullptr;
+            };
+
+    // Thin strips along the four spoke directions, from aInner to aOuter mm off the pad centre
+    auto spokeStrips =
+            []( const PAD* aPad, double aInner, double aOuter ) -> SHAPE_POLY_SET
+            {
+                const EDA_ANGLE spokeAngle = aPad->GetOrientation() + aPad->GetThermalSpokeAngle( In3_Cu );
+                const int       halfWidth = pcbIUScale.mmToIU( 0.01 );
+                const int       inner = pcbIUScale.mmToIU( aInner );
+                const int       outer = pcbIUScale.mmToIU( aOuter );
+                SHAPE_POLY_SET  strips;
+
+                for( int ii = 0; ii < 4; ++ii )
+                {
+                    SHAPE_LINE_CHAIN strip( { VECTOR2I( inner, -halfWidth ), VECTOR2I( outer, -halfWidth ),
+                                              VECTOR2I( outer, halfWidth ), VECTOR2I( inner, halfWidth ) },
+                                            true );
+
+                    strip.Rotate( spokeAngle + ANGLE_90 * ii );
+                    strip.Move( aPad->GetPosition() );
+                    strips.AddOutline( strip );
+                }
+
+                return strips;
+            };
+
+    PAD* recovered = findPad( wxT( "J1" ) );
+
+    BOOST_REQUIRE( recovered );
+
+    SHAPE_POLY_SET gndFill;
+
+    for( ZONE* zone : m_board->Zones() )
+    {
+        if( zone->GetNetname() == wxT( "GND" ) && zone->HasFilledPolysForLayer( In3_Cu ) )
+            gndFill.Append( *zone->GetFilledPolysList( In3_Cu ) );
+    }
+
+    // From just outside J1's 0.4 mm drill radius across the thermal gap into the plane
+    SHAPE_POLY_SET strips = spokeStrips( recovered, 0.45, 0.80 );
+    bool           connected = false;
+
+    for( int ii = 0; ii < gndFill.OutlineCount() && !connected; ++ii )
+    {
+        SHAPE_POLY_SET uncovered = strips.CloneDropTriangulation();
+        uncovered.BooleanSubtract( gndFill.UnitSet( ii ) );
+        connected = uncovered.IsEmpty();
+    }
+
+    BOOST_CHECK_MESSAGE( connected, "J1 pad 1 lacks one of its four In3.Cu spokes" );
+
+    SHAPE_POLY_SET drill;
+    recovered->TransformHoleToPolygon( drill, 0, pcbIUScale.mmToIU( 0.001 ), ERROR_INSIDE );
+    drill.BooleanIntersection( gndFill );
+
+    BOOST_CHECK_MESSAGE( drill.IsEmpty(), "GND fill reaches into the J1 pad 1 drill" );
+}
+
+
+BOOST_AUTO_TEST_CASE( RegressionOvalPadDiagonalSpokes )
+{
+    const VECTOR2I padCenter( pcbIUScale.mmToIU( 100.0 ), pcbIUScale.mmToIU( 100.0 ) );
+
+    BOARD board;
+    board.Add( new NETINFO_ITEM( &board, wxT( "GND" ), 1 ) );
+    board.Add( new NETINFO_ITEM( &board, wxT( "SIG" ), 2 ) );
+
+    FOOTPRINT* footprint = new FOOTPRINT( &board );
+    PAD*       pad = new PAD( footprint );
+
+    pad->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::OVAL );
+    pad->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( pcbIUScale.mmToIU( 3.0 ), pcbIUScale.mmToIU( 3.2 ) ) );
+    pad->SetPosition( padCenter );
+    pad->SetThermalSpokeAngle( PADSTACK::ALL_LAYERS, ANGLE_45 );
+    footprint->Add( pad );
+    board.Add( footprint );
+    pad->SetNetCode( 1 );
+
+    PCB_TRACK* track = new PCB_TRACK( &board );
+
+    track->SetLayer( F_Cu );
+    track->SetWidth( pcbIUScale.mmToIU( 0.2 ) );
+    track->SetStart( VECTOR2I( pcbIUScale.mmToIU( 100.0 ), pcbIUScale.mmToIU( 95.7 ) ) );
+    track->SetEnd( VECTOR2I( pcbIUScale.mmToIU( 105.0 ), pcbIUScale.mmToIU( 100.7 ) ) );
+    board.Add( track );
+    track->SetNetCode( 2 );
+
+    ZONE* zone = new ZONE( &board );
+
+    zone->SetLayerSet( LSET( { F_Cu } ) );
+    zone->SetNetCode( 1 );
+    zone->Outline()->NewOutline();
+    zone->Outline()->Append( pcbIUScale.mmToIU( 94.0 ), pcbIUScale.mmToIU( 94.0 ) );
+    zone->Outline()->Append( pcbIUScale.mmToIU( 106.0 ), pcbIUScale.mmToIU( 94.0 ) );
+    zone->Outline()->Append( pcbIUScale.mmToIU( 106.0 ), pcbIUScale.mmToIU( 106.0 ) );
+    zone->Outline()->Append( pcbIUScale.mmToIU( 94.0 ), pcbIUScale.mmToIU( 106.0 ) );
+    board.Add( zone );
+
+    KI_TEST::FillZones( &board );
+
+    SHAPE_POLY_SET midGap;
+    pad->TransformShapeToPolygon( midGap, F_Cu, zone->GetThermalReliefGap() / 2, ARC_LOW_DEF, ERROR_OUTSIDE );
+
+    std::shared_ptr<SHAPE_POLY_SET> fill = zone->GetFilledPolysList( F_Cu );
+    std::vector<VECTOR2I>           spokeEdges;
+
+    for( int ii = 0; ii < fill->OutlineCount(); ++ii )
+    {
+        std::vector<SHAPE_LINE_CHAIN::INTERSECTION> crossings;
+
+        fill->Outline( ii ).Intersect( midGap.Outline( 0 ), crossings, true );
+
+        for( const SHAPE_LINE_CHAIN::INTERSECTION& crossing : crossings )
+        {
+            if( !alg::contains( spokeEdges, crossing.p ) )
+                spokeEdges.push_back( crossing.p );
+        }
+    }
+
+    BOOST_CHECK_EQUAL( (int) spokeEdges.size() / 2, 4 );
 }
 
 
@@ -3259,6 +3407,60 @@ BOOST_FIXTURE_TEST_CASE( CopperThievingZone_HatchSurvivesTrackBisection, ZONE_FI
 
 
 /**
+ * Equal-priority zones on the same net must keep their shared copper during iterative refill.
+ */
+BOOST_FIXTURE_TEST_CASE( EqualPrioritySameNetRefillKeepsOverlap, ZONE_FILL_TEST_FIXTURE )
+{
+    ADVANCED_CFG& cfg = const_cast<ADVANCED_CFG&>( ADVANCED_CFG::GetCfg() );
+    bool          originalIterativeRefill = cfg.m_ZoneFillIterativeRefill;
+
+    struct ScopeGuard
+    {
+        bool& ref;
+        bool  orig;
+        ~ScopeGuard() { ref = orig; }
+    } guard{ cfg.m_ZoneFillIterativeRefill, originalIterativeRefill };
+
+    for( bool iterative : { false, true } )
+    {
+        cfg.m_ZoneFillIterativeRefill = iterative;
+        KI_TEST::LoadBoard( m_settingsManager, "zone_refill_equal_priority", m_board );
+
+        std::map<wxString, ZONE*> zones;
+
+        for( ZONE* zone : m_board->Zones() )
+            zones[zone->GetZoneName()] = zone;
+
+        BOOST_REQUIRE_EQUAL( zones.size(), 3 );
+        BOOST_REQUIRE( zones.contains( wxS( "Equal A" ) ) );
+        BOOST_REQUIRE( zones.contains( wxS( "Equal B" ) ) );
+        BOOST_REQUIRE( zones.contains( wxS( "Refill trigger" ) ) );
+
+        ZONE* a = zones.at( wxS( "Equal A" ) );
+        ZONE* b = zones.at( wxS( "Equal B" ) );
+        ZONE* trigger = zones.at( wxS( "Refill trigger" ) );
+
+        BOOST_REQUIRE( a->SameNet( b ) );
+        BOOST_REQUIRE( a->SameNet( trigger ) );
+        BOOST_REQUIRE_EQUAL( a->GetAssignedPriority(), b->GetAssignedPriority() );
+        BOOST_REQUIRE_GT( trigger->GetAssignedPriority(), a->GetAssignedPriority() );
+
+        KI_TEST::FillZones( m_board.get() );
+
+        const VECTOR2I sharedPoint( pcbIUScale.mmToIU( 68 ), pcbIUScale.mmToIU( 55 ) );
+
+        for( ZONE* zone : { a, b } )
+        {
+            BOOST_REQUIRE( zone->HasFilledPolysForLayer( F_Cu ) );
+            BOOST_CHECK_MESSAGE( zone->GetFilledPolysList( F_Cu )->Contains( sharedPoint ),
+                                 wxString::Format( "%s lost shared copper with iterative refill %s",
+                                                   zone->GetZoneName(), iterative ? wxS( "on" ) : wxS( "off" ) ) );
+        }
+    }
+}
+
+
+/**
  * Test that iterative zone refill terminates and warns when it cannot converge.
  *
  * The board has overlapping zones arranged so that island removal in one zone
@@ -4038,7 +4240,14 @@ BOOST_FIXTURE_TEST_CASE( RegressionSameNetZoneFillScheduler, ZONE_FILL_TEST_FIXT
 
     const PCB_LAYER_ID layer = F_Cu;
 
-    for( int pass = 0; pass < 64; ++pass )
+    // The race is only reported reliably under a sanitizer, so other builds just smoke test the fill
+#if defined( KICAD_SANITIZE_THREADS ) || defined( KICAD_SANITIZE_ADDRESS )
+    const int passes = 64;
+#else
+    const int passes = 8;
+#endif
+
+    for( int pass = 0; pass < passes; ++pass )
     {
         BOOST_REQUIRE_NO_THROW( KI_TEST::FillZones( m_board.get() ) );
 
@@ -4246,17 +4455,16 @@ BOOST_FIXTURE_TEST_CASE( RegressionZoneFillNarrowBridge, ZONE_FILL_TEST_FIXTURE 
                     violations.push_back( *aItem );
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
     if( !violations.empty() )
     {
         UNITS_PROVIDER unitsProvider( pcbIUScale, EDA_UNITS::MM );
 
-        std::map<KIID, EDA_ITEM*> itemMap;
-        m_board->FillItemMap( itemMap );
+        BOARD_RC_ITEM_RESOLVER resolver( *m_board );
 
         for( const DRC_ITEM& item : violations )
-            BOOST_TEST_MESSAGE( item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, itemMap ) );
+            BOOST_TEST_MESSAGE( item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, resolver ) );
     }
 
     BOOST_CHECK_MESSAGE( violations.empty(),
@@ -4334,7 +4542,7 @@ BOOST_FIXTURE_TEST_CASE( RegressionIterativeRefillFullWidthBridge, ZONE_FILL_TES
                     violations.push_back( *aItem );
             } );
 
-    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
     BOOST_CHECK_MESSAGE( violations.empty(),
                          wxString::Format( "Iterative refill produced %zu connection_width "
@@ -4389,8 +4597,7 @@ BOOST_FIXTURE_TEST_CASE( SameNetBorderIdenticalAcrossFillModes, ZONE_FILL_TEST_F
             {
                 SHAPE_POLY_SET self = aZone->Outline()->CloneDropTriangulation();
                 self.ClearArcs();
-                self.Inflate( aZone->GetMinThickness(), CORNER_STRATEGY::ROUND_ALL_CORNERS,
-                              ARC_HIGH_DEF );
+                self.Inflate( aZone->GetMinThickness(), CORNER_STRATEGY::ROUND_ALL_CORNERS, ARC_HIGH_DEF );
 
                 SHAPE_POLY_SET band;
 
@@ -4405,8 +4612,7 @@ BOOST_FIXTURE_TEST_CASE( SameNetBorderIdenticalAcrossFillModes, ZONE_FILL_TEST_F
 
                     SHAPE_POLY_SET reach = other->Outline()->CloneDropTriangulation();
                     reach.ClearArcs();
-                    reach.Inflate( other->GetMinThickness(), CORNER_STRATEGY::ROUND_ALL_CORNERS,
-                                   ARC_HIGH_DEF );
+                    reach.Inflate( other->GetMinThickness(), CORNER_STRATEGY::ROUND_ALL_CORNERS, ARC_HIGH_DEF );
                     reach.BooleanIntersection( self );
                     band.BooleanAdd( reach );
                 }
@@ -4443,17 +4649,19 @@ BOOST_FIXTURE_TEST_CASE( SameNetBorderIdenticalAcrossFillModes, ZONE_FILL_TEST_F
         const double differenceArea = difference.Area() / sqMM;
 
         BOOST_CHECK_MESSAGE( differenceArea < 0.01,
-                wxString::Format( "Zone %s (priority %d) fills %.4f mm^2 differently along a "
-                                  "shared same-net border depending on the fill mode; the two "
-                                  "must agree there (issue 23790).",
-                                  zone->m_Uuid.AsString(), zone->GetAssignedPriority(),
-                                  differenceArea ) );
+                             wxString::Format( "Zone %s (priority %d) fills %.4f mm^2 differently along a "
+                                               "shared same-net border depending on the fill mode; the two "
+                                               "must agree there (issue 23790).",
+                                               zone->m_Uuid.AsString(),
+                                               zone->GetAssignedPriority(),
+                                               differenceArea ) );
         checkedZones++;
     }
 
     BOOST_REQUIRE_MESSAGE( checkedZones >= 3,
                            wxString::Format( "Expected at least three zones sharing a same-net "
-                                             "border, found %d.", checkedZones ) );
+                                             "border, found %d.",
+                                             checkedZones ) );
 }
 
 
@@ -4513,7 +4721,7 @@ BOOST_FIXTURE_TEST_CASE( ThermalOverrideOnSolidZoneKeepsSpokes, ZONE_FILL_TEST_F
 
     BOOST_REQUIRE_MESSAGE( overriddenPad, "No same-net pad sits inside a zone on this board." );
 
-    overriddenPad->SetLocalZoneConnection( ZONE_CONNECTION::THERMAL );
+    overriddenPad->SetLocalZoneConnection( PADSTACK::ALL_LAYERS, ZONE_CONNECTION::THERMAL );
 
     KI_TEST::FillZones( m_board.get() );
 
@@ -4584,4 +4792,201 @@ BOOST_FIXTURE_TEST_CASE( RegressionSameNetTouchingZonesCorner, ZONE_FILL_TEST_FI
 
     BOOST_CHECK_MESSAGE( uncovered < 0.01,
                          wxString::Format( "%.4f mm^2 unfilled at the shared edge", uncovered ) );
+}
+
+
+
+// Filling one zone through an incremental commit must keep the ratsnest of every other net
+BOOST_FIXTURE_TEST_CASE( FillKeepsRatsnestOfUntouchedNets, ZONE_FILL_TEST_FIXTURE )
+{
+    KI_TEST::LoadBoard( m_settingsManager, "issue22267", m_board );
+    m_board->BuildConnectivity();
+
+    BOOST_REQUIRE( m_board->GetConnectivity()->GetUnconnectedCount( false ) > 0 );
+
+    TOOL_MANAGER toolMgr;
+    toolMgr.SetEnvironment( m_board.get(), nullptr, nullptr, nullptr, nullptr );
+
+    BOARD_COMMIT commit( &toolMgr, true, false );
+    ZONE_FILLER  filler( m_board.get(), &commit );
+
+    BOOST_REQUIRE( filler.Fill( { m_board->Zones().front() } ) );
+    commit.Push( wxT( "Fill" ), SKIP_UNDO | SKIP_SET_DIRTY | ZONE_FILL_OP );
+
+    unsigned incremental = m_board->GetConnectivity()->GetUnconnectedCount( false );
+
+    m_board->BuildConnectivity();
+    BOOST_CHECK_EQUAL( incremental, m_board->GetConnectivity()->GetUnconnectedCount( false ) );
+}
+
+
+struct RATSNEST_WATCHER : public BOARD_LISTENER
+{
+    void OnBoardRatsnestChanged( BOARD& aBoard ) override
+    {
+        m_unconnected = aBoard.GetConnectivity()->GetUnconnectedCount( false );
+    }
+
+    unsigned int m_unconnected = 0;
+};
+
+
+// SKIP_CONNECTIVITY clears the ratsnest, so a listener told only during the push sees none
+BOOST_FIXTURE_TEST_CASE( FillRefreshNotifiesRatsnest, ZONE_FILL_TEST_FIXTURE )
+{
+    KI_TEST::LoadBoard( m_settingsManager, "issue22267", m_board );
+    m_board->BuildConnectivity();
+
+    const unsigned int unrouted = m_board->GetConnectivity()->GetUnconnectedCount( false );
+    BOOST_REQUIRE( unrouted > 0 );
+
+    TOOL_MANAGER toolMgr;
+    toolMgr.SetEnvironment( m_board.get(), nullptr, nullptr, nullptr, nullptr );
+
+    ZONE_FILLER_TOOL* fillerTool = new ZONE_FILLER_TOOL();
+    toolMgr.RegisterTool( fillerTool );
+
+    RATSNEST_WATCHER watcher;
+    m_board->AddListener( &watcher );
+
+    BOARD_COMMIT commit( &toolMgr, true, false );
+    ZONE_FILLER  filler( m_board.get(), &commit );
+
+    BOOST_REQUIRE( filler.Fill( { m_board->Zones().front() } ) );
+    commit.Push( wxT( "Fill" ), SKIP_UNDO | SKIP_SET_DIRTY | SKIP_CONNECTIVITY | ZONE_FILL_OP );
+    fillerTool->PostFillRefresh( true );
+
+    m_board->RemoveListener( &watcher );
+
+    BOOST_CHECK_EQUAL( watcher.m_unconnected, unrouted );
+}
+
+
+// OLIMEX solder jumpers stack a pad with a 0.0508 mm local clearance on one without
+// Each needs its own knockout, not just the tighter one
+BOOST_FIXTURE_TEST_CASE( StackedPadsKeepOwnClearance, ZONE_FILL_TEST_FIXTURE )
+{
+    KI_TEST::LoadBoard( m_settingsManager, "stacked_pad_clearance/bb-ch340t", m_board );
+    KI_TEST::FillZones( m_board.get() );
+
+    std::shared_ptr<DRC_ENGINE> drcEngine = m_board->GetDesignSettings().m_DRCEngine;
+    int                         checked = 0;
+
+    auto isStacked =
+            []( PAD* aPad )
+            {
+                for( PAD* other : aPad->GetParentFootprint()->Pads() )
+                {
+                    if( other != aPad && other->GetPosition() == aPad->GetPosition() )
+                        return true;
+                }
+
+                return false;
+            };
+
+    for( ZONE* zone : m_board->Zones() )
+    {
+        if( zone->GetIsRuleArea() || zone->GetNetCode() == 0 )
+            continue;
+
+        for( PCB_LAYER_ID layer : zone->GetLayerSet().Seq() )
+        {
+            const std::shared_ptr<SHAPE_POLY_SET>& fill = zone->GetFilledPolysList( layer );
+
+            for( PAD* pad : m_board->GetPads() )
+            {
+                if( !pad->IsOnLayer( layer ) || pad->GetNetCode() == zone->GetNetCode() || !isStacked( pad ) )
+                    continue;
+
+                int required = drcEngine->EvalRules( CLEARANCE_CONSTRAINT, pad, zone, layer ).GetValue().Min();
+                int actual = required;
+
+                fill->Collide( pad->GetEffectiveShape( layer ).get(), required, &actual );
+
+                BOOST_CHECK_MESSAGE( actual >= required - delta,
+                                     wxString::Format( "%s pad %s: clearance %d to %s fill, %d required",
+                                                       pad->GetParentFootprint()->GetReference(),
+                                                       pad->GetNumber(), actual, zone->GetNetname(),
+                                                       required ) );
+                checked++;
+            }
+        }
+    }
+
+    BOOST_CHECK_GT( checked, 0 );
+}
+
+
+// https://gitlab.com/kicad/code/kicad/-/issues/26055
+BOOST_FIXTURE_TEST_CASE( RegressionDuplicateUuidZonesFill, ZONE_FILL_TEST_FIXTURE )
+{
+    KI_TEST::LoadBoard( m_settingsManager, "issue26055/issue26055", m_board );
+
+    BOOST_REQUIRE_EQUAL( m_board->Zones().size(), 2 );
+
+    ZONE* a = m_board->Zones()[0];
+    ZONE* b = m_board->Zones()[1];
+
+    BOOST_REQUIRE( a->m_Uuid == b->m_Uuid );
+
+    // Mutual non-priority makes the fill scheduler wait on a dependency cycle forever
+    BOOST_REQUIRE( a->HigherPriority( b ) != b->HigherPriority( a ) );
+
+    KI_TEST::FillZones( m_board.get() );
+
+    for( ZONE* zone : m_board->Zones() )
+        BOOST_CHECK( zone->GetFilledPolysList( F_Cu )->OutlineCount() > 0 );
+}
+
+
+// Issue 26287: a footprint's user fields live in a list of their own, and the filler only
+// walked the reference and the value. A visible user field on copper was filled over.
+BOOST_FIXTURE_TEST_CASE( CopperFieldGetsZoneClearance, ZONE_FILL_TEST_FIXTURE )
+{
+    m_board = std::make_unique<BOARD>();
+
+    BOARD_DESIGN_SETTINGS& bds = m_board->GetDesignSettings();
+
+    bds.m_DRCEngine = std::make_shared<DRC_ENGINE>( m_board.get(), &bds );
+    bds.m_DRCEngine->InitEngine( wxFileName() );
+
+    FOOTPRINT* footprint = new FOOTPRINT( m_board.get() );
+    m_board->Add( footprint );
+
+    PCB_FIELD* field = new PCB_FIELD( footprint, FIELD_T::USER, wxT( "Label" ) );
+    footprint->Add( field );
+
+    field->SetText( wxT( "TEST" ) );
+    field->SetLayer( F_Cu );
+    field->SetVisible( true );
+    field->SetTextSize( VECTOR2I( pcbIUScale.mmToIU( 1.5 ), pcbIUScale.mmToIU( 1.5 ) ) );
+    field->SetTextThickness( pcbIUScale.mmToIU( 0.3 ) );
+    field->SetPosition( VECTOR2I( pcbIUScale.mmToIU( 10 ), pcbIUScale.mmToIU( 10 ) ) );
+
+    ZONE* zone = new ZONE( m_board.get() );
+    zone->SetLayer( F_Cu );
+    zone->SetLocalClearance( pcbIUScale.mmToIU( 0.4 ) );
+    zone->Outline()->NewOutline();
+    zone->Outline()->Append( VECTOR2I( 0, 0 ) );
+    zone->Outline()->Append( VECTOR2I( pcbIUScale.mmToIU( 20 ), 0 ) );
+    zone->Outline()->Append( VECTOR2I( pcbIUScale.mmToIU( 20 ), pcbIUScale.mmToIU( 20 ) ) );
+    zone->Outline()->Append( VECTOR2I( 0, pcbIUScale.mmToIU( 20 ) ) );
+    m_board->Add( zone );
+
+    KI_TEST::FillZones( m_board.get() );
+
+    std::shared_ptr<SHAPE_POLY_SET> fill = zone->GetFilledPolysList( F_Cu );
+
+    BOOST_REQUIRE_MESSAGE( fill && !fill->IsEmpty(), "Zone did not fill." );
+
+    // The fill has to reach the field before its absence over the field means anything.
+    BOOST_REQUIRE( fill->Contains( field->GetPosition() + VECTOR2I( 0, pcbIUScale.mmToIU( 5 ) ) ) );
+
+    SHAPE_POLY_SET overlap;
+    field->TransformShapeToPolygon( overlap, F_Cu, 0, ARC_HIGH_DEF, ERROR_INSIDE );
+    overlap.BooleanIntersection( *fill );
+
+    BOOST_CHECK_MESSAGE( overlap.IsEmpty(),
+                         wxString::Format( "Fill covers the user field by %.4f mm^2.",
+                                           overlap.Area() / ( pcbIUScale.IU_PER_MM * (double) pcbIUScale.IU_PER_MM ) ) );
 }

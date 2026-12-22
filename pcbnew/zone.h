@@ -83,6 +83,14 @@ public:
         return aItem && aItem->Type() == PCB_ZONE_T;
     }
 
+    static bool SortsBefore( const ZONE* aFirst, const ZONE* aSecond, const LSET& aFirstLayers,
+                             const LSET& aSecondLayers );
+
+    struct cmp_zones
+    {
+        bool operator()( const ZONE* aFirst, const ZONE* aSecond ) const;
+    };
+
     void Serialize( google::protobuf::Any &aContainer ) const override;
     bool Deserialize( const google::protobuf::Any &aContainer ) override;
 
@@ -248,7 +256,7 @@ public:
     }
 
     int GetThermalReliefGap() const { return m_thermalReliefGap; }
-    int GetThermalReliefGap( PAD* aPad, wxString* aSource = nullptr ) const;
+    int GetThermalReliefGap( PAD* aPad, PCB_LAYER_ID aLayer, wxString* aSource = nullptr ) const;
 
     void SetThermalReliefSpokeWidth( int aThermalReliefSpokeWidth )
     {
@@ -605,6 +613,8 @@ public:
      */
     void Mirror( const VECTOR2I& aMirrorRef, FLIP_DIRECTION aFlipDirection ) override;
 
+    void Mirror( const SEG& aAxis ) override;
+
     /**
      * @return the class name.
      */
@@ -765,6 +775,23 @@ public:
         m_insulatedIslands[aLayer].insert( aPolyIdx );
     }
 
+    /**
+     * Replace the insulated islands of a layer.
+     *
+     * @param aPolyIdxs are indices into m_FilledPolysList[aLayer]
+     */
+    void SetIslands( PCB_LAYER_ID aLayer, std::set<int> aPolyIdxs )
+    {
+        m_insulatedIslands[aLayer] = std::move( aPolyIdxs );
+    }
+
+    /**
+     * Drop the island flags of deleted outlines and renumber the rest.
+     *
+     * @param aDeleted are the deleted indices into the layer's fill as it was before the deletion
+     */
+    void RemapIslands( PCB_LAYER_ID aLayer, std::vector<int> aDeleted );
+
     bool BuildSmoothedPoly( SHAPE_POLY_SET& aSmoothedPoly, PCB_LAYER_ID aLayer, SHAPE_POLY_SET* aBoardOutline,
                             SHAPE_POLY_SET* aSmoothedPolyWithApron = nullptr ) const;
 
@@ -840,6 +867,13 @@ public:
     void SetPlacementAreaSource( const wxString& aSource )      { m_placementAreaSource = aSource; }
     PLACEMENT_SOURCE_T GetPlacementAreaSourceType() const       { return m_placementAreaSourceType; }
     void SetPlacementAreaSourceType( PLACEMENT_SOURCE_T aType ) { m_placementAreaSourceType = aType; }
+
+    /// The set of placement rule areas that share one layout, or niluuid when this one is not linked
+    const KIID& GetLinkSet() const                              { return m_linkSet; }
+    void SetLinkSet( const KIID& aLinkSet )                     { m_linkSet = aLinkSet; }
+
+    const REPEAT_LAYOUT_OPTIONS& GetRepeatOptions() const       { return m_repeatOptions; }
+    void SetRepeatOptions( const REPEAT_LAYOUT_OPTIONS& aOpts ) { m_repeatOptions = aOpts; }
 
     bool GetDoNotAllowZoneFills() const  { return m_doNotAllowZoneFills; }
     bool GetDoNotAllowVias() const       { return m_doNotAllowVias; }
@@ -973,6 +1007,8 @@ protected:
     bool                  m_placementAreaEnabled;
     PLACEMENT_SOURCE_T    m_placementAreaSourceType;
     wxString              m_placementAreaSource;
+    KIID                  m_linkSet;
+    REPEAT_LAYOUT_OPTIONS m_repeatOptions;
 
     /**
      * A zone outline can be a teardrop zone with different rules for priority

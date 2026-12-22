@@ -106,10 +106,8 @@ bool PCB_BASE_FRAME::canCloseWindow( wxCloseEvent& aEvent )
 {
     // Close modeless dialogs.  They're trouble when they get destroyed after the frame and/or
     // board.
-    wxWindow* viewer3D = Get3DViewerFrame();
-
-    if( viewer3D )
-        viewer3D->Close( true );
+    if( wxWindow* our3DViewer = GetOur3DViewerFrame() )
+        our3DViewer->Close( true );
 
     // Similarly, wxConvBrokenFileNames uses some statically allocated variables that make it
     // crash when run later from a d'tor.
@@ -137,7 +135,7 @@ void PCB_BASE_FRAME::handleIconizeEvent( wxIconizeEvent& aEvent )
 }
 
 
-EDA_3D_VIEWER_FRAME* PCB_BASE_FRAME::Get3DViewerFrame()
+EDA_3D_VIEWER_FRAME* PCB_BASE_FRAME::GetOur3DViewerFrame()
 {
     wxWindow* frame = FindWindowByName( QUALIFIED_VIEWER3D_FRAMENAME( this ) );
     return dynamic_cast<EDA_3D_VIEWER_FRAME*>( frame );
@@ -146,9 +144,7 @@ EDA_3D_VIEWER_FRAME* PCB_BASE_FRAME::Get3DViewerFrame()
 
 void PCB_BASE_FRAME::Update3DView( bool aMarkDirty, bool aRefresh, const wxString* aTitle )
 {
-    EDA_3D_VIEWER_FRAME* draw3DFrame = Get3DViewerFrame();
-
-    if( draw3DFrame )
+    if( EDA_3D_VIEWER_FRAME* draw3DFrame = GetOur3DViewerFrame() )
     {
         if( aTitle )
             draw3DFrame->SetTitle( *aTitle );
@@ -239,7 +235,7 @@ void PCB_BASE_FRAME::FocusOnItem( BOARD_ITEM* aItem, PCB_LAYER_ID aLayer, bool a
 }
 
 
-void PCB_BASE_FRAME::FocusOnItems( std::vector<BOARD_ITEM*> aItems, PCB_LAYER_ID aLayer, bool aAllowScroll )
+void PCB_BASE_FRAME::FocusOnItems( const std::vector<BOARD_ITEM*>& aItems, PCB_LAYER_ID aLayer, bool aAllowScroll )
 {
     static std::vector<KIID> lastBrightenedItemIDs;
 
@@ -667,16 +663,14 @@ void PCB_BASE_FRAME::ShowChangedLanguage()
     // tooltips in toolbars
     RecreateToolbars();
 
-    EDA_3D_VIEWER_FRAME* viewer3D = Get3DViewerFrame();
-
-    if( viewer3D )
+    if( EDA_3D_VIEWER_FRAME* viewer3D = GetOur3DViewerFrame() )
         viewer3D->ShowChangedLanguage();
 }
 
 
 EDA_3D_VIEWER_FRAME* PCB_BASE_FRAME::CreateAndShow3D_Frame()
 {
-    EDA_3D_VIEWER_FRAME* draw3DFrame = Get3DViewerFrame();
+    EDA_3D_VIEWER_FRAME* draw3DFrame = GetOur3DViewerFrame();
 
     if( !draw3DFrame )
         draw3DFrame = new EDA_3D_VIEWER_FRAME( &Kiway(), this, _( "3D Viewer" ) );
@@ -841,7 +835,7 @@ void PCB_BASE_FRAME::LoadSettings( APP_SETTINGS_BASE* aCfg )
     if( PCBNEW_SETTINGS* pcbnew_cfg = dynamic_cast<PCBNEW_SETTINGS*>( aCfg ) )
         m_polarCoords = pcbnew_cfg->m_PolarCoords;
 
-    wxASSERT( GetCanvas() );
+    wxCHECK2( GetCanvas(), return );
 
     if( GetCanvas() )
     {
@@ -862,9 +856,7 @@ SEVERITY PCB_BASE_FRAME::GetSeverity( int aErrorCode ) const
     if( aErrorCode >= CLEANUP_FIRST )
         return RPT_SEVERITY_ACTION;
 
-    BOARD_DESIGN_SETTINGS& bds = GetBoard()->GetDesignSettings();
-
-    return bds.m_DRCSeverities[ aErrorCode ];
+    return GetBoard()->GetDesignSettings().m_DRCSeverities[ aErrorCode ];
 }
 
 
@@ -937,6 +929,9 @@ void PCB_BASE_FRAME::CommonSettingsChanged( int aFlags )
     settings->LoadColors( GetColorSettings( true ) );
     settings->LoadDisplayOptions( GetDisplayOptions() );
     settings->m_ForceShowFieldsWhenFPSelected = GetPcbNewSettings()->m_Display.m_ForceShowFieldsWhenFPSelected;
+    settings->m_PadClearance = GetViewerSettingsBase()->m_ViewersDisplay.m_PadClearance;
+    settings->m_UseViaColorForNormalTHPadstacks =
+            GetViewerSettingsBase()->m_ViewersDisplay.m_UseViaColorForNormalTHPadstacks;
 
     if( aFlags & TEXTVARS_CHANGED )
         GetBoard()->SynchronizeProperties();
@@ -976,9 +971,7 @@ void PCB_BASE_FRAME::CommonSettingsChanged( int aFlags )
     RecreateToolbars();
 
     // The 3D viewer isn't in the Kiway, so send its update manually
-    EDA_3D_VIEWER_FRAME* viewer = Get3DViewerFrame();
-
-    if( viewer )
+    if( EDA_3D_VIEWER_FRAME* viewer = GetOur3DViewerFrame() )
         viewer->CommonSettingsChanged( aFlags );
 }
 
@@ -1001,6 +994,7 @@ void PCB_BASE_FRAME::OnModify()
 void PCB_BASE_FRAME::rebuildConnectivity()
 {
     GetBoard()->BuildConnectivity();
+    GetBoard()->OnRatsnestChanged();
     GetToolManager()->PostEvent( EVENTS::ConnectivityChangedEvent );
     GetCanvas()->RedrawRatsnest();
 }
@@ -1033,6 +1027,9 @@ void PCB_BASE_FRAME::ActivateGalCanvas()
     settings->LoadDisplayOptions( displ_opts );
     settings->LoadColors( GetColorSettings() );
     settings->m_ForceShowFieldsWhenFPSelected = GetPcbNewSettings()->m_Display.m_ForceShowFieldsWhenFPSelected;
+    settings->m_PadClearance = GetViewerSettingsBase()->m_ViewersDisplay.m_PadClearance;
+    settings->m_UseViaColorForNormalTHPadstacks =
+            GetViewerSettingsBase()->m_ViewersDisplay.m_UseViaColorForNormalTHPadstacks;
 
     view->RecacheAllItems();
     canvas->SetEventDispatcher( m_toolDispatcher );
@@ -1103,7 +1100,7 @@ void PCB_BASE_FRAME::setFPWatcher( FOOTPRINT* aFootprint )
 
     if( m_watcher )
     {
-    wxLogTrace( traceLibWatch, "Remove watch" );
+        wxLogTrace( traceLibWatch, "Remove watch" );
         m_watcher->RemoveAll();
         m_watcher->SetOwner( nullptr );
         m_watcher.reset();
@@ -1218,6 +1215,17 @@ void PCB_BASE_FRAME::OnFpChangeDebounceTimer( wxTimerEvent& aEvent )
         return;
     }
 
+    FOOTPRINT_LIBRARY_ADAPTER* adapter = PROJECT_PCB::FootprintLibAdapter( &Prj() );
+
+    // The reload below aborts a running library load, which would drop the libraries it had not reached
+    if( std::optional<float> progress = adapter ? adapter->AsyncLoadProgress() : std::nullopt;
+        progress && *progress < 1 )
+    {
+        wxLogTrace( traceLibWatch, "Library load in progress; restarting debounce timer" );
+        m_watcherDebounceTimer.StartOnce( 1000 );
+        return;
+    }
+
     wxLogTrace( traceLibWatch, "OnFpChangeDebounceTimer" );
 
     wxDateTime lastModified;
@@ -1234,7 +1242,6 @@ void PCB_BASE_FRAME::OnFpChangeDebounceTimer( wxTimerEvent& aEvent )
     m_watcherLastModified = lastModified;
 
     FOOTPRINT* fp = GetBoard()->GetFirstFootprint();
-    FOOTPRINT_LIBRARY_ADAPTER* adapter = PROJECT_PCB::FootprintLibAdapter( &Prj() );
 
     // When loading a footprint from a library in the footprint editor
     // the items UUIDs must be keep and not reinitialized
@@ -1254,6 +1261,11 @@ void PCB_BASE_FRAME::OnFpChangeDebounceTimer( wxTimerEvent& aEvent )
 
         try
         {
+            // The preloaded copy may predate this change, and a same-second rewrite keeps its timestamp
+            // Reload only the row in effect, since a shadowed global library shares its preload cache
+            if( std::optional<LIBRARY_TABLE_ROW*> row = adapter->GetRow( nickname ) )
+                adapter->ReloadLibraryEntry( nickname, ( *row )->Scope() );
+
             FOOTPRINT* newfp = adapter->LoadFootprint( nickname, fpname, keepUUID );
 
             if( newfp )

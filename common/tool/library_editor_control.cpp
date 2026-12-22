@@ -17,8 +17,14 @@
 
 #include <tool/tool_manager.h>
 #include <tool/actions.h>
+#include <tool/conditional_menu.h>
+#include <tool/tool_menu.h>
+#include <dialogs/dialog_mdw_library_checkin.h>
+#include <dialogs/dialog_text_entry.h>
 #include <eda_draw_frame.h>
 #include <widgets/lib_tree.h>
+#include <widgets/mdw_part_actions.h>
+#include <widgets/mdw_part_controller.h>
 #include <project.h>
 #include <kiway.h>
 #include "wx/generic/textdlgg.h"
@@ -44,28 +50,29 @@ void LIBRARY_EDITOR_CONTROL::AddContextMenuItems( CONDITIONAL_MENU* aMenu )
 {
     auto checkPinnedStatus = [this]( bool aPin )
     {
-        bool      result = true;
         LIB_TREE* libTree = m_frame->GetLibTree();
-        if( libTree )
-        {
-            std::vector<LIB_TREE_NODE*> selection;
-            libTree->GetSelectedTreeNodes( selection );
 
-            for( const LIB_TREE_NODE* lib : selection )
-            {
-                if( lib && lib->m_Type == LIB_TREE_NODE::TYPE::LIBRARY && lib->m_Pinned != aPin )
-                {
-                    result = false;
-                    break;
-                }
-            }
-        }
-        else
+        if( !libTree )
+            return false;
+
+        std::vector<LIB_TREE_NODE*> selection;
+        libTree->GetSelectedTreeNodes( selection );
+
+        bool anyLibrary = false;
+
+        // A selection of parts alone holds no library to pin or unpin
+        for( const LIB_TREE_NODE* lib : selection )
         {
-            result = false;
+            if( !lib || lib->m_Type != LIB_TREE_NODE::TYPE::LIBRARY )
+                continue;
+
+            if( lib->m_Pinned != aPin )
+                return false;
+
+            anyLibrary = true;
         }
 
-        return result;
+        return anyLibrary;
     };
 
     auto pinnedLibSelectedCondition = [checkPinnedStatus]( const SELECTION& aSel )
@@ -84,6 +91,82 @@ void LIBRARY_EDITOR_CONTROL::AddContextMenuItems( CONDITIONAL_MENU* aMenu )
 
     aMenu->AddSeparator( 400 );
     aMenu->AddItem( ACTIONS::hideLibraryTree,   SELECTION_CONDITIONS::ShowAlways, 400 );
+}
+
+
+void LIBRARY_EDITOR_CONTROL::AddTeamLibraryMenuItems( TOOL_INTERACTIVE* aTool, TOOL_MENU& aToolMenu,
+                                                      CONDITIONAL_MENU&          aMenu,
+                                                      const SELECTION_CONDITION& aLibSelected )
+{
+    auto teamLibraryCondition =
+            [this]( const SELECTION& aSel )
+            {
+                MDW_PART_EDITOR* editor = partEditor();
+
+                return editor
+                       && !MdwTeamLibraryMarker( editor->PartTableType(), selectedLibraryName() ).IsEmpty();
+            };
+
+    aMenu.AddItem( ACTIONS::checkInTeamLibrary, aLibSelected && teamLibraryCondition, 10 );
+    aMenu.AddItem( ACTIONS::updateTeamLibrary, aLibSelected && teamLibraryCondition, 10 );
+
+    MdwAddLifecycleMenu( aTool, aToolMenu, aMenu,
+                         [this]()
+                         {
+                             return partEditor();
+                         },
+                         [this]()
+                         {
+                             return selectedLibIds();
+                         } );
+}
+
+
+MDW_PART_EDITOR* LIBRARY_EDITOR_CONTROL::partEditor() const
+{
+    return dynamic_cast<MDW_PART_EDITOR*>( m_frame );
+}
+
+
+wxString LIBRARY_EDITOR_CONTROL::selectedLibraryName() const
+{
+    return m_frame->GetLibTree()->GetSelectedLibId().GetLibNickname();
+}
+
+
+std::vector<LIB_ID> LIBRARY_EDITOR_CONTROL::selectedLibIds() const
+{
+    std::vector<LIB_ID> selected;
+
+    m_frame->GetLibTree()->GetSelectedLibIds( selected );
+    return selected;
+}
+
+
+int LIBRARY_EDITOR_CONTROL::CheckInTeamLibrary( const TOOL_EVENT& aEvent )
+{
+    if( MDW_PART_EDITOR* editor = partEditor() )
+        editor->CheckInLibrary( selectedLibraryName() );
+
+    return 0;
+}
+
+
+int LIBRARY_EDITOR_CONTROL::UpdateTeamLibrary( const TOOL_EVENT& aEvent )
+{
+    if( MDW_PART_EDITOR* editor = partEditor() )
+        MdwUpdatePartLibrary( *editor, selectedLibraryName() );
+
+    return 0;
+}
+
+
+int LIBRARY_EDITOR_CONTROL::TeamPartAction( const TOOL_EVENT& aEvent )
+{
+    if( MDW_PART_EDITOR* editor = partEditor() )
+        MdwRunPartToolAction( *editor, aEvent, selectedLibIds() );
+
+    return 0;
 }
 
 
@@ -171,29 +254,26 @@ int LIBRARY_EDITOR_CONTROL::LibraryTreeSearch( const TOOL_EVENT& aEvent )
 }
 
 
-class RENAME_DIALOG : public wxTextEntryDialog
+class RENAME_DIALOG : public WX_TEXT_ENTRY_DIALOG
 {
 public:
     RENAME_DIALOG( wxWindow* aParent, const wxString& aTitle, const wxString& aName,
                    std::function<RENAME_VERDICT( const wxString& newName )> aValidator ) :
-            wxTextEntryDialog( aParent, _( "New name:" ), aTitle, aName ),
-            m_validator( std::move( aValidator ) )
+            WX_TEXT_ENTRY_DIALOG( aParent, _( "New name:" ), aTitle, aName ),
+            m_nameValidator( std::move( aValidator ) )
     {
         // the validator's errors and warnings: in the dialog, no message box over it
         m_status = new wxStaticText( this, wxID_ANY, wxEmptyString );
 
-        if( wxSizer* sizer = GetSizer() )
-        {
-            sizer->Insert( sizer->GetItemCount() > 0 ? sizer->GetItemCount() - 1 : 0, m_status, 0,
-                           wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 10 );
-        }
+        // above the dialog buttons, the last item
+        m_mainSizer->Insert( m_mainSizer->GetItemCount() - 1, m_status, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM,
+                             10 );
     }
 
-protected:
     bool TransferDataFromWindow() override
     {
-        const wxString name = wxString( m_textctrl->GetValue() ).Trim( true ).Trim( false );
-        RENAME_VERDICT verdict = m_validator( name );
+        const wxString name = wxString( m_textCtrl->GetValue() ).Trim( true ).Trim( false );
+        RENAME_VERDICT verdict = m_nameValidator( name );
 
         if( verdict.message.IsEmpty() || ( verdict.confirm && name == m_confirmed ) )
             return true;
@@ -202,24 +282,26 @@ protected:
         m_status->SetLabel( verdict.message );
         m_status->Wrap( std::max( GetClientSize().x - 20, 200 ) );
         Layout();
-
-        if( wxSizer* sizer = GetSizer() )
-            sizer->Fit( this );
+        m_mainSizer->Fit( this );
 
         return false;
     }
 
 private:
-    std::function<RENAME_VERDICT( const wxString& aNewName )> m_validator;
+    std::function<RENAME_VERDICT( const wxString& aNewName )> m_nameValidator;
     wxStaticText*                                             m_status;
     wxString                                                  m_confirmed;
 };
 
 
 bool LIBRARY_EDITOR_CONTROL::RenameLibrary( const wxString& aTitle, const wxString& aName,
-                                            std::function<RENAME_VERDICT( const wxString& aNewName )> aValidator )
+                                            std::function<RENAME_VERDICT( const wxString& aNewName )> aNameValidator,
+                                            wxValidator* aCharValidator )
 {
-    RENAME_DIALOG dlg( m_frame, aTitle, aName, std::move( aValidator ) );
+    RENAME_DIALOG dlg( m_frame, aTitle, aName, std::move( aNameValidator ) );
+
+    if( aCharValidator )
+        dlg.SetTextValidator( *aCharValidator );
 
     return dlg.ShowModal() == wxID_OK;
 }
@@ -232,4 +314,9 @@ void LIBRARY_EDITOR_CONTROL::setTransitions()
     Go( &LIBRARY_EDITOR_CONTROL::ToggleLibraryTree,    ACTIONS::showLibraryTree.MakeEvent() );
     Go( &LIBRARY_EDITOR_CONTROL::ToggleLibraryTree,    ACTIONS::hideLibraryTree.MakeEvent() );
     Go( &LIBRARY_EDITOR_CONTROL::LibraryTreeSearch,    ACTIONS::libraryTreeSearch.MakeEvent() );
+    Go( &LIBRARY_EDITOR_CONTROL::CheckInTeamLibrary,   ACTIONS::checkInTeamLibrary.MakeEvent() );
+    Go( &LIBRARY_EDITOR_CONTROL::UpdateTeamLibrary,    ACTIONS::updateTeamLibrary.MakeEvent() );
+
+    for( const auto& [action, id] : MdwPartToolActions() )
+        Go( &LIBRARY_EDITOR_CONTROL::TeamPartAction, action->MakeEvent() );
 }

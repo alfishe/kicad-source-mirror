@@ -109,7 +109,10 @@ struct MODEL_TEXT_CONTEXT
     std::vector<wxString>                   templateFields;
     std::vector<INSTANCE_TEXT_CONTEXT>      instances;
     std::map<KIID_PATH, SHEET_TEXT_CONTEXT> sheets;
-    bool                                    operator==( const MODEL_TEXT_CONTEXT& ) const = default;
+
+    // A package's suffix comes from units on other screens, so a rename there must bump the epoch
+    std::map<std::pair<KIID, KIID_PATH>, wxString> packageSuffixes;
+    bool                                           operator==( const MODEL_TEXT_CONTEXT& ) const = default;
 };
 
 std::optional<MODEL_TEXT_CONTEXT> CaptureTextContext( SCHEMATIC& aSchematic, const SCH_SHEET_LIST& aPaths )
@@ -138,6 +141,7 @@ std::optional<MODEL_TEXT_CONTEXT> CaptureTextContext( SCHEMATIC& aSchematic, con
     result.variantDescription = aSchematic.GetVariantDescription( result.variant );
     result.sheetCount = aSchematic.Root().CountSheets();
     result.variables = project.GetTextVars();
+    result.packageSuffixes = aSchematic.PackageRefSuffixes();
 
     for( const auto& field : project.GetProjectFile().m_TemplateFieldNames.GetResolvedTemplateFieldNames() )
         result.templateFields.push_back( field.m_Name );
@@ -732,7 +736,7 @@ void FACADE::Recalculate( SCHEMATIC& aSchematic, bool aRebuild,
                         directive->ClearConnectedRuleAreas();
 
                         for( SCH_RULE_AREA* area : areas )
-                            directive->AddConnectedRuleArea( area );
+                            area->AddDirective( directive );
 
                         differs = true;
                     }
@@ -1186,15 +1190,10 @@ std::vector<SCH_ITEM*> ITEM_VIEW::ConnectedItems() const
     if( !state || !state->Row( m_item ) )
         return result;
 
-    const auto& neighbors = state->engine.Published().Auxiliary().NeighborsOf();
-    const auto found = neighbors.find( m_item );
+    const std::vector<KIID> neighbors = state->engine.Published().Auxiliary().Neighbors( m_item );
+    result.reserve( neighbors.size() );
 
-    if( found == neighbors.end() )
-        return result;
-
-    result.reserve( found->second.size() );
-
-    for( const KIID& id : found->second )
+    for( const KIID& id : neighbors )
     {
         if( SCH_ITEM* item = state->Resolve( { id, m_item.inst } ) )
             result.push_back( item );

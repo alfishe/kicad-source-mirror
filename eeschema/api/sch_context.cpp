@@ -21,10 +21,7 @@
 #include <api/sch_context.h>
 #include <api/sch_api_save.h>
 
-#include <kiway_player.h>
 #include <sch_edit_frame.h>
-#include <tool/tool_manager.h>
-#include <tools/sch_actions.h>
 
 
 class SCH_EDIT_FRAME_CONTEXT : public SCH_CONTEXT
@@ -88,7 +85,7 @@ public:
 
     bool RevertToSaved() override
     {
-        return m_frame->ReloadCurrentDocument();
+        return m_frame->ReloadFromDisk();
     }
 
 private:

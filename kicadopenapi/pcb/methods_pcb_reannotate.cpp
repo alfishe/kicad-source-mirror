@@ -13,6 +13,9 @@
 #include <kicadopenapi_keepalive.h>
 #include <kicadopenapi_registry.h>
 #include <kicadopenapi_util.h>
+#include <project.h>
+#include <project/project_file.h>
+#include <ref_suffix_split.h>
 #include <tool/tool_manager.h>
 
 #include <algorithm>
@@ -158,6 +161,21 @@ KOPENAPI_RESULT h_pcb_reannotate( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
         }
     }
 
+    // Copies on reused sheets share a number: the open schematic names their suffixes
+    if( std::optional<KOPENAPI_METHOD> suffixes = KOPENAPI_REGISTRY::Get().Find( "sch_reference_suffixes" ) )
+    {
+        const KOPENAPI_RESULT sch = suffixes->handler( aCtx, nlohmann::json::object() );
+
+        if( sch.status == 200 )
+            options.SheetSuffixes = ParseRefSuffixes( sch.body.value( "table", std::string() ) );
+    }
+
+    if( const PROJECT* project = board->GetProject() )
+    {
+        options.SuffixMode = project->GetProjectFile().Get<bool>( "schematic.annotation.reused_sheet_suffixes" )
+                                     .value_or( false );
+    }
+
     std::vector<FOOTPRINT*> footprints( board->Footprints().begin(), board->Footprints().end() );
     BOARD_REANNOTATOR       reannotator( options );
     const bool              planned = reannotator.Plan( footprints );
@@ -196,6 +214,7 @@ KOPENAPI_RESULT h_pcb_reannotate( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
 
     nlohmann::json changes = nlohmann::json::array();
     nlohmann::json excluded = nlohmann::json::array();
+    nlohmann::json unknownSuffix = nlohmann::json::array();
     int            unchanged = 0;
     const bool     dryRun = aArgs.value( "dry_run", false );
     BOARD_COMMIT   commit( context->GetToolManager() );
@@ -204,6 +223,8 @@ KOPENAPI_RESULT h_pcb_reannotate( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
     {
         if( change.Action == EXCLUDE_REFDES )
             excluded.push_back( str( change.OldRefDesString ) );
+        else if( change.Action == UNKNOWN_SUFFIX_REFDES )
+            unknownSuffix.push_back( str( change.OldRefDesString ) );
         else if( change.Action == UPDATE_REFDES && change.NewRefDes != change.OldRefDesString )
             changes.push_back( { { "old", str( change.OldRefDesString ) },
                                  { "new", str( change.NewRefDes ) },
@@ -246,6 +267,9 @@ KOPENAPI_RESULT h_pcb_reannotate( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
 
     if( !bad.empty() )
         out["bad_refs"] = bad;
+
+    if( !unknownSuffix.empty() )
+        out["unknown_suffix"] = unknownSuffix;
 
     // the schematic follows (Update Schematic from PCB, references only) when it is open
     const nlohmann::json backAnnotate = aArgs.value( "back_annotate", nlohmann::json( "auto" ) );
@@ -308,7 +332,8 @@ KOPENAPI_REGISTER( "pcb_reannotate",
                    "front); front_prefix / back_prefix added (remove_*_prefix: removed). scope all / front / back, "
                    "or refs (only those). exclude: prefixes or references ending in *; exclude_locked; excluded "
                    "numbers are not reused. Empty / invalid references stay and are refused (409) unless force. "
-                   "Answers the changes, the sort order, excluded; dry_run previews. One undo step. "
+                   "Answers the changes, the sort order, excluded, unknown_suffix (text after the number that no sheet "
+                   "suffix of the open schematic explains: left as they are); dry_run previews. One undo step. "
                    "back_annotate (default auto: when a schematic is open) then renames the symbols too "
                    "(design_update_schematic, references only; its own undo step)",
                    R"json({"type":"object","properties":{

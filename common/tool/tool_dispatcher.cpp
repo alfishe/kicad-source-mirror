@@ -37,6 +37,7 @@
 #include <tool/action_menu.h>
 #include <view/view.h>
 #include <view/wx_view_controls.h>
+#include <geometry/geometry_utils.h>
 #include <eda_draw_frame.h>
 #include <core/kicad_algo.h>
 
@@ -542,8 +543,16 @@ std::optional<TOOL_EVENT> TOOL_DISPATCHER::pointerEvent( const INPUT& aInput, bo
 
     if( m_toolMgr->GetViewControls() )
     {
-        pos = m_toolMgr->GetViewControls()->GetMousePosition();
-        m_lastMousePosScreen = m_toolMgr->GetViewControls()->GetMousePosition( false );
+        if( aInput.screenPos )
+        {
+            m_lastMousePosScreen = *aInput.screenPos;
+            pos = GetClampedCoords( m_toolMgr->GetView()->ToWorld( m_lastMousePosScreen ) );
+        }
+        else
+        {
+            pos = m_toolMgr->GetViewControls()->GetMousePosition();
+            m_lastMousePosScreen = m_toolMgr->GetViewControls()->GetMousePosition( false );
+        }
 
         if( pos != m_lastMousePos )
         {
@@ -587,6 +596,8 @@ std::optional<TOOL_EVENT> TOOL_DISPATCHER::pointerEvent( const INPUT& aInput, bo
 
 bool TOOL_DISPATCHER::DispatchInput( const INPUT& aInput )
 {
+    m_lastInputTime = wxGetLocalTimeMillis();
+
     std::optional<TOOL_EVENT> evt;
     bool                      buttonEvents = false;
 
@@ -630,6 +641,9 @@ void TOOL_DISPATCHER::DispatchWxEvent( wxEvent& aEvent )
     KIPLATFORM::APP::ForceTimerMessagesToBeCreatedIfNecessary();
 
     wxEventType type = aEvent.GetEventType();
+
+    if( aEvent.IsKindOf( wxCLASSINFO( wxMouseEvent ) ) || aEvent.IsKindOf( wxCLASSINFO( wxKeyEvent ) ) )
+        m_lastInputTime = wxGetLocalTimeMillis();
 
     if( m_lastKeyCode > MAX_MOUSE_BUTTON && KIPLATFORM::UI::SupportsKeyState()
         && !wxGetKeyState( static_cast<wxKeyCode>( m_lastKeyCode ) ) )
@@ -681,6 +695,10 @@ void TOOL_DISPATCHER::DispatchWxEvent( wxEvent& aEvent )
         input.modifiers = decodeModifiers( me );
         input.heldButtons = HeldButtons();
         input.wheelRotation = me->GetWheelRotation();
+
+        // While a pointer is injected the tools follow it, not the user's mouse
+        if( ( type == wxEVT_MOTION || isMouseClick( type ) ) && !KIPLATFORM::UI::GetInjectedPointer() )
+            input.screenPos = VECTOR2D( me->GetPosition().x, me->GetPosition().y );
 
         for( const BUTTON_STATE* st : m_buttons )
         {
@@ -825,6 +843,12 @@ void TOOL_DISPATCHER::DispatchWxEvent( wxEvent& aEvent )
 
         wxLogTrace( kicadTraceToolStack, wxS( "TOOL_DISPATCHER::DispatchWxEvent - Handled: %s  %s" ),
                     ( handled ? wxS( "true" ) : wxS( "false" ) ), evt->Format() );
+    }
+    else if( type == KIGFX::WX_VIEW_CONTROLS::EVT_REFRESH_MOUSE )
+    {
+        // A zoom anchored at the cursor leaves the cursor's world position where it was, so no
+        // motion follows, yet the zoom the status bar shows has changed
+        m_toolMgr->UpdateUI( TOOL_EVENT( TC_MOUSE, TA_MOUSE_MOTION ) );
     }
 
     // pass the event to the GUI, it might still be interested in it

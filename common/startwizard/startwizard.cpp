@@ -18,12 +18,14 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <bitmaps.h>
 #include <build_version.h>
 #include <confirm.h>
 #include <eda_base_frame.h>
 #include <kiface_base.h>
 #include <pgm_base.h>
 #include <wx/display.h>
+#include <wx/generic/statbmpg.h>
 #include <wx/log.h>
 #include <wx/statline.h>
 #include <wx/wx.h>
@@ -74,15 +76,19 @@ public:
     void AddContent( wxPanel* aContent )
     {
         m_mainSizer->Add( aContent, 0, wxEXPAND );
+
+        // Measure before FitInside lays the content out at the width of a scrolled window not yet sized
+        m_contentMinSize = m_mainSizer->CalcMin();
         m_scrolledWindow->FitInside();
     }
 
     // Returns the minimum size of the scrolled content, independent of the page size.
-    wxSize GetContentMinSize() const { return m_mainSizer->CalcMin(); }
+    wxSize GetContentMinSize() const { return m_contentMinSize; }
 
 private:
     wxScrolledWindow* m_scrolledWindow;
     wxBoxSizer*       m_mainSizer;
+    wxSize            m_contentMinSize;
 };
 
 
@@ -116,6 +122,12 @@ public:
         helpSizer->Add( helpLabel, 0, wxLEFT | wxTOP | wxBOTTOM | wxALIGN_CENTER_VERTICAL, 5 );
         helpSizer->Add( helpLink, 0, wxRIGHT | wxTOP | wxBOTTOM | wxALIGN_CENTER_VERTICAL, 5 );
         m_mainSizer->Add( helpSizer, 0, wxEXPAND, 5 );
+
+        // Fill the height the taller pages give this one without ever making the wizard bigger
+        auto* splash = new wxGenericStaticBitmap( this, wxID_ANY, KiBitmapBundle( BITMAPS::splash ), wxDefaultPosition,
+                                                  wxSize( 1, 1 ), wxFULL_REPAINT_ON_RESIZE );
+        splash->SetScaleMode( wxStaticBitmap::Scale_AspectFit );
+        m_mainSizer->Add( splash, 1, wxEXPAND | wxALL, 5 );
 
         SetSizerAndFit( m_mainSizer );
     }

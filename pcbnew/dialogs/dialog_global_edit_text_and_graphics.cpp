@@ -145,7 +145,7 @@ DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS::DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS( PCB_
     m_fontCtrl->RefreshFonts();
 
     m_autoTextThickness->SetIsCheckButton();
-    m_autoTextThickness->SetBitmap( KiBitmapBundle( BITMAPS::edit_cmp_symb_links ) );
+    m_autoTextThickness->SetBitmap( KiBitmapBundle( BITMAPS::link ) );
 
     m_layerFilter->SetBoardFrame( m_parent );
     m_layerFilter->SetLayersHotkeys( false );
@@ -153,7 +153,7 @@ DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS::DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS( PCB_
 
     m_LayerCtrl->SetBoardFrame( m_parent );
     m_LayerCtrl->SetLayersHotkeys( false );
-    m_LayerCtrl->SetUndefinedLayerName( INDETERMINATE_ACTION );
+    m_LayerCtrl->SetAllowsIndeterminateState( INDETERMINATE_ACTION );
     m_LayerCtrl->Resync();
 
     m_grid->SetCellHighlightPenWidth( 0 );
@@ -380,7 +380,7 @@ bool DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS::TransferDataFromWindow()
     opt.selectedOnly = m_selectedItemsFilter->GetValue();
 
     if( m_layerFilterOpt->GetValue() && m_layerFilter->GetLayerSelection() != UNDEFINED_LAYER )
-        opt.layerFilter = ToLAYER_ID( m_layerFilter->GetLayerSelection() );
+        opt.layerFilter = m_layerFilter->GetLayerIDSelection();
 
     if( m_isBoardEditor && m_referenceFilterOpt->GetValue() )
         opt.referenceFilter = m_referenceFilter->GetValue();
@@ -390,8 +390,8 @@ bool DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS::TransferDataFromWindow()
 
     opt.setToLayerDefaults = !m_setToSpecifiedValues->GetValue();
 
-    if( m_LayerCtrl->GetLayerSelection() != UNDEFINED_LAYER )
-        opt.layer = ToLAYER_ID( m_LayerCtrl->GetLayerSelection() );
+    if( !m_LayerCtrl->IsIndeterminate() )
+        opt.layer = m_LayerCtrl->GetLayerIDSelection();
 
     if( !m_lineWidth.IsIndeterminate() )
         opt.lineWidth = m_lineWidth.GetIntValue();

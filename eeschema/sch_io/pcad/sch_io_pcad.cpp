@@ -947,7 +947,7 @@ wxString SCH_IO_PCAD::getLibName( const ::SCHEMATIC* aSchematic, const wxString&
 
     libName += wxT( "-pcad-import" );
 
-    return LIB_ID::FixIllegalChars( libName, true ).wx_str();
+    return LIB_ID::FixIllegalLibNicknameChars( libName ).wx_str();
 }
 
 
@@ -1327,7 +1327,7 @@ SCH_SHEET* SCH_IO_PCAD::LoadSchematicFile( const wxString& aFileName, ::SCHEMATI
                                            SCH_SHEET*             aAppendToMe,
                                            const std::map<std::string, UTF8>* aProperties )
 {
-    wxASSERT( !aFileName.IsEmpty() && aSchematic != nullptr );
+    wxCHECK( !aFileName.IsEmpty() && aSchematic != nullptr, nullptr );
 
     PCAD_SCH::SCHEMATIC pcad;
     PCAD_SCH::PCAD_SCH_PARSER parser;

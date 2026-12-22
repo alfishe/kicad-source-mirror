@@ -20,8 +20,10 @@
 
 #include "dialog_template_selector.h"
 #include <bitmaps.h>
+#include <core/kicad_algo.h>
 #include <kiplatform/environment.h>
 #include <kiplatform/ui.h>
+#include <lib_tree_model_adapter.h>
 #include <pgm_base.h>
 #include <settings/kicad_settings.h>
 #include <settings/settings_manager.h>
@@ -46,6 +48,35 @@
 
 static const wxChar* traceTemplateSelector = wxT( "KICAD_TEMPLATE_SELECTOR" );
 
+static constexpr int ID_TOGGLE_PINNED = wxID_HIGHEST + 1;
+
+// Stock IDs bring platform behaviour, a copy: responder on macOS and accelerator hints on GTK
+static constexpr int ID_DUPLICATE_TEMPLATE = wxID_HIGHEST + 2;
+static constexpr int ID_OPEN_TEMPLATE_FOLDER = wxID_HIGHEST + 3;
+
+
+DIALOG_TEMPLATE_SELECTOR::REFRESH_GUARD::REFRESH_GUARD( DIALOG_TEMPLATE_SELECTOR* aDialog ) :
+        m_dialog( aDialog )
+{
+    if( m_dialog->m_refreshPauseCount++ == 0 && m_dialog->m_refreshTimer.IsRunning() )
+    {
+        m_dialog->m_refreshTimer.Stop();
+        m_dialog->m_refreshPending = true;
+    }
+}
+
+
+DIALOG_TEMPLATE_SELECTOR::REFRESH_GUARD::~REFRESH_GUARD()
+{
+    wxASSERT( m_dialog->m_refreshPauseCount > 0 );
+
+    if( --m_dialog->m_refreshPauseCount == 0 && m_dialog->m_refreshPending )
+    {
+        m_dialog->m_refreshPending = false;
+        m_dialog->m_refreshTimer.StartOnce( 500 );
+    }
+}
+
 
 TEMPLATE_MRU_WIDGET::TEMPLATE_MRU_WIDGET( wxWindow* aParent, DIALOG_TEMPLATE_SELECTOR* aDialog,
                                           const wxString& aPath, const wxString& aTitle,
@@ -62,7 +93,7 @@ TEMPLATE_MRU_WIDGET::TEMPLATE_MRU_WIDGET( wxWindow* aParent, DIALOG_TEMPLATE_SEL
     icon->SetMinSize( FromDIP( wxSize( 16, 16 ) ) );
     sizer->Add( icon, 0, wxALIGN_CENTER_VERTICAL | wxLEFT | wxTOP | wxBOTTOM, 6 );
 
-    wxStaticText* label = new wxStaticText( this, wxID_ANY, aTitle );
+    wxStaticText* label = new wxStaticText( this, wxID_ANY, wxControl::EscapeMnemonics( aTitle ) );
     label->SetFont( KIUI::GetInfoFont( this ) );
     sizer->Add( label, 1, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, 6 );
 
@@ -118,6 +149,7 @@ TEMPLATE_WIDGET::TEMPLATE_WIDGET( wxWindow* aParent, DIALOG_TEMPLATE_SELECTOR* a
 {
     m_parent = aParent;
     m_dialog = aDialog;
+    m_pinned = false;
     m_category = CATEGORY::SYSTEM;
 
     // Set a small minimum size to allow the dialog to shrink
@@ -191,7 +223,7 @@ void TEMPLATE_WIDGET::SetTemplate( PROJECT_TEMPLATE* aTemplate )
 {
     m_currTemplate = aTemplate;
     m_titleLabel->SetFont( KIUI::GetInfoFont( this ).Bold() );
-    m_titleLabel->SetLabel( *aTemplate->GetTitle() );
+    m_titleLabel->SetLabelText( *aTemplate->GetTitle() );
 
     // Generate bitmap bundle from template icon bitmap (64x64)
     // so wxStaticBitmap can size itself to the closest match
@@ -226,6 +258,29 @@ void TEMPLATE_WIDGET::SetTemplate( PROJECT_TEMPLATE* aTemplate )
 }
 
 
+wxString TEMPLATE_WIDGET::GetTemplatePath() const
+{
+    if( !m_currTemplate )
+        return wxEmptyString;
+
+    wxFileName htmlFile = m_currTemplate->GetHtmlFile();
+    htmlFile.RemoveLastDir();
+    return htmlFile.GetPath();
+}
+
+
+void TEMPLATE_WIDGET::SetPinned( bool aPinned )
+{
+    m_pinned = aPinned;
+
+    if( !m_currTemplate )
+        return;
+
+    const wxString& title = *m_currTemplate->GetTitle();
+    m_titleLabel->SetLabelText( aPinned ? LIB_TREE_MODEL_ADAPTER::GetPinningSymbol() + title : title );
+}
+
+
 void TEMPLATE_WIDGET::SetDescription( const wxString& aDescription )
 {
     m_description = aDescription;
@@ -236,7 +291,7 @@ void TEMPLATE_WIDGET::SetDescription( const wxString& aDescription )
     if( displayDesc.Length() > 120 )
         displayDesc = displayDesc.Left( 120 ) + wxS( "..." );
 
-    m_descLabel->SetLabel( displayDesc );
+    m_descLabel->SetLabelText( displayDesc );
 }
 
 
@@ -258,7 +313,7 @@ void TEMPLATE_WIDGET::OnSize( wxSizeEvent& event )
         if( displayDesc.Length() > 120 )
             displayDesc = displayDesc.Left( 120 ) + wxS( "..." );
 
-        m_descLabel->SetLabel( displayDesc );
+        m_descLabel->SetLabelText( displayDesc );
         m_descLabel->Wrap( wrapWidth );
         Layout();
     }
@@ -289,24 +344,38 @@ void TEMPLATE_WIDGET::onRightClick( wxMouseEvent& event )
         return;
     }
 
+    // A refresh fired from the popup's nested event loop would destroy this widget under the menu
+    DIALOG_TEMPLATE_SELECTOR::REFRESH_GUARD refreshGuard( m_dialog );
+
     wxMenu menu;
     menu.Append( wxID_EDIT,
                  m_category == CATEGORY::USER ? _( "Edit Template" ) : _( "Open Template (Read-Only)" ) );
-    menu.Append( wxID_OPEN, _( "Open Template Folder" ) );
-    menu.Append( wxID_COPY, _( "Duplicate Template" ) );
+    menu.Append( ID_OPEN_TEMPLATE_FOLDER, _( "Open Template Folder" ) );
+    menu.Append( ID_DUPLICATE_TEMPLATE, _( "Duplicate Template" ) );
+    menu.AppendSeparator();
+    menu.Append( ID_TOGGLE_PINNED, m_pinned ? _( "Unpin Template" ) : _( "Pin Template" ) );
 
     menu.Bind( wxEVT_COMMAND_MENU_SELECTED,
                [this]( wxCommandEvent& evt )
                {
                    if( evt.GetId() == wxID_EDIT )
                        onEditTemplate( evt );
-                   else if( evt.GetId() == wxID_OPEN )
+                   else if( evt.GetId() == ID_OPEN_TEMPLATE_FOLDER )
                        onOpenFolder( evt );
-                   else if( evt.GetId() == wxID_COPY )
+                   else if( evt.GetId() == ID_DUPLICATE_TEMPLATE )
                        onDuplicateTemplate( evt );
+                   else if( evt.GetId() == ID_TOGGLE_PINNED )
+                       onTogglePinned( evt );
                } );
 
     PopupMenu( &menu );
+}
+
+
+void TEMPLATE_WIDGET::onTogglePinned( wxCommandEvent& event )
+{
+    if( m_currTemplate )
+        m_dialog->SetTemplatePinned( GetTemplatePath(), !m_pinned );
 }
 
 
@@ -365,6 +434,7 @@ void TEMPLATE_WIDGET::onDuplicateTemplate( wxCommandEvent& event )
     templatePath.RemoveLastDir();
     wxString srcTemplatePath = templatePath.GetPath();
     wxString srcTemplateName = m_currTemplate->GetPrjDirName();
+    DIALOG_TEMPLATE_SELECTOR::REFRESH_GUARD refreshGuard( m_dialog );
 
     wxTextEntryDialog nameDlg( m_dialog, _( "Enter name for the new template:" ), _( "Duplicate Template" ),
                                srcTemplateName + _( "_copy" ) );
@@ -493,6 +563,9 @@ DIALOG_TEMPLATE_SELECTOR::DIALOG_TEMPLATE_SELECTOR( wxWindow* aParent, const wxP
         m_recentTemplates( aRecentTemplates ),
         m_searchTimer( this ),
         m_refreshTimer( this ),
+        m_refreshPauseCount( 0 ),
+        m_refreshPending( false ),
+        m_wasDeactivated( false ),
         m_watcher( nullptr ),
         m_webviewPanel( nullptr ),
         m_loadingExternalHtml( false ),
@@ -514,6 +587,9 @@ DIALOG_TEMPLATE_SELECTOR::DIALOG_TEMPLATE_SELECTOR( wxWindow* aParent, const wxP
     m_searchCtrl->ShowSearchButton( true );
     m_searchCtrl->ShowCancelButton( true );
 
+    // A restored search string fires no text event, so it would never filter the list
+    OptOut( m_searchCtrl );
+
     // The browsed-path label shrinks below its text width and ellipsizes, using the smaller
     // info font; neither is expressible in the form so they are applied to the base widget here.
     m_browsedPathLabel->SetFont( KIUI::GetInfoFont( this ) );
@@ -523,13 +599,26 @@ DIALOG_TEMPLATE_SELECTOR::DIALOG_TEMPLATE_SELECTOR( wxWindow* aParent, const wxP
     Bind( wxEVT_TIMER, &DIALOG_TEMPLATE_SELECTOR::OnRefreshTimer, this, m_refreshTimer.GetId() );
     Bind( wxEVT_FSWATCHER, &DIALOG_TEMPLATE_SELECTOR::OnFileSystemEvent, this );
     Bind( wxEVT_SYS_COLOUR_CHANGED, &DIALOG_TEMPLATE_SELECTOR::OnSysColourChanged, this );
+    Bind( wxEVT_ACTIVATE, &DIALOG_TEMPLATE_SELECTOR::OnActivate, this );
     m_scrolledTemplates->Bind( wxEVT_SIZE, &DIALOG_TEMPLATE_SELECTOR::OnScrolledTemplatesSize, this );
+
+    // The filter persists through KICAD_SETTINGS, whose value is checked against the browsed path below
+    OptOut( m_filterChoice );
 
     // Set initial filter based on saved setting
     KICAD_SETTINGS* settings = Pgm().GetSettingsManager().GetAppSettings<KICAD_SETTINGS>( "kicad" );
 
     if( settings )
     {
+        // Pins of deleted or moved templates would otherwise linger in the settings forever
+        for( const wxString& path : settings->m_PinnedTemplates )
+        {
+            if( wxDirExists( path ) && !alg::contains( m_pinnedTemplates, path ) )
+                m_pinnedTemplates.push_back( path );
+        }
+
+        settings->m_PinnedTemplates = m_pinnedTemplates;
+
         int filterChoice = settings->m_TemplateFilterChoice;
 
         if( filterChoice >= 0 && filterChoice < static_cast<int>( m_filterChoice->GetCount() ) )
@@ -701,6 +790,8 @@ void DIALOG_TEMPLATE_SELECTOR::BuildTemplateList()
     m_templateWidgets.clear();
     m_templates.clear();
 
+    m_builtAt = wxDateTime::Now();
+
     auto scanDirectory =
             [this]( const wxString& aPath, TEMPLATE_WIDGET::CATEGORY aCategory )
             {
@@ -715,19 +806,26 @@ void DIALOG_TEMPLATE_SELECTOR::BuildTemplateList()
                 wxLogTrace( traceTemplateSelector, "Scanning directory: %s (category=%d)", aPath,
                             static_cast<int>( aCategory ) );
 
+                auto addTemplate =
+                        [&]( const wxString& aTemplatePath )
+                        {
+                            auto templ = std::make_unique<PROJECT_TEMPLATE>( aTemplatePath );
+                            wxString description = templ->GetError().IsEmpty()
+                                                           ? ExtractDescription( templ->GetHtmlFile() )
+                                                           : templ->GetError();
+
+                            TEMPLATE_WIDGET* widget = new TEMPLATE_WIDGET( m_scrolledTemplates, this );
+                            widget->SetTemplate( templ.get() );
+                            widget->SetDescription( description );
+                            widget->SetCategory( aCategory );
+
+                            m_templates.push_back( std::move( templ ) );
+                            m_templateWidgets.push_back( widget );
+                        };
+
                 if( dir.HasSubDirs( "meta" ) )
                 {
-                    auto templ = std::make_unique<PROJECT_TEMPLATE>( aPath );
-                    wxFileName htmlFile = templ->GetHtmlFile();
-                    wxString description = ExtractDescription( htmlFile );
-
-                    TEMPLATE_WIDGET* widget = new TEMPLATE_WIDGET( m_scrolledTemplates, this );
-                    widget->SetTemplate( templ.get() );
-                    widget->SetDescription( description );
-                    widget->SetCategory( aCategory );
-
-                    m_templates.push_back( std::move( templ ) );
-                    m_templateWidgets.push_back( widget );
+                    addTemplate( aPath );
                 }
                 else
                 {
@@ -746,20 +844,7 @@ void DIALOG_TEMPLATE_SELECTOR::BuildTemplateList()
                         metaTest.AppendDir( METADIR );
 
                         if( metaTest.DirExists() )
-                        {
-                            auto templ = std::make_unique<PROJECT_TEMPLATE>( subFull );
-                            wxFileName htmlFile = templ->GetHtmlFile();
-                            wxString description = templ->GetError().IsEmpty() ? ExtractDescription( htmlFile ) : templ->GetError();
-
-                            TEMPLATE_WIDGET* widget =
-                                    new TEMPLATE_WIDGET( m_scrolledTemplates, this );
-                            widget->SetTemplate( templ.get() );
-                            widget->SetDescription( description );
-                            widget->SetCategory( aCategory );
-
-                            m_templates.push_back( std::move( templ ) );
-                            m_templateWidgets.push_back( widget );
-                        }
+                            addTemplate( subFull );
 
                         cont = dir.GetNext( &subName );
                     }
@@ -777,31 +862,10 @@ void DIALOG_TEMPLATE_SELECTOR::BuildTemplateList()
     // points at a custom location.  Treated as a built-in, not a user template.
     scanDirectory( m_defaultTemplatesPath, TEMPLATE_WIDGET::CATEGORY::SYSTEM );
 
-    // Sort alphabetically with "Default" first
-    std::sort( m_templateWidgets.begin(), m_templateWidgets.end(),
-               []( TEMPLATE_WIDGET* a, TEMPLATE_WIDGET* b )
-               {
-                   wxString titleA = *a->GetTemplate()->GetTitle();
-                   wxString titleB = *b->GetTemplate()->GetTitle();
-                   int      cmp = titleA.CmpNoCase( titleB );
-
-                   if( cmp == 0 )
-                       return false;
-
-                   if( titleA.CmpNoCase( "default" ) == 0 )
-                       return true;
-                   else if( titleB.CmpNoCase( "default" ) == 0 )
-                       return false;
-
-                   return cmp < 0;
-               } );
-
     for( TEMPLATE_WIDGET* widget : m_templateWidgets )
-    {
-        m_sizerTemplateList->Add( widget, 0, wxEXPAND | wxBOTTOM, 8 );
-    }
+        widget->SetPinned( IsTemplatePinned( widget->GetTemplatePath() ) );
 
-    ApplyFilter();
+    SortTemplateWidgets();
 
     // Force initial sizing of widgets after layout
     CallAfter(
@@ -812,6 +876,55 @@ void DIALOG_TEMPLATE_SELECTOR::BuildTemplateList()
             } );
 
     wxLogTrace( traceTemplateSelector, "BuildTemplateList() found %zu templates", m_templateWidgets.size() );
+}
+
+
+void DIALOG_TEMPLATE_SELECTOR::SortTemplateWidgets()
+{
+    std::sort( m_templateWidgets.begin(), m_templateWidgets.end(),
+               []( TEMPLATE_WIDGET* a, TEMPLATE_WIDGET* b )
+               {
+                   return TemplateListLess( *a->GetTemplate()->GetTitle(), a->IsPinned(),
+                                            *b->GetTemplate()->GetTitle(), b->IsPinned() );
+               } );
+
+    m_sizerTemplateList->Clear( false );
+
+    for( TEMPLATE_WIDGET* widget : m_templateWidgets )
+        m_sizerTemplateList->Add( widget, 0, wxEXPAND | wxBOTTOM, 8 );
+
+    ApplyFilter();
+}
+
+
+bool DIALOG_TEMPLATE_SELECTOR::IsTemplatePinned( const wxString& aPath ) const
+{
+    return alg::contains( m_pinnedTemplates, aPath );
+}
+
+
+void DIALOG_TEMPLATE_SELECTOR::SetTemplatePinned( const wxString& aPath, bool aPinned )
+{
+    if( aPath.IsEmpty() || aPinned == IsTemplatePinned( aPath ) )
+        return;
+
+    if( aPinned )
+        m_pinnedTemplates.push_back( aPath );
+    else
+        m_pinnedTemplates.erase( std::remove( m_pinnedTemplates.begin(), m_pinnedTemplates.end(), aPath ),
+                                 m_pinnedTemplates.end() );
+
+    if( KICAD_SETTINGS* settings = Pgm().GetSettingsManager().GetAppSettings<KICAD_SETTINGS>( "kicad" ) )
+        settings->m_PinnedTemplates = m_pinnedTemplates;
+
+    // A browsed directory can list the same template a second time
+    for( TEMPLATE_WIDGET* widget : m_templateWidgets )
+    {
+        if( widget->GetTemplatePath() == aPath )
+            widget->SetPinned( aPinned );
+    }
+
+    SortTemplateWidgets();
 }
 
 
@@ -885,23 +998,13 @@ void DIALOG_TEMPLATE_SELECTOR::OnSearchTimer( wxTimerEvent& event )
 
 void DIALOG_TEMPLATE_SELECTOR::OnRefreshTimer( wxTimerEvent& event )
 {
-    wxString selectedPath;
-
-    if( m_selectedWidget && m_selectedWidget->GetTemplate() )
+    if( m_refreshPauseCount > 0 )
     {
-        wxFileName htmlFile = m_selectedWidget->GetTemplate()->GetHtmlFile();
-        htmlFile.RemoveLastDir();
-        selectedPath = htmlFile.GetPath();
+        m_refreshPending = true;
+        return;
     }
 
-    // Clear pointers before destroying widgets to avoid dangling pointers
-    m_selectedWidget = nullptr;
-    m_selectedTemplate = nullptr;
-
-    BuildTemplateList();
-
-    if( !selectedPath.IsEmpty() )
-        SelectTemplateByPath( selectedPath );
+    RefreshTemplateList();
 }
 
 
@@ -1074,7 +1177,10 @@ void DIALOG_TEMPLATE_SELECTOR::SetupFileWatcher()
 
                 if( dir.DirExists() )
                 {
-                    m_watcher->Add( dir );
+                    // Reading a watched path raises an access event, which would refresh the list forever
+                    int events = wxFSW_EVENT_ALL & ~wxFSW_EVENT_ACCESS;
+
+                    m_watcher->Add( dir, events );
                     wxLogTrace( traceTemplateSelector, "Watching %s templates: %s", aLabel, aPath );
                 }
             };
@@ -1127,9 +1233,79 @@ void DIALOG_TEMPLATE_SELECTOR::OnFileSystemEvent( wxFileSystemWatcherEvent& even
     CallAfter(
             [this]()
             {
+                if( m_refreshPauseCount > 0 )
+                {
+                    m_refreshPending = true;
+                    return;
+                }
+
                 m_refreshTimer.Stop();
                 m_refreshTimer.StartOnce( 500 );
             } );
+}
+
+
+void DIALOG_TEMPLATE_SELECTOR::OnActivate( wxActivateEvent& aEvent )
+{
+    aEvent.Skip();
+
+    // Template metadata is edited in other applications, so rescan when the user comes back
+    if( !aEvent.GetActive() )
+    {
+        m_wasDeactivated = true;
+        return;
+    }
+
+    if( !m_wasDeactivated )
+        return;
+
+    m_wasDeactivated = false;
+
+    wxLogNull logNo;
+    bool      changed = false;
+
+    auto isNew =
+            [this]( const wxFileName& aFile )
+            {
+                wxDateTime modified = aFile.GetModificationTime();
+
+                // Inclusive, since both times may be truncated to whole seconds
+                return modified.IsValid() && !modified.IsEarlierThan( m_builtAt );
+            };
+
+    for( const std::unique_ptr<PROJECT_TEMPLATE>& templ : m_templates )
+    {
+        wxString   metaPath = templ->GetHtmlFile().GetPath();
+        wxDateTime dirTime = wxFileName::DirName( metaPath ).GetModificationTime();
+        wxDir      dir;
+        wxString   name;
+
+        // The directory time catches deleted and renamed files, and a missing directory counts as changed
+        changed = !dirTime.IsValid() || !dirTime.IsEarlierThan( m_builtAt );
+
+        if( !changed && dir.Open( metaPath ) )
+        {
+            for( bool cont = dir.GetFirst( &name, wxEmptyString, wxDIR_FILES ); cont && !changed;
+                 cont = dir.GetNext( &name ) )
+            {
+                changed = isNew( wxFileName( metaPath, name ) );
+            }
+        }
+
+        if( changed )
+            break;
+    }
+
+    if( !changed )
+        return;
+
+    if( m_refreshPauseCount > 0 )
+    {
+        m_refreshPending = true;
+        return;
+    }
+
+    m_refreshTimer.StartOnce( 500 );
 }
 
 
@@ -1229,10 +1405,12 @@ void DIALOG_TEMPLATE_SELECTOR::RefreshTemplateList()
     m_selectedWidget = nullptr;
     m_selectedTemplate = nullptr;
 
+    // The recent list stays visible outside Preview, so drop entries whose template is gone
+    BuildMRUList();
     BuildTemplateList();
 
     if( !selectedPath.IsEmpty() )
-        SelectTemplateByPath( selectedPath );
+        SelectTemplateByPath( selectedPath, m_state != DialogState::Preview );
 }
 
 
@@ -1338,8 +1516,13 @@ void DIALOG_TEMPLATE_SELECTOR::onBrowseClicked( wxCommandEvent& aEvent )
     if( startPath.IsEmpty() )
         startPath = m_userTemplatesPath;
 
+#ifdef __WXMAC__
+    wxDirDialog dirDialog( this, _( "Select Templates Folder" ), startPath,
+                           wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST );
+#else
     wxDirDialog dirDialog( this, _( "Select Templates Directory" ), startPath,
                            wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST );
+#endif
 
     if( dirDialog.ShowModal() != wxID_OK )
         return;
@@ -1388,7 +1571,7 @@ void DIALOG_TEMPLATE_SELECTOR::updateBrowsedPathLabel()
     if( m_browsedTemplatesPath.IsEmpty() )
         m_browsedPathLabel->SetLabel( _( "(no other directory)" ) );
     else
-        m_browsedPathLabel->SetLabel( m_browsedTemplatesPath );
+        m_browsedPathLabel->SetLabelText( m_browsedTemplatesPath );
 
     if( m_clearBrowseButton )
         m_clearBrowseButton->Enable( !m_browsedTemplatesPath.IsEmpty() );

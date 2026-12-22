@@ -318,7 +318,7 @@ PCB_VIA* SPECCTRA_DB::makeVIA( WIRE_VIA* aVia, PADSTACK* aPadstack, const POINT&
         via->SetLayerPair( m_pcbLayer2kicad[ topLayerNdx ], m_pcbLayer2kicad[ botLayerNdx ] );
     }
 
-    wxASSERT( via );
+    wxCHECK( via, nullptr );
 
     via->SetNetCode( aNetCode );
 
@@ -365,7 +365,7 @@ void SPECCTRA_DB::FromSESSION( BOARD* aBoard, COMMIT& aCommit )
     // A single unresolvable place, wire, or via (e.g. a uniquified fiducial id or an unknown layer
     // from a foreign router) must not sink the whole session, so skipped items are counted and
     // reported once at the end.
-    int skipped = 0;
+    m_skippedCount = 0;
 
     if( m_session->placement )
     {
@@ -383,7 +383,7 @@ void SPECCTRA_DB::FromSESSION( BOARD* aBoard, COMMIT& aCommit )
 
                 if( !footprint )
                 {
-                    ++skipped;
+                    ++m_skippedCount;
                     continue;
                 }
 
@@ -391,7 +391,7 @@ void SPECCTRA_DB::FromSESSION( BOARD* aBoard, COMMIT& aCommit )
                     continue;
 
                 UNIT_RES* resolution = place.GetUnits();
-                wxASSERT( resolution );
+                wxCHECK2( resolution, continue );
 
                 aCommit.Modify( footprint );
 
@@ -440,7 +440,7 @@ void SPECCTRA_DB::FromSESSION( BOARD* aBoard, COMMIT& aCommit )
     // Item-local failures (unknown layer id, missing padstack) throw from the make* helpers; run
     // each item through this guard so one bad wire or via is dropped instead of aborting.
     auto skipOnError =
-            [&skipped]( auto&& aBuild )
+            [this]( auto&& aBuild )
             {
                 try
                 {
@@ -448,7 +448,7 @@ void SPECCTRA_DB::FromSESSION( BOARD* aBoard, COMMIT& aCommit )
                 }
                 catch( const IO_ERROR& )
                 {
-                    ++skipped;
+                    ++m_skippedCount;
                 }
             };
 
@@ -547,21 +547,27 @@ void SPECCTRA_DB::FromSESSION( BOARD* aBoard, COMMIT& aCommit )
         }
     }
 
-    if( skipped > 0 )
+    if( m_skippedCount > 0 )
     {
-        wxLogWarning( wxString::Format( _( "%d session item(s) were skipped due to unresolved "
-                                           "reference, layer, or padstack." ), skipped ) );
+        ReportWarning( m_reporter, wxString::Format( _( "%d session item(s) were skipped due to unresolved "
+                                                        "reference, layer, or padstack." ),
+                                                     m_skippedCount ) );
     }
 }
 
 
-bool ImportSpecctraSession( BOARD* aBoard, const wxString& fullFileName, COMMIT& aCommit )
+bool ImportSpecctraSession( BOARD* aBoard, const wxString& fullFileName, COMMIT& aCommit,
+                            REPORTER* aReporter, int* aSkippedCount )
 {
     SPECCTRA_DB db;
     LOCALE_IO   toggle;
 
+    db.SetReporter( aReporter );
     db.LoadSESSION( fullFileName );
     db.FromSESSION( aBoard, aCommit );
+
+    if( aSkippedCount )
+        *aSkippedCount = db.GetSkippedCount();
 
     return true;
 }

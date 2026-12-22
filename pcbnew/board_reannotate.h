@@ -22,12 +22,15 @@
 #pragma once
 
 #include <functional>
+#include <map>
+#include <optional>
 #include <set>
 #include <vector>
 
 #include <kiid.h>
 #include <lib_id.h>
 #include <math/vector2d.h>
+#include <ref_suffix_split.h>
 #include <wx/string.h>
 
 class FOOTPRINT;
@@ -48,7 +51,8 @@ enum ACTION_CODE
     UPDATE_REFDES,
     EMPTY_REFDES,
     INVALID_REFDES,
-    EXCLUDE_REFDES
+    EXCLUDE_REFDES,
+    UNKNOWN_SUFFIX_REFDES
 };
 
 struct REFDES_CHANGE
@@ -58,6 +62,8 @@ struct REFDES_CHANGE
     wxString     OldRefDesString;   // What the old refdes preamble + number was
     bool         Front;             // True if on the front of the board
     ACTION_CODE  Action;            // Used to skip (if #, etc)
+    wxString     Suffix;            // Sheet suffix kept after the new number
+    KIID         Representative;    // Footprint whose new base this one takes
 };
 
 struct REFDES_INFO
@@ -70,6 +76,10 @@ struct REFDES_INFO
     int         roundedx, roundedy; // The coordinates after rounding.
     ACTION_CODE Action;             // Used to skip (if #, etc)
     LIB_ID      FPID;
+    wxString    Suffix;             // Sheet suffix of a copy on a reused sheet
+    KIID        Representative;     // Copy whose placement numbers the base this one shares
+    bool        Shared;             // One of the copies on reused sheets that share a base
+    bool        Held;               // Locked or explicitly excluded, so copies sharing its base keep theirs too
 };
 
 struct REFDES_PREFIX_INFO
@@ -109,6 +119,13 @@ struct REANNOTATE_OPTIONS
     std::vector<wxString> Exclude;  ///< prefixes, or references with a trailing *
 
     std::function<bool( const FOOTPRINT* )> IsSelected;
+
+    /// The schematic's sheet suffixes; unset when there is no schematic to ask, then suffixed
+    /// references stay as they are.
+    std::optional<SHEET_REF_SUFFIXES> SheetSuffixes;
+
+    /// The project numbers reused sheets by suffix (SCHEMATIC_SETTINGS::m_AnnotateReusedSheetSuffixes).
+    bool SuffixMode = false;
 };
 
 
@@ -139,6 +156,9 @@ public:
     bool TooManyErrors() const { return m_tooManyErrors; }
 
 private:
+    /// Give the copies on reused sheets that share a base one action, and collect their suffixes.
+    void resolveSharedBases();
+
     void buildUnavailableRefsList();
 
     void buildChangeArray( std::vector<REFDES_INFO>& aFootprints, unsigned int aStartRefDes,
@@ -154,4 +174,9 @@ private:
     std::vector<REFDES_PREFIX_INFO> m_refDesPrefixInfos;
     std::vector<wxString>           m_duplicates;
     bool                            m_tooManyErrors = false;
+
+    std::map<KIID, std::vector<wxString>> m_groupSuffixes;  // Suffixes of the copies each representative numbers
+    std::map<KIID, wxString>              m_newBases;
+    std::set<wxString>                    m_takenRefs;      // Kept and assigned references
+    std::set<wxString>                    m_suffixedRefs;   // The taken references that end in a sheet suffix
 };

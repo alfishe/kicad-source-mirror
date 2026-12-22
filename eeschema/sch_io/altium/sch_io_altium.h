@@ -22,6 +22,7 @@
 #define _SCH_IO_ALTIUM_H_
 
 #include <memory>
+#include <set>
 #include <sch_sheet_path.h>
 #include <vector>
 #include <sch_io/sch_io.h>
@@ -29,10 +30,12 @@
 #include <wx/filename.h>
 #include <wx/gdicmn.h>
 #include <case_insensitive_map.h>
+#include <io/altium/altium_project_variants.h>
 
 #include "altium_parser_sch.h"
 
 class SYMBOL;
+class SCH_DIRECTIVE_LABEL;
 class SCH_SYMBOL;
 class SCH_SHEET;
 class TITLE_BLOCK;
@@ -97,6 +100,8 @@ public:
     SCH_SHEET* LoadSchematicProject( SCHEMATIC*                         aSchematic,
                                      const std::map<std::string, UTF8>* aProperties );
 
+    std::vector<LIB_SYMBOL*> GetImportedCachedLibrarySymbols() override;
+
     // unimplemented functions. Will trigger a not_implemented IO error.
     //void SaveLibrary( const wxString& aFileName, const PROPERTIES* aProperties = NULL ) override;
 
@@ -132,6 +137,14 @@ public:
 
     void ParseAltiumSch( const wxString& aFileName );
 
+    /// Give a sheet whose source file is missing an empty screen with a file of its own; aMissingFile
+    /// is empty for a converted signal harness.
+    void attachEmptySheetScreen( SCH_SHEET* aSheet, const wxString& aMissingFile );
+
+    /// Claim a file in the project folder for a sheet screen that neither the root nor another sheet
+    /// holds, suffixing aStem as needed.
+    wxString claimSheetFile( const wxString& aStem );
+
     /// Remove sheet symbols referencing a parse-stack file (an unrepresentable cycle), converting
     /// their pins to hierarchical labels and clearing their sheet-instance records.
     void pruneCyclicSheets( const std::vector<SCH_SHEET*>& aCyclicSheets, SCH_SCREEN* aScreen );
@@ -156,6 +169,19 @@ private:
     void EnsureSheetSymbolNames();
     wxFileName ResolveSheetFileName( const wxString& aParentPath, const wxString& aSheetFileName ) const;
     void NormalizeRepeatedSheetInstances();
+
+    /**
+     * Name power nets after their net labels, as Altium does unless Power Port Names Take
+     * Priority is set. A power pin outranks a local label here, so the label becomes global
+     * wherever that cannot change connectivity.
+     */
+    void NameNetsAfterNetLabels();
+
+    /**
+     * Make net labels global where the project's net identifier scope joins them across sheets,
+     * which a local label cannot do.
+     */
+    void ApplyNetIdentifierScope( ALTIUM_NET_SCOPE aScope );
     void AddTextBox( const ASCH_TEXT_FRAME* aElem );
     void AddLibTextBox( const ASCH_TEXT_FRAME* aElem, std::vector<LIB_SYMBOL*>& aSymbol = nullsym,
                         std::vector<int>& aFontSize = nullint );
@@ -200,9 +226,10 @@ private:
     void ParseSheetName( const std::map<wxString, wxString>& aProperties );
     void ParseFileName( const std::map<wxString, wxString>& aProperties );
     void ParseDesignator( const std::map<wxString, wxString>& aProperties );
-    void ParseLibDesignator( const std::map<wxString, wxString>& aProperties, std::vector<LIB_SYMBOL*>& aSymbol  = nullsym, std::vector<int>& aFontSize = nullint );
+    void ParseLibDesignator( const std::map<wxString, wxString>& aProperties, std::vector<LIB_SYMBOL*>& aSymbols  = nullsym, std::vector<int>& aFontSize = nullint );
     void ParseBusEntry( const std::map<wxString, wxString>& aProperties );
     void ParseParameter( const std::map<wxString, wxString>& aProperties );
+    void ParseParameterSet( int aIndex, const std::map<wxString, wxString>& aProperties );
     void ParseLibParameter( const std::map<wxString, wxString>& aProperties, std::vector<LIB_SYMBOL*>& aSymbol  = nullsym, std::vector<int>& aFontSize = nullint );
     void ParseImplementationList( int aIndex, const std::map<wxString, wxString>& aProperties );
     void ParseImplementation( const std::map<wxString, wxString>& aProperties, std::vector<LIB_SYMBOL*>& aSymbol  = nullsym );
@@ -216,6 +243,8 @@ private:
 
     void fixupSymbolPinNameNumbers( SYMBOL* aSymbol );
 
+    void retainSourceLibrarySymbol( int aIndex, const LIB_SYMBOL& aSymbol );
+
     // Symbol caching
     void ensureLoadedLibrary( const wxString& aLibraryPath, const std::map<std::string, UTF8>* aProperties );
     long long getLibraryTimestamp( const wxString& aLibraryPath ) const;
@@ -228,6 +257,7 @@ private:
     wxString       m_rootFilepath;      // The file path of the root sheet being imported
     SCH_SHEET*     m_rootSheet;         // The root sheet of the schematic being loaded..
     SCH_SHEET_PATH m_sheetPath;
+    std::set<wxString> m_unsetSheetParams;   // Sheet parameters Altium leaves as "*"
     SCHEMATIC*     m_schematic;         // Passed to Load(), the schematic object being loaded
     wxString       m_libName;           // Library name to save symbols
     bool           m_isIntLib;          // Flag to indicate Integrated Library
@@ -241,11 +271,17 @@ private:
     std::map<int, SCH_SHEET*>          m_sheets;
     std::map<int, LIB_SYMBOL*>         m_libSymbols;        // every symbol has its unique lib_symbol
 
+    // Source library definitions, since a same-named library part can replace the placed copy
+    std::map<wxString, std::unique_ptr<LIB_SYMBOL>> m_importedLibSymbols;
+
     std::map<wxString, LIB_SYMBOL*>    m_powerSymbols;
+    std::set<wxString>                 m_powerPortNames;
+    bool                               m_hasSheetEntriesOrPorts = false;
     std::vector<ASCH_STORAGE_FILE>     m_altiumStorage;
     std::vector<ASCH_ADDITIONAL_FILE>  m_altiumAdditional;
 
     std::map<int, ASCH_SYMBOL>         m_altiumComponents;
+    std::map<int, SCH_DIRECTIVE_LABEL*> m_altiumParameterSets;
     std::map<int, ASCH_TEMPLATE>       m_altiumTemplates;
     std::map<int, int>                 m_altiumImplementationList;
     std::vector<ASCH_PORT>             m_altiumPortsCurrentSheet; // we require all connections first
@@ -267,12 +303,36 @@ private:
     // Persists across sheets so variant application can match by Altium UniqueId
     std::map<const SCH_SYMBOL*, wxString> m_altiumSymbolToUid;
 
+    // Special strings sheet text refers to, which Altium resolves to nothing when no value exists
+    std::set<wxString> m_sheetSpecialStrings;
+
     // Cache the error messages to avoid duplicate messages
     std::unordered_map<wxString, SEVERITY > m_errorMessages;
 
     // Canonical parse-stack paths, ref-counted so a multi-page block holds all sibling members at
     // once. Breaks cyclic OrCad sheet references. See PARSE_FILE_GUARD.
     std::map<wxString, int> m_parsingFiles;
+
+    // Fully parsed sub-sheet screens by their ordered source files, shared by repeated channels
+    std::map<std::vector<wxString>, SCH_SCREEN*> m_loadedScreens;
+
+    // Empty screens of sheets whose source file is missing, by their KiCad file path
+    std::map<wxString, SCH_SCREEN*> m_missingScreens;
+
+    // The lower-cased files the sheet screens claimed
+    std::set<wxString> m_sheetFiles;
+
+    // The file the root or first project sheet is saved as, which no other sheet may take
+    wxString m_rootSheetFile;
+
+    // Parse keys of the source files read so far
+    std::set<wxString> m_parsedFiles;
+
+    // Lower-cased parse keys of the source files some sheet symbol shows
+    std::set<wxString> m_subsheetFiles;
+
+    // The schematic documents a project lists, which its sheet symbols name wherever they are
+    std::vector<wxFileName> m_projectDocuments;
 
     friend struct PARSE_FILE_GUARD;
 };

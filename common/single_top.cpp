@@ -92,6 +92,8 @@ static struct PGM_SINGLE_TOP : public PGM_BASE
         // Web API goes first: no request may reach frames that are about to be destroyed
         m_openapi.reset();
 
+        // Library preloads aren't in the threadpool, but KIWAY::OnKifaceEnd() will cancel them
+
         Kiway.OnKiwayEnd();
 
         m_api_server.reset();
@@ -112,9 +114,16 @@ static struct PGM_SINGLE_TOP : public PGM_BASE
 
         if( GIT_BACKEND* backend = GetGitBackend() )
         {
-            backend->Shutdown();
-            delete backend;
-            SetGitBackend( nullptr );
+            // A worker that wakes during the rest of teardown still finds the backend
+            if( backend->Shutdown() )
+            {
+                delete backend;
+                SetGitBackend( nullptr );
+            }
+            else
+            {
+                m_git_abandoned = true;
+            }
         }
     }
 
@@ -248,6 +257,8 @@ struct APP_SINGLE_TOP : public wxApp
         // pointer out from under them. See https://gitlab.com/kicad/code/kicad/-/issues/23373
         int ret = wxApp::OnExit();
         program.OnPgmExit();
+        program.ExitIfTeardownUnsafe();
+
         return ret;
     }
 
@@ -264,38 +275,14 @@ struct APP_SINGLE_TOP : public wxApp
             Pgm().HandleException( std::current_exception() );
         }
 
+        program.SetRunResult( ret );
+
         return ret;
     }
 
     int FilterEvent( wxEvent& aEvent ) override
     {
-        if( aEvent.GetEventType() == wxEVT_SHOW )
-        {
-            wxShowEvent& event = static_cast<wxShowEvent&>( aEvent );
-            wxDialog*    dialog = dynamic_cast<wxDialog*>( event.GetEventObject() );
-
-            std::vector<void*>& dlgs = Pgm().m_ModalDialogs;
-
-            if( dialog )
-            {
-                if( event.IsShown() && dialog->IsModal() )
-                {
-                    dlgs.push_back( dialog );
-                }
-                // Under GTK, sometimes the modal flag is cleared before hiding
-                else if( !event.IsShown() && !dlgs.empty()  )
-                {
-                    // If we close the expected dialog, remove it from our stack
-                    if( dlgs.back() == dialog )
-                        dlgs.pop_back();
-                    // If an out-of-order, remove all dialogs added after the closed one
-                    else if( auto it = std::find( dlgs.begin(), dlgs.end(), dialog ); it != dlgs.end() )
-                        dlgs.erase( it, dlgs.end() );
-                }
-            }
-        }
-
-        return Event_Skip;
+        return Pgm().FilterAppEvent( aEvent );
     }
 
     void OnUnhandledException() override
@@ -398,9 +385,9 @@ bool PGM_SINGLE_TOP::OnPgmInit()
 
 #if !defined(BUILD_KIWAY_DLL)
 
-    // Only bitmap2component and pcb_calculator use this code currently, as they
-    // are not split to use single_top as a link image separate from a *.kiface.
-    // i.e. they are single part link images so don't need to load a *.kiface.
+    // Only pcb_calculator uses this code currently, as it is not split to use
+    // single_top as a link image separate from a *.kiface.
+    // i.e. it is a single part link image so doesn't need to load a *.kiface.
 
     // Get the getter, it is statically linked into this binary image.
     KIFACE_GETTER_FUNC* ki_getter = &KIFACE_GETTER;

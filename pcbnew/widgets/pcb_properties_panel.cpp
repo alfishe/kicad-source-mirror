@@ -60,6 +60,7 @@
 #include <pad.h>
 #include <footprint.h>
 #include <pcb_field.h>
+#include <zone_settings.h>
 #include <template_fieldnames.h>
 #include <settings/color_settings.h>
 #include <string_utils.h>
@@ -674,8 +675,7 @@ void PCB_PROPERTIES_PANEL::onContextMenu( wxCommandEvent& aEvent )
     case ID_CTX_ADD_CUSTOM_PROPERTY:    addBlankCustomProperty();                           break;
     case ID_CTX_REMOVE_FIELD:           removeField( m_contextMenuPropertyName );           break;
     case ID_CTX_REMOVE_CUSTOM_PROPERTY: removeCustomProperty( m_contextMenuPropertyName );  break;
-    default:
-        break;
+    default:                                                                                break;
     }
 }
 
@@ -683,11 +683,11 @@ void PCB_PROPERTIES_PANEL::onContextMenu( wxCommandEvent& aEvent )
 void PCB_PROPERTIES_PANEL::addBlankField()
 {
     SELECTION fallbackSelection;
-    const SELECTION& selection = getSelection( fallbackSelection );
+    SELECTION editableSelection = filterOutReadOnlyGenChildren( getSelection( fallbackSelection ) );
 
     settlePendingLabelEdit();
 
-    if( selection.Empty() )
+    if( editableSelection.Empty() )
         return;
 
     // Pick a unique untranslated placeholder name that doesn't collide with an existing field.
@@ -698,7 +698,7 @@ void PCB_PROPERTIES_PANEL::addBlankField()
         name   = GetUserFieldName( n, UNTRANSLATED );
         bool used = false;
 
-        for( EDA_ITEM* item : selection )
+        for( EDA_ITEM* item : editableSelection )
         {
             if( item->Type() == PCB_FOOTPRINT_T && static_cast<FOOTPRINT*>( item )->HasField( name ) )
             {
@@ -714,7 +714,7 @@ void PCB_PROPERTIES_PANEL::addBlankField()
     BOARD_COMMIT changes( m_frame );
     PROPERTY_COMMIT_HANDLER handler( &changes );
 
-    for( EDA_ITEM* item : selection )
+    for( EDA_ITEM* item : editableSelection )
     {
         if( item->Type() != PCB_FOOTPRINT_T )
             continue;
@@ -740,11 +740,12 @@ void PCB_PROPERTIES_PANEL::addBlankField()
 void PCB_PROPERTIES_PANEL::addBlankCustomProperty()
 {
     SELECTION fallbackSelection;
-    const SELECTION& selection = getSelection( fallbackSelection );
+    SELECTION editableSelection = filterOutReadOnlyGenChildren( getSelection( fallbackSelection ) );
+
 
     settlePendingLabelEdit();
 
-    if( selection.Empty() )
+    if( editableSelection.Empty() )
         return;
 
     wxString name;
@@ -754,7 +755,7 @@ void PCB_PROPERTIES_PANEL::addBlankCustomProperty()
         name   = wxString::Format( wxS( "Property%d" ), n );
         bool used = false;
 
-        for( EDA_ITEM* item : selection )
+        for( EDA_ITEM* item : editableSelection )
         {
             wxString dummy;
 
@@ -772,7 +773,7 @@ void PCB_PROPERTIES_PANEL::addBlankCustomProperty()
     BOARD_COMMIT changes( m_frame );
     PROPERTY_COMMIT_HANDLER handler( &changes );
 
-    for( EDA_ITEM* item : selection )
+    for( EDA_ITEM* item : editableSelection )
     {
         if( item->IsBOARD_ITEM() )
         {
@@ -793,12 +794,12 @@ void PCB_PROPERTIES_PANEL::addBlankCustomProperty()
 void PCB_PROPERTIES_PANEL::removeField( const wxString& aName )
 {
     SELECTION fallbackSelection;
-    const SELECTION& selection = getSelection( fallbackSelection );
+    SELECTION editableSelection = filterOutReadOnlyGenChildren( getSelection( fallbackSelection ) );
 
     BOARD_COMMIT changes( m_frame );
     PROPERTY_COMMIT_HANDLER handler( &changes );
 
-    for( EDA_ITEM* item : selection )
+    for( EDA_ITEM* item : editableSelection )
     {
         if( item->Type() != PCB_FOOTPRINT_T )
             continue;
@@ -823,12 +824,12 @@ void PCB_PROPERTIES_PANEL::removeField( const wxString& aName )
 void PCB_PROPERTIES_PANEL::removeCustomProperty( const wxString& aName )
 {
     SELECTION fallbackSelection;
-    const SELECTION& selection = getSelection( fallbackSelection );
+    SELECTION editableSelection = filterOutReadOnlyGenChildren( getSelection( fallbackSelection ) );
 
     BOARD_COMMIT changes( m_frame );
     PROPERTY_COMMIT_HANDLER handler( &changes );
 
-    for( EDA_ITEM* item : selection )
+    for( EDA_ITEM* item : editableSelection )
     {
         if( item->IsBOARD_ITEM() )
         {
@@ -934,6 +935,13 @@ wxPGProperty* PCB_PROPERTIES_PANEL::createPGProperty( const PROPERTY_BASE* aProp
         prop->SetEditor( PG_FPID_EDITOR::BuildEditorName( m_frame ) );
     else if( aProperty->Name() == GetDefaultFieldName( FIELD_T::DATASHEET, UNTRANSLATED ) )
         prop->SetEditor( PG_URL_EDITOR::BuildEditorName( m_frame ) );
+    else if( aProperty->TypeHash() == TYPE_HASH( PLACEMENT_SOURCE_T ) )
+    {
+        // Apply Design Block Layout uses a temporary source that a board rule area cannot save.
+        wxPGChoices choices = prop->GetChoices().Copy();
+        choices.RemoveAt( choices.Index( static_cast<int>( PLACEMENT_SOURCE_T::DESIGN_BLOCK ) ) );
+        prop->SetChoices( choices );
+    }
     // OwnerHash is the class that registered the property.  Routed PCB_ARC items inherit
     // PCB_TRACK::Width, so this catches track arcs without changing unrelated "Width" properties.
     else if( aProperty->OwnerHash() == TYPE_HASH( PCB_TRACK ) && aProperty->Name() == _HKI( "Width" ) )
@@ -980,6 +988,7 @@ void PCB_PROPERTIES_PANEL::valueChanging( wxPropertyGridEvent& aEvent )
                                               validationFailure->get()->Format( m_frame ) );
         m_frame->ShowInfoBarError( errorMsg );
         aEvent.Veto();
+        m_ValueChangeVetoed = true;
         return;
     }
 
@@ -1120,6 +1129,8 @@ void PCB_PROPERTIES_PANEL::valueChanged( wxPropertyGridEvent& aEvent )
     // Driving length constraints touched by this edit solved again after commit lands
     std::vector<PCB_CONSTRAINT*> drivingConstraints;
 
+    std::set<PCB_GENERATED_TABLE*> generatedTables;
+
     for( EDA_ITEM* edaItem : selection )
     {
         if( !edaItem->IsBOARD_ITEM() )
@@ -1251,9 +1262,18 @@ void PCB_PROPERTIES_PANEL::valueChanged( wxPropertyGridEvent& aEvent )
 
                 PCB_CONSTRAINT* driving = SetDimensionValueMode(
                         board, dim, mode, length, overrideText,
-                        [&]( BOARD_ITEM* aItem ) { changes.Modify( aItem ); },
-                        [&]( BOARD_ITEM* aItem ) { changes.Add( aItem ); },
-                        [&]( BOARD_ITEM* aItem ) { changes.Remove( aItem ); } );
+                        [&]( BOARD_ITEM* aItem )
+                        {
+                            changes.Modify( aItem );
+                        },
+                        [&]( BOARD_ITEM* aItem )
+                        {
+                            changes.Add( aItem );
+                        },
+                        [&]( BOARD_ITEM* aItem )
+                        {
+                            changes.Remove( aItem );
+                        } );
 
                 if( driving )
                     drivingConstraints.push_back( driving );
@@ -1284,10 +1304,18 @@ void PCB_PROPERTIES_PANEL::valueChanged( wxPropertyGridEvent& aEvent )
 
         item->Set( property, newValue );
 
-        // A generated table's cells come from the settings just changed, so they say nothing
-        // about the edit until the table has been laid out again
-        if( IsGeneratedTableType( item->Type() ) && item->GetBoard() )
-            static_cast<PCB_GENERATED_TABLE*>( item )->RebuildCells( *item->GetBoard() );
+        if( IsGeneratedTableType( item->Type() ) )
+            generatedTables.insert( static_cast<PCB_GENERATED_TABLE*>( item ) );
+        else if( IsGeneratedTableCell( item ) )
+            generatedTables.insert( static_cast<PCB_GENERATED_TABLE*>( item->GetParent() ) );
+    }
+
+    // A generated table's cells come from the settings just changed, so they say nothing
+    // about the edit until the table has been laid out again. So does a cell's formatting
+    for( PCB_GENERATED_TABLE* table : generatedTables )
+    {
+        if( table->GetBoard() )
+            table->RebuildCells( *table->GetBoard() );
     }
 
     changes.Push( _( "Edit Properties" ) );
@@ -1296,9 +1324,9 @@ void PCB_PROPERTIES_PANEL::valueChanged( wxPropertyGridEvent& aEvent )
     // undo with a no op if nothing was touched
     if( CONSTRAINT_EDIT_TOOL* constraintTool = m_frame->GetToolManager()->GetTool<CONSTRAINT_EDIT_TOOL>() )
     {
-        std::vector<PCB_SHAPE*> shapes;
-        EDIT_TOOL::collectConstraintShapes( selection, shapes );
-        constraintTool->SolveAfterEdit( shapes );
+        std::vector<BOARD_ITEM*> items;
+        EDIT_TOOL::collectConstraintItems( selection, items );
+        constraintTool->SolveAfterEdit( items );
     }
 
     // Driving length now on board so solve bound geometry to it and APPEND_UNDO folds follow

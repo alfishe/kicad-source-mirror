@@ -47,6 +47,7 @@ public:
     {
         const ITEM* m_key = nullptr;
         std::vector<ITEM*> m_items;
+        bool               m_truncated = false; ///< Assembly stopped at the item limit
     };
 
     typedef std::set<const JOINT*> JOINT_SET;
@@ -109,8 +110,16 @@ public:
 
     bool AssembleDiffPair( ITEM* aStart, DIFF_PAIR& aPair );
 
+    /**
+     * @param aMaxItems stops the assembly once the cluster holds more items, and marks it truncated.
+     *                  Zero means no limit.
+     * @param aOverrideExemptPairs also apply \a aOverrideClearance to pairs the resolver exempts, such as
+     *                             same-net neighbours, so they join the cluster. They join one hop deep
+     *                             and never extend it further, unless the router walks whole clusters
+     */
     const CLUSTER AssembleCluster( ITEM* aStart, int aLayer, double aAreaExpansionLimit = 0.0,
-                                   NET_HANDLE aExcludedNet = nullptr, int aOverrideClearance = 0 );
+                                   NET_HANDLE aExcludedNet = nullptr, int aOverrideClearance = 0,
+                                   size_t aMaxItems = 0, bool aOverrideExemptPairs = false );
 
 private:
     struct PATH_RESULT

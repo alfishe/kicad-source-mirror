@@ -28,6 +28,7 @@ class SCH_EDIT_FRAME;
 class SETTINGS_MANAGER;
 class PROJECT;
 class REPORTER;
+class PROGRESS_REPORTER;
 
 /**
  * Helper functions to do things like load schematics behind the scenes for special functions
@@ -44,7 +45,8 @@ public:
                                             bool aForceDefaultProject,
                                             PROJECT* aProject = nullptr,
                                             bool aCalculateConnectivity = true,
-                                            REPORTER* aRootReporter = nullptr );
+                                            REPORTER* aRootReporter = nullptr,
+                                            PROGRESS_REPORTER* aProgressReporter = nullptr );
     /// @param aContentDir when set, the files are read from this copy of @p aFileName's directory
     ///                    (the same relative paths), still named as the schematic's own
     static SCHEMATIC*        LoadSchematic( const wxString& aFileName,
@@ -53,6 +55,7 @@ public:
                                             PROJECT* aProject = nullptr,
                                             bool aCalculateConnectivity = true,
                                             REPORTER* aRootReporter = nullptr,
+                                            PROGRESS_REPORTER* aProgressReporter = nullptr,
                                             const wxString& aContentDir = wxEmptyString );
 
 private:

@@ -40,6 +40,7 @@ enum SYMBOL_PROPS_RETVALUE
     SYMBOL_PROPS_WANT_EXCHANGE_SYMBOL,
     SYMBOL_PROPS_WANT_SET_VARIANT_SYMBOL,
     SYMBOL_PROPS_WANT_CLEAR_VARIANT_SYMBOL,
+    SYMBOL_PROPS_WANT_ASSIGN_PART,
     SYMBOL_PROPS_EDIT_OK,
     SYMBOL_PROPS_EDIT_SCHEMATIC_SYMBOL,
     SYMBOL_PROPS_EDIT_LIBRARY_SYMBOL
@@ -92,30 +93,40 @@ private:
 
     void OnEditSymbol( wxCommandEvent&  ) override;
     void OnEditLibrarySymbol( wxCommandEvent&  ) override;
+    void OnAssignPart( wxCommandEvent& ) override;
     void OnUpdateSymbol( wxCommandEvent&  ) override;
     void OnExchangeSymbol( wxCommandEvent&  ) override;
     void OnClearVariantSymbol( wxCommandEvent& ) override;
 
     void AdjustPinsGridColumns();
-    void HandleDelayedFocus( wxCommandEvent& event );
-    void HandleDelayedSelection( wxCommandEvent& event );
+    void HandleDelayedFocus( int aRow, int aCol );
+    void HandleDelayedSelection( int aRow, int aCol );
 
     virtual void onUpdateEditSymbol( wxUpdateUIEvent& event ) override;
     virtual void onUpdateEditLibrarySymbol( wxUpdateUIEvent& event ) override;
 
 private:
-    SCH_SYMBOL*               m_symbol;
+    SCH_SYMBOL*                 m_symbol;
 
-    wxSize                    m_pinsSize;
-    wxSize                    m_lastRequestedPinsSize;
-    bool                      m_editorShown;
-    std::bitset<64>           m_shownColumns;
+    // Owns a private copy of the schematic symbol's library part because the still-live schematic
+    // could free the one pointed to my m_symbol while this quasi-modal dialog is open.
+    std::unique_ptr<LIB_SYMBOL> m_part;
 
-    FIELDS_GRID_TABLE*        m_fields;
-    SCH_PIN_TABLE_DATA_MODEL* m_dataModel;
-    PANEL_EMBEDDED_FILES*     m_embeddedFiles;
-    PANEL_SYMBOL_PIN_MAP*     m_pinMapPanel;
-    bool                      m_forcePinMapPage = false;
+    wxSize                      m_pinsSize;
+    wxSize                      m_lastRequestedPinsSize;
+    bool                        m_editorShown;
+    std::bitset<64>             m_shownColumns;
+
+    FIELDS_GRID_TABLE*          m_fields;
+    SCH_PIN_TABLE_DATA_MODEL*   m_dataModel;
+    PANEL_EMBEDDED_FILES*       m_embeddedFiles;
+    PANEL_SYMBOL_PIN_MAP*       m_pinMapPanel;
+    bool                        m_forcePinMapPage = false;
+
+    // Library part pin display flags at open, so OK writes only the dialog's own changes
+    bool m_openShowPinNumbers = false;
+    bool m_openShowPinNames = false;
+    bool m_openLocalPower = false;
 };
 
 #endif // DIALOG_SYMBOL_PROPERTIES_H

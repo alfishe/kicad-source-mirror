@@ -247,7 +247,7 @@ bool GERBER_PLOTTER::StartPlot( const wxString& aPageNumber )
     m_hasApertureChamferedRect = false; // true is at least one chamfered rect is in use
     m_am_freepoly_list.ClearList();
 
-    wxASSERT( m_outputFile );
+    wxCHECK( m_outputFile, false );
 
     finalFile = m_outputFile;     // the actual gerber file will be created later
 
@@ -256,7 +256,7 @@ bool GERBER_PLOTTER::StartPlot( const wxString& aPageNumber )
     m_workFilename = wxFileName::CreateTempFileName( "" );
     workFile = wxFopen( m_workFilename, wxT( "wt" ) );
     m_outputFile = workFile;
-    wxASSERT( m_outputFile );
+    wxCHECK( m_outputFile, false );
 
     if( m_outputFile == nullptr )
         return false;
@@ -362,6 +362,7 @@ bool GERBER_PLOTTER::EndPlot()
 
                 if( m_hasApertureChamferedRect )
                 {
+                    fmt::print( m_outputFile, APER_MACRO_OUTLINE3P_HEADER );
                     fmt::print( m_outputFile, APER_MACRO_OUTLINE5P_HEADER );
                     fmt::print( m_outputFile, APER_MACRO_OUTLINE6P_HEADER );
                     fmt::print( m_outputFile, APER_MACRO_OUTLINE7P_HEADER );
@@ -605,7 +606,7 @@ void GERBER_PLOTTER::selectApertureWithAttributes( const VECTOR2I& aPos, GBR_MET
 
 void GERBER_PLOTTER::writeApertureList()
 {
-    wxASSERT( m_outputFile );
+    wxCHECK2( m_outputFile, return );
 
     bool useX1StructuredComment = false;
 
@@ -727,6 +728,7 @@ void GERBER_PLOTTER::writeApertureList()
                         tool.m_Rotation.AsDegrees() );
             break;
 
+        case APERTURE::APER_MACRO_OUTLINE3P:    // Aperture macro for chamfered rect (triangular) pads
         case APERTURE::APER_MACRO_OUTLINE4P:    // Aperture macro for trapezoid pads
         case APERTURE::APER_MACRO_OUTLINE5P:    // Aperture macro for chamfered rect pads
         case APERTURE::APER_MACRO_OUTLINE6P:    // Aperture macro for chamfered rect pads
@@ -734,7 +736,10 @@ void GERBER_PLOTTER::writeApertureList()
         case APERTURE::APER_MACRO_OUTLINE8P:    // Aperture macro for chamfered rect pads
             switch( tool.m_Type )
             {
-            case APERTURE::APER_MACRO_OUTLINE4P:
+            case APERTURE::APER_MACRO_OUTLINE3P:
+                fmt::print( m_outputFile, APER_MACRO_OUTLINE3P_NAME );
+                break;
+             case APERTURE::APER_MACRO_OUTLINE4P:
                 fmt::print( m_outputFile, APER_MACRO_OUTLINE4P_NAME );
                 break;
             case APERTURE::APER_MACRO_OUTLINE5P:
@@ -827,7 +832,7 @@ void GERBER_PLOTTER::writeApertureList()
 
 void GERBER_PLOTTER::PenTo( const VECTOR2I& aPos, char plume )
 {
-    wxASSERT( m_outputFile );
+    wxCHECK2( m_outputFile, return );
     VECTOR2D pos_dev = userToDeviceCoordinates( aPos );
 
     switch( plume )
@@ -1275,7 +1280,7 @@ void GERBER_PLOTTER::FlashPadCircle( const VECTOR2I& pos, int diametre, void* aD
 void GERBER_PLOTTER::FlashPadOval( const VECTOR2I& aPos, const VECTOR2I& aSize,
                                    const EDA_ANGLE& aOrient, void* aData )
 {
-    wxASSERT( m_outputFile );
+    wxCHECK2( m_outputFile, return );
 
     VECTOR2I      size( aSize );
     EDA_ANGLE     orient( aOrient );
@@ -1326,7 +1331,7 @@ void GERBER_PLOTTER::FlashPadOval( const VECTOR2I& aPos, const VECTOR2I& aSize,
 void GERBER_PLOTTER::FlashPadRect( const VECTOR2I& pos, const VECTOR2I& aSize,
                                    const EDA_ANGLE& aOrient, void* aData )
 {
-    wxASSERT( m_outputFile );
+    wxCHECK2( m_outputFile, return );
 
     VECTOR2I      size( aSize );
     GBR_METADATA* gbr_metadata = static_cast<GBR_METADATA*>( aData );
@@ -1685,6 +1690,12 @@ void GERBER_PLOTTER::FlashPadChamferRoundRect( const VECTOR2I& aShapePos, const 
 
     switch( cornerList.size() )
     {
+    case 3:
+        m_hasApertureChamferedRect = true;
+        selectAperture( cornerList, aPadOrient, APERTURE::APER_MACRO_OUTLINE3P,
+                        gbr_metadata.GetApertureAttrib(), gbr_metadata.GetCustomAttribute() );
+        break;
+
     case 4:
         m_hasApertureOutline4P = true;
         selectAperture( cornerList, aPadOrient, APERTURE::APER_MACRO_OUTLINE4P,

@@ -62,7 +62,7 @@ WIDGET_DIFF_CANVAS::WIDGET_DIFF_CANVAS( wxWindow* aParent, GAL_TYPE aBackend, wx
     m_view = new KIGFX::VIEW();
     m_view->SetGAL( m_gal );
 
-    auto target = m_backend == GAL_TYPE_OPENGL ? KIGFX::TARGET_CACHED : KIGFX::TARGET_NONCACHED;
+    auto target = IsAccelerated( m_backend ) ? KIGFX::TARGET_CACHED : KIGFX::TARGET_NONCACHED;
 
     for( int i = 0; i < KIGFX::VIEW::VIEW_MAX_LAYERS; i++ )
         m_view->SetLayerTarget( i, target );
@@ -104,6 +104,7 @@ WIDGET_DIFF_CANVAS::WIDGET_DIFF_CANVAS( wxWindow* aParent, GAL_TYPE aBackend, wx
     SetMinSize( wxSize( -1, 100 ) );
 
     Bind( wxEVT_LEFT_DOWN, &WIDGET_DIFF_CANVAS::onLeftDown, this );
+    Bind( wxEVT_LEFT_UP, &WIDGET_DIFF_CANVAS::onLeftUp, this );
     Bind( wxEVT_LEFT_DCLICK, &WIDGET_DIFF_CANVAS::onDoubleClick, this );
     Bind( wxEVT_MOTION, &WIDGET_DIFF_CANVAS::onMotion, this );
     Bind( wxEVT_LEAVE_WINDOW, &WIDGET_DIFF_CANVAS::onLeave, this );
@@ -142,8 +143,22 @@ void WIDGET_DIFF_CANVAS::SetScene( KICAD_DIFF::DIFF_SCENE aScene )
 }
 
 
+void WIDGET_DIFF_CANVAS::SetChangeOutlinesShown( bool aShown )
+{
+    if( m_changeOutlinesShown == aShown )
+        return;
+
+    m_changeOutlinesShown = aShown;
+    buildRenderScene();
+    rebuildOverlay();
+}
+
+
 void WIDGET_DIFF_CANVAS::SetWorldUnitLength( double aWorldUnitLength )
 {
+    if( m_gal->GetWorldUnitLength() == aWorldUnitLength )
+        return;
+
     m_gal->SetWorldUnitLength( aWorldUnitLength );
     m_gal->ComputeWorldScreenMatrix();
     ZoomToFit();
@@ -162,7 +177,8 @@ void WIDGET_DIFF_CANVAS::SetContextPainter( std::unique_ptr<KIGFX::PAINTER> aPai
 }
 
 
-void WIDGET_DIFF_CANVAS::SetContextItems( const std::vector<KIGFX::VIEW_ITEM*>& aItems )
+void WIDGET_DIFF_CANVAS::SetContextItems( const std::vector<KIGFX::VIEW_ITEM*>& aItems,
+                                          std::shared_ptr<const void>           aOwner )
 {
     if( !m_contextGroup )
         return;
@@ -173,6 +189,8 @@ void WIDGET_DIFF_CANVAS::SetContextItems( const std::vector<KIGFX::VIEW_ITEM*>& 
             m_view->Remove( item );
     }
 
+    // The old items are out of the view, so whatever kept them alive may go
+    m_contextOwner = std::move( aOwner );
     m_contextGroupItems.clear();
     m_itemCategories.clear();
     m_hasNativeContext = false;
@@ -186,6 +204,8 @@ void WIDGET_DIFF_CANVAS::SetContextItems( const std::vector<KIGFX::VIEW_ITEM*>& 
         m_contextGroupItems.push_back( item );
         m_hasNativeContext = true;
     }
+
+    indexContextItems();
 
     buildRenderScene();
     rebuildOverlay();
@@ -216,22 +236,15 @@ void WIDGET_DIFF_CANVAS::HighlightChange( std::optional<KIID_PATH> aChangeId )
         m_hoverBox->shown = false;
     }
 
-    if( focusKiid )
+    KIGFX::VIEW_ITEM* item = focusKiid ? findContextItem( *focusKiid ) : nullptr;
+
+    if( item )
     {
         const KICAD_DIFF::DIFF_COLOR_THEME theme;
+        const BOX2I                        bb = item->ViewBBox();
 
-        for( KIGFX::VIEW_ITEM* item : m_contextGroupItems )
+        if( bb.GetWidth() > 0 && bb.GetHeight() > 0 )
         {
-            EDA_ITEM* eda = dynamic_cast<EDA_ITEM*>( item );
-
-            if( !eda || getItemId( *eda ) != *focusKiid )
-                continue;
-
-            const BOX2I bb = item->ViewBBox();
-
-            if( bb.GetWidth() <= 0 || bb.GetHeight() <= 0 )
-                break;
-
             auto           catIt = m_itemCategories.find( item );
             KIGFX::COLOR4D base = catIt != m_itemCategories.end() ? KICAD_DIFF::ThemeColorFor( theme, catIt->second )
                                                                   : theme.modified;
@@ -241,11 +254,46 @@ void WIDGET_DIFF_CANVAS::HighlightChange( std::optional<KIID_PATH> aChangeId )
             m_highlightBox->bbox = bb;
             m_highlightBox->color = base;
             m_highlightBox->shown = true;
-            break;
         }
     }
 
     rebuildOverlay( /*aOverlayOnly=*/true );
+}
+
+
+std::optional<BOX2I> WIDGET_DIFF_CANVAS::ContextItemBBox( const KIID& aItemId ) const
+{
+    // The box the differ gives the newer item, where a view box can add a margin such as clearance
+    if( EDA_ITEM* item = dynamic_cast<EDA_ITEM*>( findContextItem( aItemId ) ) )
+        return item->GetBoundingBox();
+
+    return std::nullopt;
+}
+
+
+KIGFX::VIEW_ITEM* WIDGET_DIFF_CANVAS::findContextItem( const KIID& aItemId ) const
+{
+    auto it = m_contextItemsById.find( aItemId );
+    return it == m_contextItemsById.end() ? nullptr : it->second;
+}
+
+
+void WIDGET_DIFF_CANVAS::SetItemIdGetter( const ITEM_ID_GETTER& aGetter )
+{
+    m_itemIdGetter = aGetter;
+    indexContextItems();
+}
+
+
+void WIDGET_DIFF_CANVAS::indexContextItems()
+{
+    m_contextItemsById.clear();
+
+    for( KIGFX::VIEW_ITEM* item : m_contextGroupItems )
+    {
+        if( EDA_ITEM* eda = dynamic_cast<EDA_ITEM*>( item ) )
+            m_contextItemsById.try_emplace( getItemId( *eda ), item );
+    }
 }
 
 
@@ -314,6 +362,31 @@ void WIDGET_DIFF_CANVAS::SetHiddenChanges( std::set<KIID_PATH> aHidden )
 bool WIDGET_DIFF_CANVAS::IsChangeHidden( const KIID_PATH& aChangeId ) const
 {
     return m_hiddenChanges.count( aChangeId ) > 0;
+}
+
+
+void WIDGET_DIFF_CANVAS::SetSheetPath( KIID_PATH aSheetPath )
+{
+    if( m_sheetPath == aSheetPath )
+        return;
+
+    m_sheetPath = std::move( aSheetPath );
+    buildRenderScene();
+    rebuildOverlay();
+}
+
+
+bool WIDGET_DIFF_CANVAS::onSheet( const KIID_PATH& aChangeId ) const
+{
+    if( m_sheetPath.empty() )
+        return true;
+
+    KIID_PATH sheet = aChangeId;
+
+    if( !sheet.empty() )
+        sheet.pop_back();
+
+    return sheet == m_sheetPath;
 }
 
 
@@ -396,13 +469,13 @@ void WIDGET_DIFF_CANVAS::ZoomToFit()
         return;
     }
 
-    BOX2I bb = m_scene.documentBBox;
+    BOX2I bb = m_focusBox ? *m_focusBox : m_scene.documentBBox;
     bool  haveBox = bb.GetWidth() > 0 && bb.GetHeight() > 0;
 
     // Also frame the context items so the whole board fits, not just the changes.
     for( KIGFX::VIEW_ITEM* item : m_contextGroupItems )
     {
-        if( !item )
+        if( !item || m_focusBox )
             continue;
 
         BOX2I ib = item->ViewBBox();
@@ -447,13 +520,8 @@ void WIDGET_DIFF_CANVAS::ZoomToBBox( const BOX2I& aBBox )
     if( !aBBox.GetWidth() || !aBBox.GetHeight() )
         return;
 
-    BOX2D viewport( VECTOR2D( aBBox.GetLeft(), aBBox.GetTop() ), VECTOR2D( aBBox.GetWidth(), aBBox.GetHeight() ) );
-
-    // Inflate slightly so the outermost shape isn't flush with the edge.
-    viewport.Inflate( aBBox.GetWidth() * 0.05, aBBox.GetHeight() * 0.05 );
-
-    m_view->SetViewport( viewport );
-    Refresh();
+    // The base fit is redone on each resize until the view moves, so a fit before layout does not stay small
+    EDA_DRAW_PANEL_GAL::ZoomToFit( aBBox, 1.10 );
 }
 
 
@@ -463,6 +531,18 @@ void WIDGET_DIFF_CANVAS::CenterOnHighlight()
 
     if( !bb || bb->GetWidth() <= 0 || bb->GetHeight() <= 0 )
         return;
+
+    BOX2I focus = *bb;
+    focus.Inflate( std::max( bb->GetWidth(), bb->GetHeight() ) );
+
+    // A part in a sheet-wide fit is too small to read, but a closer zoom the user chose is kept
+    const BOX2D viewport = m_view->GetViewport();
+
+    if( focus.GetWidth() < viewport.GetWidth() && focus.GetHeight() < viewport.GetHeight() )
+    {
+        ZoomToBBox( focus );
+        return;
+    }
 
     const VECTOR2I center = bb->GetCenter();
     m_view->SetCenter( VECTOR2D( center.x, center.y ) );
@@ -474,6 +554,31 @@ void WIDGET_DIFF_CANVAS::CenterOnHighlight()
 void WIDGET_DIFF_CANVAS::buildRenderScene()
 {
     m_renderScene = m_scene;
+
+    if( !m_sheetPath.empty() )
+    {
+        auto prune = [this]( std::vector<KICAD_DIFF::SCENE_SHAPE>& aShapes )
+        {
+            std::erase_if( aShapes,
+                           [this]( const KICAD_DIFF::SCENE_SHAPE& aShape )
+                           {
+                               return !onSheet( aShape.changeId );
+                           } );
+        };
+
+        prune( m_renderScene.addedShapes );
+        prune( m_renderScene.removedShapes );
+        prune( m_renderScene.modifiedShapes );
+        prune( m_renderScene.conflictShapes );
+    }
+
+    if( !m_changeOutlinesShown )
+    {
+        m_renderScene.addedShapes.clear();
+        m_renderScene.removedShapes.clear();
+        m_renderScene.modifiedShapes.clear();
+        m_renderScene.conflictShapes.clear();
+    }
 
     if( m_hasNativeContext )
     {
@@ -543,6 +648,9 @@ const KICAD_DIFF::SCENE_SHAPE* WIDGET_DIFF_CANVAS::shapeAt( const wxPoint& aScre
             if( m_hiddenChanges.count( sIt->changeId ) > 0 )
                 continue;
 
+            if( !onSheet( sIt->changeId ) )
+                continue;
+
             if( sIt->bbox.Contains( VECTOR2I( KiROUND( doc.x ), KiROUND( doc.y ) ) ) )
                 return &*sIt;
         }
@@ -562,8 +670,21 @@ void WIDGET_DIFF_CANVAS::onLeftDown( wxMouseEvent& aEvent )
     SetFocus();
     aEvent.Skip();
 
+    if( m_leftDragPans )
+    {
+        m_leftPanning = true;
+        m_leftPanLast = VECTOR2D( aEvent.GetX(), aEvent.GetY() );
+    }
+
     if( m_pickHandler )
         m_pickHandler( picked );
+}
+
+
+void WIDGET_DIFF_CANVAS::onLeftUp( wxMouseEvent& aEvent )
+{
+    aEvent.Skip();
+    m_leftPanning = false;
 }
 
 
@@ -613,6 +734,18 @@ void WIDGET_DIFF_CANVAS::onMotion( wxMouseEvent& aEvent )
 {
     aEvent.Skip();
 
+    // The view controls pan on the middle button only, so the left drag is done here.
+    if( m_leftPanning && aEvent.Dragging() && aEvent.LeftIsDown() )
+    {
+        VECTOR2D pos( aEvent.GetX(), aEvent.GetY() );
+        VECTOR2D delta = m_view->ToWorld( pos, false ) - m_view->ToWorld( m_leftPanLast, false );
+
+        m_view->SetCenter( m_view->GetCenter() - delta );
+        m_leftPanLast = pos;
+        Refresh();
+        return;
+    }
+
     std::optional<KIID_PATH>       hovered;
     const KICAD_DIFF::SCENE_SHAPE* shape = shapeAt( aEvent.GetPosition() );
 
@@ -643,6 +776,7 @@ void WIDGET_DIFF_CANVAS::onMotion( wxMouseEvent& aEvent )
 void WIDGET_DIFF_CANVAS::onLeave( wxMouseEvent& aEvent )
 {
     aEvent.Skip();
+    m_leftPanning = false;
 
     if( !m_hover && !m_hoverBox->shown )
         return;

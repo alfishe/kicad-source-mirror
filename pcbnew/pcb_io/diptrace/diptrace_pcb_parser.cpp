@@ -3509,7 +3509,7 @@ void PCB_PARSER::ParseNetRouting( DT_NET& aNet )
 {
     // After the net name string, the record body contains:
     //   int4(via_od_default) int4(via_drill_default) byte(1) + 7 zero bytes
-    //   int3(0) int3(pad_ref_count) + pairs of int3(comp_idx)+int3(pad_idx)
+    //   int3(0) int3(pad_ref_count) + pairs of int3(comp_idx)+int3(longx)
     //   variable routing metadata
     //   chain headers: pattern 00 00 00 0F 42 3F + int3(chain_idx) + int3(node_count)
     //   node_count * 41-byte track node records per chain
@@ -4929,7 +4929,7 @@ void PCB_PARSER::CreateBoardOutline()
                 PCB_SHAPE* arc = new PCB_SHAPE( m_board, SHAPE_T::ARC );
                 arc->SetLayer( Edge_Cuts );
                 arc->SetStroke( stroke );
-                arc->SetArcGeometry( prim.start, prim.mid, prim.end );
+                arc->SetArcOrSegment( prim.start, prim.mid, prim.end );
                 m_board->Add( arc, ADD_MODE::APPEND );
             }
             else
@@ -4983,7 +4983,7 @@ void PCB_PARSER::CreateFootprint( const DT_COMPONENT& aComp )
             if( chain.netIndex < 0 )
                 continue;
 
-            auto& anchors = m_routingAnchorsByNet[chain.netIndex];
+            std::vector<VECTOR2I>& anchors = m_routingAnchorsByNet[chain.netIndex];
             anchors.reserve( anchors.size() + chain.nodes.size() );
 
             for( const DT_TRACK_NODE& node : chain.nodes )
@@ -4999,7 +4999,7 @@ void PCB_PARSER::CreateFootprint( const DT_COMPONENT& aComp )
     if( !aComp.patternName.empty() )
     {
         LIB_ID libId;
-        libId.SetLibItemName( aComp.patternName );
+        libId.SetLibItemName( LIB_ID::FixIllegalLibItemChars( aComp.patternName ) );
         footprint->SetFPID( libId );
     }
 
@@ -5930,7 +5930,7 @@ void PCB_PARSER::CreateTracksAndVias()
 void PCB_PARSER::CreateZones()
 {
     std::unordered_map<int, int> zoneSpokeModeByDipNet;
-    std::unordered_set<int>       zoneSpokeModeConflicts;
+    std::unordered_set<int>      zoneSpokeModeConflicts;
 
     for( const DT_ZONE& dtZone : m_zones )
     {
@@ -5956,8 +5956,7 @@ void PCB_PARSER::CreateZones()
         if( dtZone.minWidth > 0 )
         {
             zone->SetMinThickness( std::max( ToKiCadCoord( dtZone.minWidth ),
-                                             static_cast<int>( ZONE_THICKNESS_MIN_VALUE_MM
-                                                                * pcbIUScale.IU_PER_MM ) ) );
+                                             static_cast<int>( ZONE_THICKNESS_MIN_VALUE_MM * pcbIUScale.IU_PER_MM ) ) );
         }
 
         if( dtZone.spokeWidth > 0 )
@@ -6064,12 +6063,14 @@ void PCB_PARSER::CreateZones()
 
             if( spokeMode == 1 || spokeMode == 4 )
             {
-                pad->SetThermalSpokeAngle( ANGLE_90 );
+                // No complex padstacks in diptrace
+                pad->SetThermalSpokeAngle( PADSTACK::ALL_LAYERS, ANGLE_90 );
                 adjustedPadThermalAngles++;
             }
             else if( spokeMode == 2 || spokeMode == 3 )
             {
-                pad->SetThermalSpokeAngle( ANGLE_45 );
+                // No complex padstacks in diptrace
+                pad->SetThermalSpokeAngle( PADSTACK::ALL_LAYERS, ANGLE_45 );
                 adjustedPadThermalAngles++;
             }
         }

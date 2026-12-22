@@ -51,6 +51,7 @@
 #include <pcb_io/diptrace/pcb_io_diptrace.h>
 #include <pcb_io/easypc/pcb_io_easypc.h>
 #include <pcb_io/autotrax/pcb_io_autotrax.h>
+#include <pcb_io/target3001/pcb_io_target3001.h>
 #include <pcb_io/pads/pcb_io_pads_binary.h>
 #include <reporter.h>
 #include <libraries/library_table_parser.h>
@@ -142,6 +143,7 @@ bool PCB_IO_MGR::ImportGeneratesProjectLibrary( PCB_FILE_T aFileType )
     case ALTIUM_CIRCUIT_MAKER:
     case ALTIUM_CIRCUIT_STUDIO:
     case ALLEGRO:
+    case TARGET3001:
         return true;
 
     default:
@@ -256,33 +258,53 @@ bool PCB_IO_MGR::ConvertLibrary( const std::map<std::string, UTF8>& aOldFileProp
         return false;
 
     wxArrayString fpNames;
-    wxFileName newFileName( aNewFilePath );
 
-    if( newFileName.HasExt() )
-    {
-        wxString extraDir = newFileName.GetFullName();
-        newFileName.ClearExt();
-        newFileName.SetName( "" );
-        newFileName.AppendDir( extraDir );
-    }
-
-    if( !newFileName.DirExists() && !wxFileName::Mkdir( aNewFilePath, wxS_DIR_DEFAULT ) )
+    if( !wxFileName::DirExists( aNewFilePath )
+        && !wxFileName::Mkdir( aNewFilePath, wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL ) )
         return false;
+
+    auto reportLibraryError = [&]( const IO_ERROR& aError )
+    {
+        if( aReporter )
+        {
+            aReporter->Report( wxString::Format( "Library '%s' Convert err: \"%s\"", aOldFilePath, aError.What() ),
+                               SEVERITY::RPT_SEVERITY_ERROR );
+        }
+    };
 
     try
     {
-        bool bestEfforts = false; // throw on first error
-        oldFilePI->FootprintEnumerate( fpNames, aOldFilePath, bestEfforts, &aOldFileProps );
+        try
+        {
+            oldFilePI->FootprintEnumerate( fpNames, aOldFilePath, false, &aOldFileProps );
+        }
+        catch( const IO_ERROR& io_err )
+        {
+            // Plugins still list the footprints that parsed, so only an empty list is fatal
+            if( fpNames.empty() )
+                throw;
+
+            reportLibraryError( io_err );
+        }
+
         std::map<std::string, UTF8> props { { "skip_cache_validation", "" } };
 
         for ( const wxString& fpName : fpNames )
         {
-            std::unique_ptr<const FOOTPRINT> fp( oldFilePI->GetEnumeratedFootprint( aOldFilePath, fpName,
-                                                                                    &aOldFileProps ) );
+            const FOOTPRINT* fp = oldFilePI->GetEnumeratedFootprint( aOldFilePath, fpName, &aOldFileProps );
+
+            // A caching plugin keeps ownership and frees the footprint with its cache
+            std::unique_ptr<const FOOTPRINT> owned( oldFilePI->CachesEnumeratedFootprints() ? nullptr : fp );
 
             try
             {
-                kicadPI->FootprintSave( aNewFilePath, fp.get(), &props );
+                if( !fp )
+                {
+                    THROW_IO_ERROR( wxString::Format( _( "Footprint '%s' was not found in library '%s'." ), fpName,
+                                                      aOldFilePath ) );
+                }
+
+                kicadPI->FootprintSave( aNewFilePath, fp, &props );
             }
             catch( ... )
             {
@@ -300,14 +322,7 @@ bool PCB_IO_MGR::ConvertLibrary( const std::map<std::string, UTF8>& aOldFileProp
     }
     catch( IO_ERROR& io_err )
     {
-        if( aReporter )
-        {
-            aReporter->Report( wxString::Format( "Library '%s' Convert err: \"%s\"",
-                                                 aOldFilePath,
-                                                 io_err.What() ),
-                                SEVERITY::RPT_SEVERITY_ERROR );
-        }
-
+        reportLibraryError( io_err );
         return false;
     }
     catch( ... )
@@ -429,6 +444,11 @@ static PCB_IO_MGR::REGISTER_PLUGIN registerEasyPcPlugin(
         PCB_IO_MGR::EASYPC,
         wxT( "Easy-PC" ),
         []() -> PCB_IO* { return new PCB_IO_EASYPC; } );
+
+static PCB_IO_MGR::REGISTER_PLUGIN registerTarget3001Plugin(
+        PCB_IO_MGR::TARGET3001,
+        wxT( "TARGET 3001!" ),
+        []() -> PCB_IO* { return new PCB_IO_TARGET3001; } );
 
 static PCB_IO_MGR::REGISTER_PLUGIN registerAutotraxPlugin(
         PCB_IO_MGR::AUTOTRAX,

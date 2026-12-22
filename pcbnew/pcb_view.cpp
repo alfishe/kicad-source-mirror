@@ -20,14 +20,19 @@
  */
 
 
+#include <algorithm>
 #include <functional>
+#include <iterator>
 using namespace std::placeholders;
 
 #include <pcb_view.h>
 #include <pcb_display_options.h>
+#include <gal/graphics_abstraction_layer.h>
 #include <pcb_painter.h>
+#include <pcbnew_settings.h>
 #include <footprint.h>
 #include <board.h>
+#include <board_connected_item.h>
 
 namespace KIGFX {
 PCB_VIEW::PCB_VIEW() :
@@ -62,6 +67,13 @@ bool PCB_VIEW::lodContextChanged()
     context.contrastModeDisplay = static_cast<int>( settings->m_ContrastModeDisplay );
     context.printing = settings->IsPrinting();
     context.forceShowFields = settings->m_ForceShowFieldsWhenFPSelected;
+    context.padClearance = settings->m_PadClearance;
+    context.highlight = settings->IsHighlightEnabled();
+    context.highlightNets = settings->GetHighlightNetCodes();
+
+    if( const PCBNEW_SETTINGS* cfg = pcbconfig() )
+        context.trackClearance = static_cast<int>( cfg->m_Display.m_TrackClearance );
+
     context.visibleLayers = m_board->GetVisibleLayers();
     context.enabledLayers = m_board->GetEnabledLayers();
 
@@ -171,5 +183,105 @@ void PCB_VIEW::UpdateDisplayOptions( const PCB_DISPLAY_OPTIONS& aOptions )
     KIGFX::PCB_RENDER_SETTINGS* settings = painter->GetSettings();
 
     settings->LoadDisplayOptions( aOptions );
+}
+
+
+void PCB_VIEW::UpdateBoardLayerColor( int aLayer )
+{
+    UpdateLayerColor( aLayer );
+    UpdateLayerColor( GetNetnameLayer( aLayer ) );
+
+    // SMD pad net names take the color of their side's copper net names
+    if( aLayer == F_Cu )
+        UpdateLayerColor( LAYER_PAD_FR_NETNAMES );
+    else if( aLayer == B_Cu )
+        UpdateLayerColor( LAYER_PAD_BK_NETNAMES );
+
+    if( IsPcbLayer( aLayer ) )
+    {
+        UpdateLayerColor( ZONE_LAYER_FOR( aLayer ) );
+        UpdateLayerColor( POINT_LAYER_FOR( aLayer ) );
+    }
+
+    // Point crosses are cached on the point layer of their board layer
+    if( aLayer == LAYER_POINTS )
+    {
+        for( int layer = 0; layer < PCB_LAYER_ID_COUNT; ++layer )
+            UpdateLayerColor( POINT_LAYER_FOR( layer ) );
+    }
+
+    if( IsCopperLayer( aLayer ) )
+    {
+        UpdateLayerColor( VIA_COPPER_LAYER_FOR( aLayer ) );
+        UpdateLayerColor( PAD_COPPER_LAYER_FOR( aLayer ) );
+        UpdateLayerColor( CLEARANCE_LAYER_FOR( aLayer ) );
+
+        // Blind via layer pairs and backdrill marks in holes take copper layer colors
+        UpdateLayerColor( LAYER_VIA_HOLES );
+        UpdateLayerColor( LAYER_VIA_HOLEWALLS );
+        UpdateLayerColor( LAYER_PAD_HOLEWALLS );
+    }
+}
+
+
+bool PCB_VIEW::UpdateNetHighlightColors( bool aWasEnabled, const std::set<int>& aWasNetcodes )
+{
+    auto*                settings = static_cast<PCB_RENDER_SETTINGS*>( GetPainter()->GetSettings() );
+    const bool           isEnabled = settings->IsHighlightEnabled();
+    const std::set<int>& isNetcodes = settings->GetHighlightNetCodes();
+
+    if( aWasEnabled == isEnabled && ( !isEnabled || aWasNetcodes == isNetcodes ) )
+        return false;
+
+    const std::set<int>  none;
+    const std::set<int>& before = aWasEnabled ? aWasNetcodes : none;
+    const std::set<int>& after = isEnabled ? isNetcodes : none;
+    std::set<int>        changed;
+
+    std::set_symmetric_difference( before.begin(), before.end(), after.begin(), after.end(),
+                                   std::inserter( changed, changed.end() ) );
+
+    const bool switchedNets = aWasEnabled && isEnabled;
+
+    // Chain members gain or lose the chain color as the highlight starts or stops matching the chain
+    if( const std::set<int>& chainNets = settings->GetHighlightedNetChainNets();
+        !chainNets.empty() && ( before == chainNets ) != ( after == chainNets ) )
+    {
+        changed.insert( chainNets.begin(), chainNets.end() );
+    }
+
+    // GetColor gives every unconnected item net -1, so only a full recolor reaches them all
+    if( changed.contains( -1 )
+        || ( !switchedNets && !( GetGAL()->HasRetainedScene() && settings->HasCanvasFadedLayers() ) ) )
+    {
+        UpdateAllLayersColor();
+        return true;
+    }
+
+    if( !switchedNets )
+    {
+        UpdateLayersColor( false,
+                           [settings]( int aLayer )
+                           {
+                               return !settings->IsHighlightFadedLayer( aLayer )
+                                      && !settings->IgnoresNetHighlight( aLayer );
+                           } );
+    }
+
+    // Queued one by one, as flagging through UpdateAllItemsConditionally makes the next update scan every item
+    // GetColor reads the net only of items that report IsConnected(), so no dynamic_cast is needed
+    for( VIEW_ITEM* item : *m_allItems )
+    {
+        if( !item || !item->IsBOARD_ITEM() || !static_cast<BOARD_ITEM*>( item )->IsConnected() )
+            continue;
+
+        if( changed.contains( static_cast<BOARD_CONNECTED_ITEM*>( item )->GetNetCode() ) )
+            Update( item, COLOR );
+    }
+
+    // Selected items, such as a terminal pad with its emphasis box, redraw on the overlay only when it is dirty
+    MarkTargetDirty( TARGET_OVERLAY );
+
+    return false;
 }
 }

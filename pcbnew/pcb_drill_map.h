@@ -133,6 +133,15 @@ public:
     bool HitTest( const VECTOR2I& aPosition, int aAccuracy = 0 ) const override;
     bool HitTest( const BOX2I& aRect, bool aContained, int aAccuracy = 0 ) const override;
 
+    /**
+     * The marks and the displaced outline, which are what HitTest() answers for.
+     */
+    std::shared_ptr<SHAPE> GetEffectiveShape( PCB_LAYER_ID aLayer = UNDEFINED_LAYER,
+                                              FLASHING aFlash = FLASHING::DEFAULT,
+                                              DRC_CONSTRAINT_T aUsage = NULL_CONSTRAINT ) const override;
+
+    double GetCoverageArea( int aTextMargin ) const override;
+
     std::vector<int> ViewGetLayers() const override;
 
     wxString GetItemDescription( UNITS_PROVIDER* aUnitsProvider, bool aFull ) const override;
@@ -145,6 +154,8 @@ public:
 
     void Serialize( google::protobuf::Any& aContainer ) const override;
     bool Deserialize( const google::protobuf::Any& aContainer ) override;
+
+    void CopyFrom( const BOARD_ITEM* aOther ) override;
 
 #if defined( DEBUG )
     void Show( int nestLevel, std::ostream& os ) const override { ShowDummy( os ); }

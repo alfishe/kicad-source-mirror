@@ -47,6 +47,7 @@ class PANEL_EDIT_OPTIONS_BASE : public RESETTABLE_PANEL
 		wxStaticText* m_rotationAngleUnits;
 		wxStaticText* m_arcEditModeLabel;
 		wxChoice* m_arcEditMode;
+		wxCheckBox* m_cbAreaAnchorPick;
 		wxBoxSizer* m_sizerBoardEdit;
 		wxStaticText* m_trackMouseDragLabel;
 		wxChoice* m_trackMouseDragCtrl;
@@ -60,10 +61,12 @@ class PANEL_EDIT_OPTIONS_BASE : public RESETTABLE_PANEL
 		wxStaticText* m_stHint1;
 		wxRadioButton* m_rbToggleSel;
 		wxRadioButton* m_rbHighlightNet;
+		wxStaticText* m_stCtrlToggleSel;
 		wxBoxSizer* m_mouseCmdsOSX;
 		wxStaticText* m_stHint2;
 		wxRadioButton* m_rbToggleSelMac;
 		wxRadioButton* m_rbHighlightNetMac;
+		wxStaticText* m_stCtrlToggleSelMac;
 		wxSimplebook* m_optionsBook;
 		wxStaticLine* m_staticline7;
 		wxCheckBox* m_showSelectedRatsnest;

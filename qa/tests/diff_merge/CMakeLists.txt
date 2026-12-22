@@ -10,6 +10,7 @@
 set( QA_DIFF_MERGE_SRCS
     test_module.cpp
     test_diff_scene_helpers.cpp
+    test_diff_progress.cpp
     test_diff_types.cpp
     test_identity_reconciler.cpp
     test_merge_engine.cpp
@@ -64,6 +65,11 @@ target_link_libraries( qa_diff_merge
 kicad_add_boost_test( qa_diff_merge qa_diff_merge )
 
 setup_qa_env( qa_diff_merge )
+
+if( MSVC )
+    set_property( TEST qa_diff_merge APPEND PROPERTY ENVIRONMENT
+                  "FONTCONFIG_PATH=${CMAKE_SOURCE_DIR}/qa/resources/windows/fonts/" )
+endif()
 
 # End-to-end smoke for the `kicad-cli mergetool` Phase 9 entry point.
 # Runs the shell script against the just-built kicad-cli binary so the

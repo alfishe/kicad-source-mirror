@@ -28,6 +28,7 @@
 #include <math/util.h>
 #include <memory>
 #include <pgm_base.h>
+#include <settings/app_settings.h>
 #include <settings/common_settings.h>
 #include <trace_helpers.h>
 #include <tool/action_toolbar.h>
@@ -91,14 +92,13 @@ int ACTION_GROUP::GetUIId() const
 
 void ACTION_GROUP::SetDefaultAction( const TOOL_ACTION& aDefault )
 {
-    bool valid = std::any_of( m_actions.begin(), m_actions.end(),
-                              [&]( const TOOL_ACTION* aAction ) -> bool
-                              {
-                                  // For some reason, we can't compare the actions directly
-                                  return aAction->GetId() == aDefault.GetId();
-                              } );
-
-    wxASSERT_MSG( valid, wxS( "Action must be present in a group to be the default" ) );
+    wxASSERT_MSG( std::any_of( m_actions.begin(), m_actions.end(),
+                               [&]( const TOOL_ACTION* aAction ) -> bool
+                               {
+                                   // For some reason, we can't compare the actions directly
+                                   return aAction->GetId() == aDefault.GetId();
+                               } ),
+                  wxS( "Action must be present in a group to be the default" ) );
 
     m_defaultAction = &aDefault;
 }
@@ -337,12 +337,19 @@ std::list<ACTION_TOOLBAR_CONTROL*> ACTION_TOOLBAR::GetCustomControlList( FRAME_T
 }
 
 
+// A group's remembered selection is keyed on its first action, which is stable across UI
+// languages and config files, unlike the translated name the group is displayed under.
+static const std::string& groupSelectionKey( const std::vector<const TOOL_ACTION*>& aActions )
+{
+    return aActions.front()->GetName();
+}
+
+
 void ACTION_TOOLBAR::ApplyConfiguration( const TOOLBAR_CONFIGURATION& aConfig )
 {
-    wxASSERT( GetParent() );
+    wxCHECK2( GetParent(), return );
 
-    // Keep each group's selection across the rebuild.
-    std::map<std::string, std::string> currentGroupItems = m_groupSelections;
+    APP_SETTINGS_BASE* cfg = m_parent->config();
 
     // Remove existing tools
     ClearToolbar();
@@ -390,15 +397,29 @@ void ACTION_TOOLBAR::ApplyConfiguration( const TOOLBAR_CONFIGURATION& aConfig )
                     }
 
                     tools.push_back( grpAction );
-
-                    if( currentGroupItems[groupName] == groupItem.m_ActionName )
-                        defaultTool = grpAction;
                 }
             }
 
             // A group needs at least one action
             if( tools.empty() )
                 continue;
+
+            if( cfg )
+            {
+                auto savedIt = cfg->m_ToolbarGroupSelections.find( groupSelectionKey( tools ) );
+
+                if( savedIt != cfg->m_ToolbarGroupSelections.end() )
+                {
+                    for( const TOOL_ACTION* tool : tools )
+                    {
+                        if( savedIt->second == tool->GetName() )
+                        {
+                            defaultTool = tool;
+                            break;
+                        }
+                    }
+                }
+            }
 
             std::unique_ptr<ACTION_GROUP> group = std::make_unique<ACTION_GROUP>( groupName, tools );
 
@@ -490,7 +511,7 @@ void ACTION_TOOLBAR::Add( const TOOL_ACTION& aAction )
 
 void ACTION_TOOLBAR::Add( const TOOL_ACTION& aAction, bool aIsToggleEntry, bool aIsCancellable )
 {
-    wxASSERT( GetParent() );
+    wxCHECK2( GetParent(), return );
     wxASSERT_MSG( !( aIsCancellable && !aIsToggleEntry ),
                   wxS( "aIsCancellable requires aIsToggleEntry" ) );
 
@@ -540,7 +561,7 @@ void ACTION_TOOLBAR::AddScaledSeparator( wxWindow* aWindow )
 
 void ACTION_TOOLBAR::Add( wxControl* aControl, const wxString& aLabel )
 {
-    wxASSERT( aControl );
+    wxCHECK2( aControl, return );
     m_controlIDs.push_back( aControl->GetId() );
     AddControl( aControl, aLabel );
 }
@@ -560,8 +581,8 @@ void ACTION_TOOLBAR::AddGroup( std::unique_ptr<ACTION_GROUP> aGroup )
     const TOOL_ACTION* defaultAction = aGroup->GetDefaultAction();
     int                iconSize = Pgm().GetCommonSettings()->m_Appearance.toolbar_icon_size;
 
-    wxASSERT( GetParent() );
-    wxASSERT( defaultAction );
+    wxCHECK2( GetParent(), return );
+    wxCHECK2( defaultAction, return );
 
     // Turn this into a toggle entry if any one of the actions is a toggle entry
     bool isToggleEntry = false;
@@ -622,7 +643,7 @@ void ACTION_TOOLBAR::SelectAction( const TOOL_ACTION& aAction )
 
 void ACTION_TOOLBAR::doSelectAction( ACTION_GROUP* aGroup, const TOOL_ACTION& aAction )
 {
-    wxASSERT( GetParent() );
+    wxCHECK2( GetParent(), return );
 
     int groupId = aGroup->GetUIId();
 
@@ -659,7 +680,11 @@ void ACTION_TOOLBAR::doSelectAction( ACTION_GROUP* aGroup, const TOOL_ACTION& aA
 
     // Update the currently selected action
     m_toolActions[ groupId ] = &aAction;
-    m_groupSelections[aGroup->GetName()] = aAction.GetName();
+
+    APP_SETTINGS_BASE* cfg = m_parent->config();
+
+    if( cfg && !aGroup->GetActions().empty() )
+        cfg->m_ToolbarGroupSelections[groupSelectionKey( aGroup->GetActions() )] = aAction.GetName();
 
     Refresh();
 }
@@ -675,11 +700,11 @@ void ACTION_TOOLBAR::UpdateControlWidths()
 void ACTION_TOOLBAR::UpdateControlWidth( int aID )
 {
     wxAuiToolBarItem* item = FindTool( aID );
-    wxASSERT_MSG( item, wxString::Format( "No toolbar item found for ID %d", aID ) );
+    wxCHECK_RET( item, wxString::Format( "No toolbar item found for ID %d", aID ) );
 
     // The control on the toolbar is stored inside the window field of the item
     wxControl* control = dynamic_cast<wxControl*>( item->GetWindow() );
-    wxASSERT_MSG( control, wxString::Format( "No control located in toolbar item with ID %d", aID ) );
+    wxCHECK_RET( control, wxString::Format( "No control located in toolbar item with ID %d", aID ) );
 
     // Update the size the item has stored using the best size of the control
     control->InvalidateBestSize();
@@ -709,6 +734,13 @@ void ACTION_TOOLBAR::UpdateControlWidth( int aID )
 
 void ACTION_TOOLBAR::ClearToolbar()
 {
+    // A group made again gets a new id, so the frame would keep this one's handler for good
+    if( m_toolManager )
+    {
+        for( const auto& [groupId, group] : m_actionGroups )
+            m_toolManager->GetToolHolder()->UnregisterUIUpdateHandler( groupId );
+    }
+
     // Clear all the maps keeping track of our items on the toolbar
     m_toolMenus.clear();
     m_actionGroups.clear();
@@ -861,7 +893,7 @@ void ACTION_TOOLBAR::onRightUp( wxMouseEvent& aEvent )
     // Hit-test the tool ourselves so the whole button works.
     wxAuiToolBarItem* item = FindToolByPosition( aEvent.GetX(), aEvent.GetY() );
 
-    if( !item )
+    if( !item || ( item->GetState() & wxAUI_BUTTON_STATE_DISABLED ) != 0 )
     {
         aEvent.Skip();
         return;
@@ -916,8 +948,8 @@ void ACTION_TOOLBAR::onMouseClick( wxMouseEvent& aEvent )
 
     if( item )
     {
-        // Ensure there is no active palette
-        if( m_palette )
+        // The release that ends the long press must not close the palette it opened
+        if( aEvent.LeftDown() && m_palette )
         {
             m_palette->Hide();
             m_palette->Destroy();
@@ -991,23 +1023,25 @@ void ACTION_TOOLBAR::onPaletteEvent( wxCommandEvent& aEvent )
                                       return aAction->GetUIId() == aEvent.GetId();
                                   } );
 
-    if( actionIt != group->GetActions().end() )
+    const TOOL_ACTION* action = ( actionIt != group->GetActions().end() ) ? *actionIt : nullptr;
+
+    // Hide and destroy the palette first so it vanishes immediately, releases
+    // transient window mouse capture, and returns window focus to the canvas
+    // before the tool starts running.
+    palette->Hide();
+    palette->Destroy();
+
+    if( action )
     {
-        const TOOL_ACTION* action = *actionIt;
+        // Update the main toolbar item with the selected action
+        doSelectAction( group, *action );
 
         // Dispatch a tool event
         evt = action->MakeEvent();
         evt->SetHasPosition( false );
         m_toolManager->ProcessEvent( *evt );
         m_toolManager->GetToolHolder()->RefreshCanvas();
-
-        // Update the main toolbar item with the selected action
-        doSelectAction( group, *action );
     }
-
-    // Hide the palette
-    palette->Hide();
-    palette->Destroy();
 }
 
 
@@ -1157,8 +1191,11 @@ void ACTION_TOOLBAR::OnCustomRender(wxDC& aDc, const wxAuiToolBarItem& aItem, co
 
 bool ACTION_TOOLBAR::KiRealize()
 {
+    // Realize() leaves out a hidden overflow button and nothing adds it back once the tools stop fitting
+    SetOverflowVisible( true );
+
 #if wxCHECK_VERSION( 3, 3, 0 )
-    return Realize();
+    bool retval = Realize();
 #else
     wxClientDC dc( this );
 
@@ -1199,14 +1236,15 @@ bool ACTION_TOOLBAR::KiRealize()
     }
 
     Refresh( false );
-    return retval;
 #endif
+
+    SetOverflowVisible( !GetToolBarFits() );
+    return retval;
 }
 
 
 void ACTION_TOOLBAR::onThemeChanged( wxSysColourChangedEvent &aEvent )
 {
-    GetBitmapStore()->ThemeChanged();
     RefreshBitmaps();
 
     aEvent.Skip();

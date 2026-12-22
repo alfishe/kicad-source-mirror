@@ -20,7 +20,6 @@
  */
 
 #include "drawing_tool.h"
-#include "geometry/shape_rect.h"
 #include "dialog_table_properties.h"
 
 #include <set>
@@ -29,7 +28,9 @@
 #include <settings/settings_manager.h>
 #include <pcbnew_settings.h>
 #include <footprint_editor_settings.h>
+#include <bitmap_tracing.h>
 #include <dialogs/dialog_barcode_properties.h>
+#include <dialogs/dialog_convert_image_to_outlines.h>
 #include <dialogs/dialog_text_properties.h>
 #include <dialogs/dialog_track_via_size.h>
 #include <gal/graphics_abstraction_layer.h>
@@ -513,7 +514,7 @@ int DRAWING_TOOL::DrawLine( const TOOL_EVENT& aEvent )
     line->SetFlags( IS_NEW );
 
     if( aEvent.HasPosition() )
-        startingPoint = getViewControls()->GetCursorPosition( !aEvent.DisableGridSnapping() );
+        startingPoint = snapEventPosition( aEvent );
 
     TOOL_EVENT         originalEvent = aEvent;      // This can change out from under us when the event loop runs
     SCOPED_TOOL_PUSHER raii( m_frame, aEvent );
@@ -576,7 +577,7 @@ int DRAWING_TOOL::DrawRectangle( const TOOL_EVENT& aEvent )
     rect->SetFlags( IS_NEW );
 
     if( aEvent.HasPosition() )
-        startingPoint = getViewControls()->GetCursorPosition( !aEvent.DisableGridSnapping() );
+        startingPoint = snapEventPosition( aEvent );
 
     TOOL_EVENT         originalEvent = aEvent;      // This can change out from under us when the event loop runs
     SCOPED_TOOL_PUSHER raii( m_frame, aEvent );
@@ -857,9 +858,32 @@ int DRAWING_TOOL::PlaceReferenceImage( const TOOL_EVENT& aEvent )
     if( m_inDrawingTool )
         return 0;
 
-    REENTRANCY_GUARD     guard( &m_inDrawingTool );
+    REENTRANCY_GUARD guard( &m_inDrawingTool );
 
-    PCB_REFERENCE_IMAGE* image = aEvent.Parameter<PCB_REFERENCE_IMAGE*>();
+    PCB_REFERENCE_IMAGE* image = nullptr;
+
+    // A dropped file arrives as its name.
+    if( aEvent.IsAction( &PCB_ACTIONS::ddPlaceReferenceImage ) )
+    {
+        wxString* filename = aEvent.Parameter<wxString*>();
+
+        if( !filename )
+            return 0;
+
+        image = new PCB_REFERENCE_IMAGE( m_frame->GetModel() );
+
+        if( !image->GetReferenceImage().ReadImageFile( *filename ) )
+        {
+            m_frame->ShowInfoBarError( wxString::Format( _( "Could not load image from '%s'." ), *filename ), true );
+            delete image;
+            return 0;
+        }
+    }
+    else
+    {
+        image = aEvent.Parameter<PCB_REFERENCE_IMAGE*>();
+    }
+
     bool                 immediateMode = image != nullptr;
     PCB_GRID_HELPER      grid( m_toolMgr, m_frame->GetMagneticItemsSettings() );
     bool                 ignorePrimePosition = false;
@@ -879,8 +903,13 @@ int DRAWING_TOOL::PlaceReferenceImage( const TOOL_EVENT& aEvent )
     if( image )
     {
         image->SetPosition( cursorPos );
+        image->SetFlags( IS_NEW | IS_MOVING );
+        image->SetLayer( m_frame->GetActiveLayer() );
+
         m_view->ClearPreview();
         m_view->AddToPreview( image, false );   // Add, but not give ownership
+        m_view->RecacheAllItems();              // Bitmaps are cached in Opengl
+        selectionTool->AddItemToSel( image, false );
     }
 
     auto setCursor =
@@ -2257,6 +2286,129 @@ int DRAWING_TOOL::DrawDimension( const TOOL_EVENT& aEvent )
 }
 
 
+int DRAWING_TOOL::ConvertImageToOutlines( const TOOL_EVENT& aEvent )
+{
+    if( m_inDrawingTool )
+        return 0;
+
+    REENTRANCY_GUARD guard( &m_inDrawingTool );
+
+    PCB_SELECTION_TOOL*  selTool = m_toolMgr->GetTool<PCB_SELECTION_TOOL>();
+    const PCB_SELECTION& selection = selTool->GetSelection();
+
+    if( selection.Size() != 1 || selection[0]->Type() != PCB_REFERENCE_IMAGE_T )
+        return 0;
+
+    PCB_REFERENCE_IMAGE* image = static_cast<PCB_REFERENCE_IMAGE*>( selection[0] );
+    REFERENCE_IMAGE&     refImage = image->GetReferenceImage();
+    BITMAP_BASE&         bitmap = refImage.MutableImage();
+
+    if( !bitmap.GetImageData() )
+        return 0;
+
+    const wxImage source = *bitmap.GetImageData();
+
+    std::vector<PCB_LAYER_ID> layerIds;
+    wxArrayString             layerNames;
+    int                       selectedLayer = 0;
+
+    for( PCB_LAYER_ID layer : m_board->GetEnabledLayers().UIOrder() )
+    {
+        if( layer == image->GetLayer() )
+            selectedLayer = (int) layerIds.size();
+
+        layerIds.push_back( layer );
+        layerNames.Add( m_board->GetLayerName( layer ) );
+    }
+
+    auto showPreview = [&]( double aThreshold, bool aInvert )
+    {
+        bitmap.BeginPreviewImage( ConvertImageToBilevel( source, aThreshold, aInvert ) );
+        m_view->Update( image );
+        m_frame->GetCanvas()->ForceRefresh();
+    };
+
+    DIALOG_CONVERT_IMAGE_TO_OUTLINES dialog( m_frame, layerNames, selectedLayer, showPreview );
+
+    showPreview( dialog.GetThreshold(), dialog.GetInvert() );
+
+    int result = dialog.ShowModal();
+
+    bitmap.EndPreviewImage();
+    m_view->Update( image );
+
+    if( result != wxID_OK )
+    {
+        m_frame->GetCanvas()->ForceRefresh();
+        return 0;
+    }
+
+    wxImage bilevel = ConvertImageToBilevel( source, dialog.GetThreshold(), dialog.GetInvert() );
+
+    VECTOR2I size = refImage.GetSize();
+    double   scaleX = (double) size.x / bilevel.GetWidth();
+    double   scaleY = (double) size.y / bilevel.GetHeight();
+
+    WX_STRING_REPORTER reporter;
+    SHAPE_POLY_SET     traced = TraceBilevelImage( bilevel, scaleX, scaleY, reporter );
+    wxString           warnings = reporter.GetMessages();
+
+    warnings.Trim();
+
+    const int icon = warnings.IsEmpty() ? wxICON_INFORMATION : wxICON_WARNING;
+
+    if( traced.IsEmpty() )
+    {
+        wxString message = warnings.IsEmpty() ? _( "No shapes to trace at this threshold." ) : warnings;
+
+        m_frame->GetCanvas()->ForceRefresh();
+        m_frame->GetInfoBar()->ShowMessageFor( message, 4000, icon );
+        return 0;
+    }
+
+    // Images are drawn rotated, so the traced outlines need to be moved and rotated accordingly.
+    VECTOR2I origin = refImage.GetPosition() - size / 2;
+
+    traced.Move( origin );
+    traced.Rotate( refImage.GetOrientation(), refImage.GetPosition() );
+
+    PCB_LAYER_ID layer = layerIds[dialog.GetLayerSelection()];
+
+    BOARD_COMMIT commit( m_frame );
+    PCB_GROUP*   group = new PCB_GROUP( m_frame->GetModel() );
+
+    for( int ii = 0; ii < traced.OutlineCount(); ii++ )
+    {
+        SHAPE_LINE_CHAIN outline = traced.Outline( ii );
+
+        PCB_SHAPE* shape = new PCB_SHAPE( m_frame->GetModel() );
+
+        shape->SetShape( SHAPE_T::POLY );
+        shape->SetFilled( true );
+        shape->SetLayer( layer );
+        shape->SetPolyShape( outline );
+        shape->SetStroke( STROKE_PARAMS( 0 ) );
+
+        group->AddItem( shape );
+        commit.Add( shape );
+    }
+
+    commit.Remove( image );
+    commit.Add( group );
+    commit.Push( _( "Convert Image to Outlines" ) );
+
+    wxString message = wxString::Format( wxPLURAL( "Added %d shape.", "Added %d shapes.", traced.OutlineCount() ),
+                                         traced.OutlineCount() );
+
+    if( !warnings.IsEmpty() )
+        message << wxS( " " ) << warnings;
+
+    m_frame->GetInfoBar()->ShowMessageFor( message, 4000, icon );
+
+    return 0;
+}
+
+
 int DRAWING_TOOL::PlaceImportedGraphics( const TOOL_EVENT& aEvent )
 {
     if( !m_frame->GetModel() )
@@ -2812,6 +2964,7 @@ bool DRAWING_TOOL::drawShape( const TOOL_EVENT& aTool, PCB_SHAPE** aGraphic, std
     bool       started = false;
     bool       cancelled = false;
     bool       multiPhase = false;
+    bool       primedStart = false;
     PCB_SHAPE* marker = nullptr;
     bool       isLocalOriginSet = ( m_frame->GetScreen()->m_LocalOrigin != VECTOR2D( 0, 0 ) );
     VECTOR2I   cursorPos = m_controls->GetMousePosition();
@@ -2837,6 +2990,39 @@ bool DRAWING_TOOL::drawShape( const TOOL_EVENT& aTool, PCB_SHAPE** aGraphic, std
                     m_frame->GetScreen()->m_LocalOrigin = VECTOR2D( 0, 0 );
             };
 
+    auto updateGraphicToCursor = [&]( const VECTOR2I& aCursorPos, LEADER_MODE aAngleSnap )
+    {
+        VECTOR2I clampedCursorPos = aCursorPos;
+
+        if( shape == SHAPE_T::CIRCLE || shape == SHAPE_T::ARC )
+            clampedCursorPos = getClampedRadiusEnd( twoPointMgr.GetOrigin(), aCursorPos );
+        else
+            clampedCursorPos = getClampedDifferenceEnd( twoPointMgr.GetOrigin(), aCursorPos );
+
+        if( started && aAngleSnap != LEADER_MODE::DIRECT )
+        {
+            const VECTOR2I lineVector( clampedCursorPos - VECTOR2I( twoPointMgr.GetOrigin() ) );
+
+            VECTOR2I newEnd;
+
+            if( aAngleSnap == LEADER_MODE::DEG90 )
+                newEnd = GetVectorSnapped90( lineVector );
+            else
+                newEnd = GetVectorSnapped45( lineVector, ( shape == SHAPE_T::RECTANGLE ) );
+
+            m_controls->ForceCursorPosition( true, VECTOR2I( twoPointMgr.GetEnd() ) );
+            twoPointMgr.SetEnd( twoPointMgr.GetOrigin() + newEnd );
+            twoPointMgr.SetAngleSnap( aAngleSnap );
+        }
+        else
+        {
+            twoPointMgr.SetEnd( clampedCursorPos );
+            twoPointMgr.SetAngleSnap( LEADER_MODE::DIRECT );
+        }
+
+        updateSegmentFromGeometryMgr( twoPointMgr, graphic );
+    };
+
     m_controls->ShowCursor( true );
     m_controls->ForceCursorPosition( false );
     // Set initial cursor
@@ -2847,8 +3033,10 @@ bool DRAWING_TOOL::drawShape( const TOOL_EVENT& aTool, PCB_SHAPE** aGraphic, std
     if( aStartingPoint )
         m_toolMgr->PrimeTool( *aStartingPoint );
 
+    TOOL_EVENT* evt = nullptr;
+
     // Main loop: keep receiving events
-    while( TOOL_EVENT* evt = Wait() )
+    while( ( evt = Wait() ) )
     {
         setCursor();
 
@@ -2878,7 +3066,7 @@ bool DRAWING_TOOL::drawShape( const TOOL_EVENT& aTool, PCB_SHAPE** aGraphic, std
         }
 
         grid.SetUseGrid( getView()->GetGAL()->GetGridSnapping() && !evt->DisableGridSnapping() );
-        cursorPos = m_controls->GetMousePosition();
+        cursorPos = evt->HasPosition() ? evt->Position() : m_controls->GetMousePosition();
         cursorPos = GetClampedCoords( grid.ResolveSnap( cursorPos, { m_layer }, GRID_GRAPHICS ).position,
                                       COORDS_PADDING );
         m_controls->ForceCursorPosition( true, cursorPos );
@@ -2967,6 +3155,13 @@ bool DRAWING_TOOL::drawShape( const TOOL_EVENT& aTool, PCB_SHAPE** aGraphic, std
             if( !graphic )
                 break;
 
+            // A click back on a hotkey-primed start confirms it instead of ending the shape
+            const bool confirmsPrimedStart = primedStart && cursorPos == twoPointMgr.GetOrigin()
+                                             && !evt->IsDblClick( BUT_LEFT )
+                                             && !evt->IsAction( &ACTIONS::cursorDblClick );
+
+            primedStart = false;
+
             if( !started )
             {
                 m_toolMgr->RunAction( ACTIONS::selectionClear );
@@ -2975,6 +3170,9 @@ bool DRAWING_TOOL::drawShape( const TOOL_EVENT& aTool, PCB_SHAPE** aGraphic, std
                 {
                     cursorPos = *aStartingPoint;
                     aStartingPoint = std::nullopt;
+
+                    // A chained segment starts on its predecessor's end, where a click ends the chain
+                    primedStart = !aCommittedGraphics || aCommittedGraphics->empty();
                 }
 
                 // Init the new item attributes
@@ -3034,8 +3232,11 @@ bool DRAWING_TOOL::drawShape( const TOOL_EVENT& aTool, PCB_SHAPE** aGraphic, std
                     break;
                 }
             }
-            else
+            else if( !confirmsPrimedStart )
             {
+                // The click decides the shape, wherever the last motion event left it
+                updateGraphicToCursor( cursorPos, angleSnap );
+
                 // Check if the shape needs more clicks
                 if( graphic->ContinueEdit( cursorPos ) )
                 {
@@ -3115,35 +3316,7 @@ bool DRAWING_TOOL::drawShape( const TOOL_EVENT& aTool, PCB_SHAPE** aGraphic, std
             }
             else
             {
-                VECTOR2I clampedCursorPos = cursorPos;
-
-                if( shape == SHAPE_T::CIRCLE || shape == SHAPE_T::ARC )
-                    clampedCursorPos = getClampedRadiusEnd( twoPointMgr.GetOrigin(), cursorPos );
-                else
-                    clampedCursorPos = getClampedDifferenceEnd( twoPointMgr.GetOrigin(), cursorPos );
-
-                // constrained lines
-                if( started && angleSnap != LEADER_MODE::DIRECT )
-                {
-                    const VECTOR2I lineVector( clampedCursorPos - VECTOR2I( twoPointMgr.GetOrigin() ) );
-
-                    VECTOR2I newEnd;
-                    if( angleSnap == LEADER_MODE::DEG90 )
-                        newEnd = GetVectorSnapped90( lineVector );
-                    else
-                        newEnd = GetVectorSnapped45( lineVector, ( shape == SHAPE_T::RECTANGLE ) );
-
-                    m_controls->ForceCursorPosition( true, VECTOR2I( twoPointMgr.GetEnd() ) );
-                    twoPointMgr.SetEnd( twoPointMgr.GetOrigin() + newEnd );
-                    twoPointMgr.SetAngleSnap( angleSnap );
-                }
-                else
-                {
-                    twoPointMgr.SetEnd( clampedCursorPos );
-                    twoPointMgr.SetAngleSnap( LEADER_MODE::DIRECT );
-                }
-
-                updateSegmentFromGeometryMgr( twoPointMgr, graphic );
+                updateGraphicToCursor( cursorPos, angleSnap );
                 m_view->Update( &m_preview );
                 m_view->Update( &twoPointAsst );
             }
@@ -3229,6 +3402,13 @@ bool DRAWING_TOOL::drawShape( const TOOL_EVENT& aTool, PCB_SHAPE** aGraphic, std
         }
     }
 
+    // A shutdown must end the caller's loop rather than start another shape
+    if( !evt )
+    {
+        cleanup();
+        cancelled = true;
+    }
+
     if( !isLocalOriginSet ) // reset the relative coordinate if it was not set before
         m_frame->GetScreen()->m_LocalOrigin = VECTOR2D( 0, 0 );
 
@@ -3252,7 +3432,7 @@ bool DRAWING_TOOL::drawShape( const TOOL_EVENT& aTool, PCB_SHAPE** aGraphic, std
 VECTOR2I DRAWING_TOOL::snapEventPosition( const TOOL_EVENT& aEvent )
 {
     PCB_GRID_HELPER grid( m_toolMgr, m_frame->GetMagneticItemsSettings() );
-    grid.SetUseGrid( getView()->GetGAL()->GetGridSnapping() );
+    grid.SetUseGrid( getView()->GetGAL()->GetGridSnapping() && !aEvent.DisableGridSnapping() );
 
     SNAP_RESULT snap = grid.ResolveSnap( aEvent.Position(), LSET{ m_frame->GetActiveLayer() }, GRID_GRAPHICS );
 
@@ -3378,8 +3558,10 @@ SHAPE_DRAW_RESULT DRAWING_TOOL::drawManagedShape( const TOOL_EVENT& aTool, std::
         started = true;
     }
 
+    TOOL_EVENT* evt = nullptr;
+
     // Main loop: keep receiving events
-    while( TOOL_EVENT* evt = Wait() )
+    while( ( evt = Wait() ) )
     {
         if( started )
             m_frame->SetMsgPanel( graphic );
@@ -3608,6 +3790,13 @@ SHAPE_DRAW_RESULT DRAWING_TOOL::drawManagedShape( const TOOL_EVENT& aTool, std::
         }
     }
 
+    // A shutdown must end the caller's loop rather than start another shape
+    if( !evt )
+    {
+        cleanup();
+        cancelled = true;
+    }
+
     preview.Remove( graphic );
     m_view->Remove( &aBehavior.GetAssistant() );
     m_view->Remove( &preview );
@@ -3718,6 +3907,7 @@ int DRAWING_TOOL::DrawZone( const TOOL_EVENT& aEvent )
     // over to the zone creator tool
     POLYGON_GEOM_MANAGER polyGeomMgr( zoneTool );
     bool                 started     = false;
+    bool                 primedCorner = false;
     PCB_GRID_HELPER      grid( m_toolMgr, m_frame->GetMagneticItemsSettings() );
     TOOL_EVENT           originalEvent = aEvent;          // This can change out from under us when the event loop runs
     SCOPED_TOOL_PUSHER   raii( m_frame, originalEvent );
@@ -3831,6 +4021,16 @@ int DRAWING_TOOL::DrawZone( const TOOL_EVENT& aEvent )
                  || evt->IsAction( &ACTIONS::cursorDblClick )
                  || evt->IsAction( &PCB_ACTIONS::closeOutline ) )
         {
+            // A click back on a hotkey-primed first corner confirms it instead of closing the outline
+            const bool confirmsPrimedCorner = primedCorner
+                                              && ( evt->IsClick( BUT_LEFT ) || evt->IsAction( &ACTIONS::cursorClick ) )
+                                              && polyGeomMgr.NewPointClosesOutline( cursorPos );
+
+            primedCorner = evt->IsPrime();
+
+            if( confirmsPrimedCorner )
+                continue;
+
             // Check if it is double click / closing line (so we have to finish the zone)
             const bool endPolygon = evt->IsDblClick( BUT_LEFT )
                                     || evt->IsAction( &PCB_ACTIONS::cursorDblClick )
@@ -4403,10 +4603,11 @@ int DRAWING_TOOL::DrawVia( const TOOL_EVENT& aEvent )
             DRAWING_TOOL* drawingTool = m_frame->GetToolManager()->GetTool<DRAWING_TOOL>();
             drawingTool->SetContextMenu( &menu, CMENU_NOW );
 
-            int  selectedNetCode = -1;
-            bool cancelled = false;
+            int         selectedNetCode = -1;
+            bool        cancelled = false;
+            TOOL_EVENT* evt = nullptr;
 
-            while( TOOL_EVENT* evt = drawingTool->Wait() )
+            while( ( evt = drawingTool->Wait() ) )
             {
                 if( evt->Action() == TA_CHOICE_MENU_UPDATE )
                 {
@@ -4433,7 +4634,8 @@ int DRAWING_TOOL::DrawVia( const TOOL_EVENT& aEvent )
                 }
             }
 
-            if( cancelled )
+            // A shutdown is not a net choice
+            if( cancelled || !evt )
                 return std::optional<int>();
             else
                 return selectedNetCode;
@@ -4453,6 +4655,9 @@ int DRAWING_TOOL::DrawVia( const TOOL_EVENT& aEvent )
                 {
                     for( ZONE* z : m_board->Zones() )
                     {
+                        if( z->GetIsRuleArea() )
+                            continue;
+
                         if( z->IsOnLayer( m_frame->GetActiveLayer() ) )
                         {
                             if( z->HitTestFilledArea( m_frame->GetActiveLayer(), position ) )
@@ -4798,7 +5003,7 @@ int DRAWING_TOOL::runSimpleShapeDraw( const TOOL_EVENT& aEvent, SHAPE_T aShapeTy
     PCB_SHAPE* shape = makeShape();
 
     if( aEvent.HasPosition() )
-        startingPoint = getViewControls()->GetCursorPosition( !aEvent.DisableGridSnapping() );
+        startingPoint = snapEventPosition( aEvent );
 
     TOOL_EVENT         originalEvent = aEvent;     // This can change out from under us when the event loop runs
     SCOPED_TOOL_PUSHER raii( m_frame, originalEvent );
@@ -4864,9 +5069,11 @@ void DRAWING_TOOL::setTransitions()
     Go( &DRAWING_TOOL::PlaceMicroviaStack,    PCB_ACTIONS::placeViaStack.MakeEvent() );
     Go( &DRAWING_TOOL::PlacePoint,            PCB_ACTIONS::placePoint.MakeEvent() );
     Go( &DRAWING_TOOL::PlaceReferenceImage,   PCB_ACTIONS::placeReferenceImage.MakeEvent() );
+    Go( &DRAWING_TOOL::PlaceReferenceImage,   PCB_ACTIONS::ddPlaceReferenceImage.MakeEvent() );
     Go( &DRAWING_TOOL::PlaceText,             PCB_ACTIONS::placeText.MakeEvent() );
     Go( &DRAWING_TOOL::DrawTable,             PCB_ACTIONS::drawTable.MakeEvent() );
     Go( &DRAWING_TOOL::DrawRectangle,         PCB_ACTIONS::drawTextBox.MakeEvent() );
+    Go( &DRAWING_TOOL::ConvertImageToOutlines, PCB_ACTIONS::convertImageToOutlines.MakeEvent() );
     Go( &DRAWING_TOOL::PlaceImportedGraphics, PCB_ACTIONS::placeImportedGraphics.MakeEvent() );
     Go( &DRAWING_TOOL::PlaceImportedGraphics, PCB_ACTIONS::ddImportGraphics.MakeEvent() );
     Go( &DRAWING_TOOL::SetAnchor,             PCB_ACTIONS::setAnchor.MakeEvent() );

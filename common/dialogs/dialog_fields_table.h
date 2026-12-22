@@ -109,11 +109,15 @@ protected:
     /// Return the explicitly selected grid rows, or the cursor row if the selection is empty.
     std::set<int> GetSelectedGridRows() const;
 
-    /// Save the grid selection by stable item identity so it can survive a row rebuild.
-    std::set<KIID_PATH> SaveGridSelection();
+    struct GRID_STATE
+    {
+        std::set<KIID_PATH> selectedItems;
+        std::set<KIID_PATH> expandedItems;
+    };
 
-    /// Restore a selection previously returned by SaveGridSelection().
-    void                RestoreGridSelection( const std::set<KIID_PATH>& aItemKeys );
+    /// Remember selections and expanded groups by item identity across a row rebuild.
+    GRID_STATE SaveGridState();
+    void       RestoreGridState( const GRID_STATE& aState );
 
     void AddField( const wxString& aFieldName, const wxString& aLabelValue, bool aShow, bool aGroupBy,
                    bool aAddedByUser = false );
@@ -124,12 +128,18 @@ protected:
     static void loadJobBomFmtPreset( const JOB_EXPORT_BOM& aJob, BOM_FMT_PRESET& aPreset );
     void        saveJobSettings( JOB_EXPORT_BOM& aJob );
 
+    /// Remember the presets as loaded, which may differ from the stored ones after normalization
+    void rememberLoadedPresets();
+
+    /// Store what changed since rememberLoadedPresets(); true if anything did
     bool savePresets( bool aSaveCurrentSettings );
 
 
     void RestorePanelLayout();
     void SavePanelLayout();
     void SaveColumnWidths();
+
+    int getStoredColumnWidth( const std::string& aFieldName ) const;
 
     void SetupColumnProperties( int aCol );
     void SetupAllColumnProperties();
@@ -143,6 +153,7 @@ protected:
     // Set bitmap and tooltip according to left panel visibility
     void setSideBarButtonLook( bool aIsLeftPanelCollapsed );
 
+    void refreshAfterCellEdit();
     void OnTableValueChanged( wxGridEvent& event ) override;
     void OnTableColSize( wxGridSizeEvent& event ) override;
     void OnTableLabelClick( wxGridEvent& event ) override;
@@ -166,7 +177,6 @@ protected:
 
     void OnPageChanged( wxNotebookEvent& aEvent ) override;
     void OnPreviewRefresh( wxCommandEvent& aEvent ) override;
-    void OnOutputFileBrowseClicked( wxCommandEvent& aEvent ) override;
     void OnExport( wxCommandEvent& aEvent ) override;
     void OnSidebarToggle( wxCommandEvent& event ) override;
 
@@ -200,6 +210,7 @@ protected:
 protected:
     FIELDS_TABLE_SETTINGS&     m_cfgDialogSettings;
     FIELDS_TABLE_BOM_SETTINGS& m_cfgBomSettings;
+    bool                       m_filterRefreshPending = false;
     JOB_EXPORT_BOM*            m_job;
 
     VIEW_CONTROLS_GRID_DATA_MODEL* m_viewControlsDataModel = nullptr;
@@ -219,4 +230,5 @@ protected:
     BOM_FMT_PRESET*                    m_lastSelectedBomFmtPreset = nullptr;
     wxArrayString                      m_bomFmtPresetMRU;
 
+    FIELDS_TABLE_BOM_SETTINGS          m_loadedSettings;   // As rememberLoadedPresets() found them
 };

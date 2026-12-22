@@ -15,6 +15,7 @@ set( GAL_SRCS
     painter.cpp
     cursors.cpp
     gal_display_options.cpp
+    bitmap_texture.cpp
     graphics_abstraction_layer.cpp
     hidpi_gl_canvas.cpp
     hidpi_gl_3D_canvas.cpp
@@ -49,10 +50,13 @@ set( GAL_SRCS
     opengl/opengl_compositor.cpp
     opengl/utils.cpp
 
-    # Cairo GAL
+    # Cairo GAL (screen rendering plus print/plot/export)
     cairo/cairo_gal.cpp
     cairo/cairo_compositor.cpp
     cairo/cairo_print.cpp
+
+    # Modern RHI GAL
+    gal_modern.cpp
     )
 
 add_library( gal SHARED ${GAL_SRCS} )
@@ -77,6 +81,7 @@ target_link_libraries( gal
     kicommon
     kimath
     kiplatform
+    rhi
     nlohmann_json
     ${CAIRO_LIBRARIES}
     ${PIXMAN_LIBRARIES}
@@ -132,15 +137,16 @@ function( add_shader outTarget inFile shaderName )
         OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${outCppName}
                 ${CMAKE_BINARY_DIR}/include/gal/shaders/${outHeaderName}
         COMMAND ${CMAKE_COMMAND}
-            -DSOURCE_FILE="${CMAKE_CURRENT_SOURCE_DIR}/shaders/${inFile}"
-            -DOUT_CPP_DIR="${CMAKE_CURRENT_BINARY_DIR}/"
-            -DOUT_HEADER_DIR="${CMAKE_BINARY_DIR}/include/gal/shaders/"
-            -DOUT_CPP_FILENAME="${outCppName}"
-            -DOUT_HEADER_FILENAME="${outHeaderName}"
-            -DOUT_VAR_NAME="${shaderName}"
-            -P ${KICAD_CMAKE_MODULE_PATH}/BuildSteps/CreateShaderCpp.cmake
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${inFile}
-                ${KICAD_CMAKE_MODULE_PATH}/BuildSteps/CreateShaderCpp.cmake
+            "-DSOURCE_FILE=${CMAKE_CURRENT_SOURCE_DIR}/shaders/${inFile}"
+            "-DOUT_CPP_DIR=${CMAKE_CURRENT_BINARY_DIR}/"
+            "-DOUT_HEADER_DIR=${CMAKE_BINARY_DIR}/include/gal/shaders/"
+            "-DOUT_CPP_FILENAME=${outCppName}"
+            "-DOUT_HEADER_FILENAME=${outHeaderName}"
+            "-DOUT_VAR_NAME=${shaderName}"
+            -P "${KICAD_CMAKE_MODULE_PATH}/BuildSteps/CreateShaderCpp.cmake"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${inFile}"
+                "${KICAD_CMAKE_MODULE_PATH}/BuildSteps/CreateShaderCpp.cmake"
+        VERBATIM
         )
 
     target_sources( ${outTarget} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/${outCppName} )

@@ -30,12 +30,28 @@
 #include <wx/debug.h>
 #include <wx/log.h>
 
+#include <algorithm>
+#include <functional>
 #include <iterator>
 #include <map>
 
 
 namespace KICAD_DIFF
 {
+
+DIFF_COLOR_THEME DIFF_COLOR_THEME::ForText( bool aDarkTheme )
+{
+    DIFF_COLOR_THEME theme;
+
+    if( aDarkTheme )
+    {
+        for( KIGFX::COLOR4D* color : { &theme.added, &theme.removed, &theme.modified, &theme.conflict } )
+            *color = color->Brightened( 0.4 );
+    }
+
+    return theme;
+}
+
 
 KIGFX::COLOR4D ThemeColorFor( const DIFF_COLOR_THEME& aTheme, CATEGORY aCategory )
 {
@@ -52,15 +68,56 @@ KIGFX::COLOR4D ThemeColorFor( const DIFF_COLOR_THEME& aTheme, CATEGORY aCategory
 }
 
 
+CHANGE_COLORS BuildChangeColors( const DOCUMENT_DIFF& aDiff, const DIFF_COLOR_THEME& aTheme )
+{
+    CHANGE_COLORS colors;
+
+    std::function<void( const ITEM_CHANGE& )> visit = [&]( const ITEM_CHANGE& aChange )
+    {
+        if( !aChange.id.empty() )
+        {
+            const KIID& kiid = aChange.id.back();
+            colors.categories[kiid] = CategoryFor( aChange.kind );
+
+            switch( aChange.kind )
+            {
+            case CHANGE_KIND::ADDED: colors.comparison[kiid] = aTheme.added; break;
+            case CHANGE_KIND::REMOVED:
+                colors.reference[kiid] = aTheme.removed;
+                colors.comparison[kiid] = aTheme.removed;
+                break;
+            case CHANGE_KIND::MODIFIED:
+                colors.reference[kiid] = aTheme.modified;
+                colors.comparison[kiid] = aTheme.modified;
+                break;
+            default:
+                colors.reference[kiid] = aTheme.conflict;
+                colors.comparison[kiid] = aTheme.conflict;
+                break;
+            }
+        }
+
+        for( const ITEM_CHANGE& child : aChange.children )
+            visit( child );
+    };
+
+    for( const ITEM_CHANGE& change : aDiff.changes )
+        visit( change );
+
+    return colors;
+}
+
+
 namespace
 {
     struct NET_SHAPE_GROUP
     {
-        KIID_PATH   firstChangeId;
-        wxString    netName;
-        CHANGE_KIND kind;
-        BOX2I       bbox;
-        bool        hasBBox = false;
+        KIID_PATH              firstChangeId;
+        std::vector<KIID_PATH> changeIds;
+        wxString               netName;
+        CHANGE_KIND            kind;
+        BOX2I                  bbox;
+        bool                   hasBBox = false;
     };
 
 
@@ -234,6 +291,8 @@ namespace
         {
             auto& group = aNetGroups[std::make_pair( aChange.kind, *aChange.refdes )];
 
+            group.changeIds.push_back( aChange.id );
+
             if( !group.hasBBox )
             {
                 group.firstChangeId = aChange.id;
@@ -270,6 +329,9 @@ namespace
             SCENE_SHAPE shape;
             shape.bbox = group.bbox;
             shape.changeId = group.firstChangeId;
+
+            if( group.changeIds.size() > 1 )
+                shape.mergedChangeIds = group.changeIds;
             shape.color = ThemeColorFor( aTheme, cat );
             shape.label = wxS( "NET [" ) + group.netName + wxS( "]" );
 
@@ -410,7 +472,7 @@ bool IsRoutingNetChange( const ITEM_CHANGE& aChange )
 
 wxString ChangeDisplayLabel( const ITEM_CHANGE& aChange )
 {
-    wxString label = aChange.typeName;
+    wxString label = aChange.DisplayType();
 
     if( aChange.refdes.has_value() )
         label += wxS( " [" ) + *aChange.refdes + wxS( "]" );
@@ -439,6 +501,100 @@ DIFF_SCENE BuildScene( const DOCUMENT_DIFF& aDiff, const DIFF_COLOR_THEME& aThem
                 scene.conflictShapes.size() );
 
     return scene;
+}
+
+
+namespace
+{
+    // A net shape spans every segment it merged, which can each sit elsewhere in the older version
+    std::optional<BOX2I> olderShapeBox( const SCENE_SHAPE& aShape, const CHANGE_BOX_LOOKUP& aOlderBox )
+    {
+        std::optional<BOX2I> box;
+
+        if( !aOlderBox )
+            return box;
+
+        auto merge = [&]( const KIID_PATH& aChange )
+        {
+            std::optional<BOX2I> older = aOlderBox( aChange );
+
+            if( !older || older->GetWidth() <= 0 || older->GetHeight() <= 0 )
+                return;
+
+            if( box )
+                box->Merge( *older );
+            else
+                box = older;
+        };
+
+        if( aShape.mergedChangeIds.empty() )
+            merge( aShape.changeId );
+
+        for( const KIID_PATH& change : aShape.mergedChangeIds )
+            merge( change );
+
+        return box;
+    }
+} // namespace
+
+
+SIDE_BY_SIDE_SCENES SplitSceneBySide( const DIFF_SCENE& aScene, const CHANGE_BOX_LOOKUP& aOlderBox )
+{
+    SIDE_BY_SIDE_SCENES sides;
+
+    sides.reference = aScene;
+    sides.reference.addedShapes.clear();
+    sides.reference.modifiedShapes.clear();
+    sides.reference.conflictShapes.clear();
+    sides.reference.comparisonGeometry = {};
+
+    // A modified shape is the newer item's box, which is somewhere else in the older version once it moved
+    for( const SCENE_SHAPE& shape : aScene.modifiedShapes )
+    {
+        std::optional<BOX2I> older = olderShapeBox( shape, aOlderBox );
+
+        if( !older )
+            continue;
+
+        SCENE_SHAPE marked = shape;
+        marked.bbox = *older;
+        marked.polygons.clear();
+        sides.reference.modifiedShapes.push_back( std::move( marked ) );
+    }
+
+    sides.comparison = aScene;
+    sides.comparison.referenceGeometry = {};
+
+    return sides;
+}
+
+
+std::optional<BOX2I> SideBySideFocusBox( const DIFF_SCENE& aScene, const CHANGE_BOX_LOOKUP& aOlderBox )
+{
+    for( const std::vector<SCENE_SHAPE>* shapes :
+         { &aScene.modifiedShapes, &aScene.addedShapes, &aScene.removedShapes } )
+    {
+        if( shapes->empty() )
+            continue;
+
+        const SCENE_SHAPE& first = shapes->front();
+        BOX2I              box = first.bbox;
+
+        if( box.GetWidth() <= 0 || box.GetHeight() <= 0 )
+            continue;
+
+        // The shape is the newer bbox, which misses an item that moved
+        if( std::optional<BOX2I> older = olderShapeBox( first, aOlderBox ) )
+            box.Merge( *older );
+
+        int minSide = IuScaleForDocKind( aScene.docKind ).mmToIU( 50 );
+        int padX = static_cast<int>( minSide - box.GetWidth() ) / 2;
+        int padY = static_cast<int>( minSide - box.GetHeight() ) / 2;
+        box.Inflate( std::max( 0, padX ), std::max( 0, padY ) );
+        return box;
+    }
+
+    return std::nullopt;
 }
 
 
@@ -546,8 +702,8 @@ const std::vector<SCENE_SHAPE>& ShapesFor( const DIFF_SCENE& aScene, CATEGORY aC
 {
     switch( aCategory )
     {
-    case CATEGORY::ADDED: return aScene.addedShapes;
-    case CATEGORY::REMOVED: return aScene.removedShapes;
+    case CATEGORY::ADDED:    return aScene.addedShapes;
+    case CATEGORY::REMOVED:  return aScene.removedShapes;
     case CATEGORY::MODIFIED: return aScene.modifiedShapes;
     case CATEGORY::CONFLICT: return aScene.conflictShapes;
     }

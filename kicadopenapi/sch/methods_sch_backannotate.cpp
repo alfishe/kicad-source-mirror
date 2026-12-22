@@ -6,6 +6,7 @@
 #include <api/sch_context.h>
 #include <kicadopenapi_keepalive.h>
 #include <kicadopenapi_registry.h>
+#include <ki_exception.h>
 #include <reporter.h>
 #include <sch_sheet_path.h>
 #include <schematic.h>
@@ -54,7 +55,7 @@ KOPENAPI_RESULT h_sch_update_from_pcb( KOPENAPI_CONTEXT& aCtx, const nlohmann::j
 
     const bool     dryRun = aArgs.value( "dry_run", false );
     JSON_REPORTER  reporter;
-    BACK_ANNOTATE  backAnno( context->GetSchematic(), context->GetToolManager(), reporter, false,
+    BACK_ANNOTATE  backAnno( context.get(), nullptr, reporter, false,
                              aArgs.value( "footprints", true ), aArgs.value( "values", true ),
                              aArgs.value( "references", true ), aArgs.value( "net_names", true ),
                              aArgs.value( "attributes", true ), aArgs.value( "other_fields", true ),
@@ -96,7 +97,7 @@ KOPENAPI_RESULT h_sch_update_from_pcb( KOPENAPI_CONTEXT& aCtx, const nlohmann::j
             messages.push_back( m );
     }
 
-    return KOPENAPI_RESULT::Ok( { { "changes", backAnno.GetChangesCount() },
+    return KOPENAPI_RESULT::Ok( { { "changes", backAnno.GetChangeCount() },
                                   { "errors", errors },
                                   { "warnings", warnings },
                                   { "messages", messages },
@@ -104,8 +105,26 @@ KOPENAPI_RESULT h_sch_update_from_pcb( KOPENAPI_CONTEXT& aCtx, const nlohmann::j
                                   { "dry_run", dryRun } } );
 }
 
+
+KOPENAPI_RESULT h_sch_reference_suffixes( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
+{
+    std::shared_ptr<SCH_CONTEXT> context = KopenapiSchContext( aCtx );
+
+    if( !context )
+        return KopenapiNoSchematic();
+
+    return KOPENAPI_RESULT::Ok( { { "in_use", context->GetSchematic()->HasRefSuffixes() },
+                                  { "table", context->GetSchematic()->FormatRefSuffixes() } } );
+}
+
 } // namespace
 
+
+KOPENAPI_REGISTER( "sch_reference_suffixes",
+                   "The suffix each sheet adds to its symbols' references when copies of a reused sheet share their "
+                   "numbers (in_use), as the board's reannotation reads it: table has one line per sheet path in page "
+                   "order, path, tab, suffix",
+                   R"json({"type":"object","properties":{}})json"_json, false, h_sch_reference_suffixes );
 
 KOPENAPI_REGISTER( "sch_update_from_pcb",
                    "Update Schematic from PCB with a board netlist given (pcb_netlist_kicad; design_update_schematic "

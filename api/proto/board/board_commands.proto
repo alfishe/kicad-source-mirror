@@ -48,7 +48,8 @@ message BoardStackupResponse
 }
 
 // Changes the stackup for the given board according to the contents of the message (**not yet implemented**)
-// WARNING: any existing content on layers that are removed by this call is deleted.  This operation cannot be undone.
+// WARNING: any existing content on layers that are removed by this call is deleted, except for items owned by
+// footprints, which are kept.  This operation cannot be undone.
 // Returns BoardStackupResponse with the updated stackup, in normalized form
 message UpdateBoardStackup
 {
@@ -71,7 +72,8 @@ message BoardEnabledLayersResponse
 }
 
 // Changes which layers are enabled in the board stackup
-// WARNING: any existing content on layers that are removed by this call is deleted.  This operation cannot be undone.
+// WARNING: any existing content on layers that are removed by this call is deleted, except for items owned by
+// footprints, which are kept.  This operation cannot be undone.
 // Returns BoardEnabledLayersResponse with the updated layer set.
 message SetBoardEnabledLayers
 {
@@ -330,6 +332,28 @@ message ImportNetlistResponse
 
   // Human-readable report of changes and any warnings or errors.
   string report = 4;
+}
+
+// Imports a Specctra session file into the board: repositions footprints, deletes unlocked
+// existing tracks and vias, and adds the tracks and vias routed in the external router session.
+// Locked tracks and vias are skipped (they are exported as fixed and omitted from the session
+// by design).
+// Since: 11.0
+message ImportSpecctraSession
+{
+  kiapi.common.types.DocumentSpecifier board = 1;
+
+  // Path to the Specctra session file (.ses).
+  string session_path = 2;
+}
+
+message ImportSpecctraSessionResponse
+{
+  // Number of session items skipped due to unresolved reference, layer, or padstack.
+  uint32 skipped_count = 1;
+
+  // Human-readable report of what was imported and any warnings or errors.
+  string report = 2;
 }
 
 /*

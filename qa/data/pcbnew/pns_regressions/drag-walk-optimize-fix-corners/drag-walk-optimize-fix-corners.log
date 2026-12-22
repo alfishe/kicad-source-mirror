@@ -9,172 +9,172 @@
       "net": "A",
       "shape": {
         "end": {
-          "x": 171050000,
-          "y": 109350000
-        },
-        "start": {
-          "x": 164150000,
-          "y": 102450000
-        },
-        "type": "segment",
-        "width": 500000
-      }
-    },
-    {
-      "kind": "segment",
-      "layers": [
-        0,
-        0
-      ],
-      "net": "A",
-      "shape": {
-        "end": {
-          "x": 164150000,
-          "y": 102450000
-        },
-        "start": {
-          "x": 157935176,
-          "y": 102450000
-        },
-        "type": "segment",
-        "width": 500000
-      }
-    },
-    {
-      "kind": "segment",
-      "layers": [
-        0,
-        0
-      ],
-      "net": "A",
-      "shape": {
-        "end": {
-          "x": 157935176,
-          "y": 102450000
-        },
-        "start": {
-          "x": 156500000,
-          "y": 101014824
-        },
-        "type": "segment",
-        "width": 500000
-      }
-    },
-    {
-      "kind": "segment",
-      "layers": [
-        0,
-        0
-      ],
-      "net": "A",
-      "shape": {
-        "end": {
-          "x": 156500000,
-          "y": 101014824
-        },
-        "start": {
-          "x": 156500000,
-          "y": 100900000
-        },
-        "type": "segment",
-        "width": 500000
-      }
-    },
-    {
-      "kind": "segment",
-      "layers": [
-        0,
-        0
-      ],
-      "net": "A",
-      "shape": {
-        "end": {
-          "x": 149364824,
-          "y": 102450000
-        },
-        "start": {
-          "x": 145050000,
-          "y": 102450000
-        },
-        "type": "segment",
-        "width": 500000
-      }
-    },
-    {
-      "kind": "segment",
-      "layers": [
-        0,
-        0
-      ],
-      "net": "A",
-      "shape": {
-        "end": {
-          "x": 156500000,
-          "y": 100900000
-        },
-        "start": {
-          "x": 156050000,
-          "y": 100450000
-        },
-        "type": "segment",
-        "width": 500000
-      }
-    },
-    {
-      "kind": "segment",
-      "layers": [
-        0,
-        0
-      ],
-      "net": "A",
-      "shape": {
-        "end": {
-          "x": 156050000,
-          "y": 100450000
-        },
-        "start": {
-          "x": 151364824,
-          "y": 100450000
-        },
-        "type": "segment",
-        "width": 500000
-      }
-    },
-    {
-      "kind": "segment",
-      "layers": [
-        0,
-        0
-      ],
-      "net": "A",
-      "shape": {
-        "end": {
-          "x": 151364824,
-          "y": 100450000
-        },
-        "start": {
-          "x": 149364824,
-          "y": 102450000
-        },
-        "type": "segment",
-        "width": 500000
-      }
-    },
-    {
-      "kind": "segment",
-      "layers": [
-        0,
-        0
-      ],
-      "net": "A",
-      "shape": {
-        "end": {
           "x": 145050000,
           "y": 102450000
         },
         "start": {
           "x": 137500000,
           "y": 110000000
+        },
+        "type": "segment",
+        "width": 500000
+      }
+    },
+    {
+      "kind": "segment",
+      "layers": [
+        0,
+        0
+      ],
+      "net": "A",
+      "shape": {
+        "end": {
+          "x": 149364824,
+          "y": 102450000
+        },
+        "start": {
+          "x": 145050000,
+          "y": 102450000
+        },
+        "type": "segment",
+        "width": 500000
+      }
+    },
+    {
+      "kind": "segment",
+      "layers": [
+        0,
+        0
+      ],
+      "net": "A",
+      "shape": {
+        "end": {
+          "x": 151364824,
+          "y": 100450000
+        },
+        "start": {
+          "x": 149364824,
+          "y": 102450000
+        },
+        "type": "segment",
+        "width": 500000
+      }
+    },
+    {
+      "kind": "segment",
+      "layers": [
+        0,
+        0
+      ],
+      "net": "A",
+      "shape": {
+        "end": {
+          "x": 156050000,
+          "y": 100450000
+        },
+        "start": {
+          "x": 151364824,
+          "y": 100450000
+        },
+        "type": "segment",
+        "width": 500000
+      }
+    },
+    {
+      "kind": "segment",
+      "layers": [
+        0,
+        0
+      ],
+      "net": "A",
+      "shape": {
+        "end": {
+          "x": 156500000,
+          "y": 100900000
+        },
+        "start": {
+          "x": 156050000,
+          "y": 100450000
+        },
+        "type": "segment",
+        "width": 500000
+      }
+    },
+    {
+      "kind": "segment",
+      "layers": [
+        0,
+        0
+      ],
+      "net": "A",
+      "shape": {
+        "end": {
+          "x": 156500000,
+          "y": 101014824
+        },
+        "start": {
+          "x": 156500000,
+          "y": 100900000
+        },
+        "type": "segment",
+        "width": 500000
+      }
+    },
+    {
+      "kind": "segment",
+      "layers": [
+        0,
+        0
+      ],
+      "net": "A",
+      "shape": {
+        "end": {
+          "x": 157935176,
+          "y": 102450000
+        },
+        "start": {
+          "x": 156500000,
+          "y": 101014824
+        },
+        "type": "segment",
+        "width": 500000
+      }
+    },
+    {
+      "kind": "segment",
+      "layers": [
+        0,
+        0
+      ],
+      "net": "A",
+      "shape": {
+        "end": {
+          "x": 164150000,
+          "y": 102450000
+        },
+        "start": {
+          "x": 157935176,
+          "y": 102450000
+        },
+        "type": "segment",
+        "width": 500000
+      }
+    },
+    {
+      "kind": "segment",
+      "layers": [
+        0,
+        0
+      ],
+      "net": "A",
+      "shape": {
+        "end": {
+          "x": 171050000,
+          "y": 109350000
+        },
+        "start": {
+          "x": 164150000,
+          "y": 102450000
         },
         "type": "segment",
         "width": 500000
@@ -190,6 +190,9 @@
         "y": 103050000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -199,6 +202,7 @@
         "viaType": 4
       },
       "type": 1,
+      "useConnectedTrackWidth": false,
       "uuids": [
         "7fb5ad41-1032-4ce5-b007-ee508af0a8b9"
       ]
@@ -210,6 +214,9 @@
         "y": 103050000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -219,6 +226,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -228,6 +236,9 @@
         "y": 102850000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -237,6 +248,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -246,6 +258,9 @@
         "y": 102700000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -255,6 +270,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -264,6 +280,9 @@
         "y": 102500000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -273,6 +292,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -282,6 +302,9 @@
         "y": 102350000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -291,6 +314,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -300,6 +324,9 @@
         "y": 102250000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -309,6 +336,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -318,6 +346,9 @@
         "y": 102200000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -327,6 +358,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -336,6 +368,9 @@
         "y": 102100000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -345,6 +380,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -354,6 +390,9 @@
         "y": 102050000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -363,6 +402,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -372,6 +412,9 @@
         "y": 101850000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -381,6 +424,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -390,6 +434,9 @@
         "y": 101850000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -399,6 +446,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -408,6 +456,9 @@
         "y": 101750000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -417,6 +468,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -426,6 +478,9 @@
         "y": 101700000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -435,6 +490,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -444,6 +500,9 @@
         "y": 101650000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -453,6 +512,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -462,6 +522,9 @@
         "y": 101600000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -471,6 +534,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -480,6 +544,9 @@
         "y": 101550000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -489,6 +556,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -498,6 +566,9 @@
         "y": 101450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -507,6 +578,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -516,6 +588,9 @@
         "y": 101400000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -525,6 +600,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -534,6 +610,9 @@
         "y": 101350000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -543,6 +622,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -552,6 +632,9 @@
         "y": 101250000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -561,6 +644,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -570,6 +654,9 @@
         "y": 101250000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -579,6 +666,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -588,6 +676,9 @@
         "y": 101150000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -597,6 +688,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -606,6 +698,9 @@
         "y": 101100000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -615,6 +710,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -624,6 +720,9 @@
         "y": 101050000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -633,6 +732,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -642,6 +742,9 @@
         "y": 101050000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -651,6 +754,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -660,6 +764,9 @@
         "y": 101000000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -669,6 +776,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -678,6 +786,9 @@
         "y": 101000000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -687,6 +798,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -696,6 +808,9 @@
         "y": 101000000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -705,6 +820,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -714,6 +830,9 @@
         "y": 100950000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -723,6 +842,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -732,6 +852,9 @@
         "y": 100950000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -741,6 +864,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -750,6 +874,9 @@
         "y": 100900000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -759,6 +886,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -768,6 +896,9 @@
         "y": 100900000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -777,6 +908,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -786,6 +918,9 @@
         "y": 100850000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -795,6 +930,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -804,6 +940,9 @@
         "y": 100850000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -813,6 +952,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -822,6 +962,9 @@
         "y": 100850000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -831,6 +974,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -840,6 +984,9 @@
         "y": 100800000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -849,6 +996,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -858,6 +1006,9 @@
         "y": 100750000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -867,6 +1018,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -876,6 +1028,9 @@
         "y": 100750000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -885,6 +1040,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -894,6 +1050,9 @@
         "y": 100700000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -903,6 +1062,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -912,6 +1072,9 @@
         "y": 100700000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -921,6 +1084,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -930,6 +1094,9 @@
         "y": 100650000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -939,6 +1106,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -948,6 +1116,9 @@
         "y": 100650000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -957,6 +1128,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -966,6 +1138,9 @@
         "y": 100600000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -975,6 +1150,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -984,6 +1160,9 @@
         "y": 100600000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -993,6 +1172,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1002,6 +1182,9 @@
         "y": 100550000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1011,6 +1194,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1020,6 +1204,9 @@
         "y": 100550000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1029,6 +1216,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1038,6 +1226,9 @@
         "y": 100550000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1047,6 +1238,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1056,6 +1248,9 @@
         "y": 100500000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1065,6 +1260,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1074,6 +1270,9 @@
         "y": 100500000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1083,6 +1282,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1092,6 +1292,9 @@
         "y": 100500000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1101,6 +1304,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1110,6 +1314,9 @@
         "y": 100500000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1119,6 +1326,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1128,6 +1336,9 @@
         "y": 100500000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1137,6 +1348,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1146,6 +1358,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1155,6 +1370,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1164,6 +1380,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1173,6 +1392,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1182,6 +1402,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1191,6 +1414,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1200,6 +1424,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1209,6 +1436,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1218,6 +1446,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1227,6 +1458,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1236,6 +1468,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1245,6 +1480,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1254,6 +1490,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1263,6 +1502,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1272,6 +1512,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1281,6 +1524,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1290,6 +1534,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1299,6 +1546,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1308,6 +1556,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1317,6 +1568,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1326,6 +1578,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1335,6 +1590,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1344,6 +1600,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1353,6 +1612,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1362,6 +1622,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1371,6 +1634,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1380,6 +1644,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1389,6 +1656,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1398,6 +1666,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1407,6 +1678,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1416,6 +1688,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1425,6 +1700,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1434,6 +1710,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1443,6 +1722,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1452,6 +1732,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1461,6 +1744,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1470,6 +1754,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1479,6 +1766,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1488,6 +1776,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1497,6 +1788,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1506,6 +1798,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1515,6 +1810,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1524,6 +1820,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1533,6 +1832,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1542,6 +1842,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1551,6 +1854,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1560,6 +1864,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1569,6 +1876,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1578,6 +1886,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1587,6 +1898,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1596,6 +1908,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1605,6 +1920,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1614,6 +1930,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1623,6 +1942,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1632,6 +1952,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1641,6 +1964,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1650,6 +1974,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1659,6 +1986,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     },
     {
@@ -1668,6 +1996,9 @@
         "y": 100450000
       },
       "sizes": {
+        "diffPairGap": 180000,
+        "diffPairViaGap": 180000,
+        "diffPairWidth": 125000,
         "layerBottom": 2,
         "layerTop": 0,
         "trackWidth": 155000,
@@ -1677,6 +2008,7 @@
         "viaType": 4
       },
       "type": 3,
+      "useConnectedTrackWidth": false,
       "uuids": []
     }
   ],
@@ -1687,7 +2019,53 @@
         0,
         0
       ],
-      "net": "A"
+      "net": "A",
+      "shape": {
+        "points": [
+          {
+            "x": 137500000,
+            "y": 110000000
+          },
+          {
+            "x": 145050000,
+            "y": 102450000
+          },
+          {
+            "x": 149364824,
+            "y": 102450000
+          },
+          {
+            "x": 151364824,
+            "y": 100450000
+          },
+          {
+            "x": 156050000,
+            "y": 100450000
+          },
+          {
+            "x": 156500000,
+            "y": 100900000
+          },
+          {
+            "x": 156500000,
+            "y": 101014824
+          },
+          {
+            "x": 157935176,
+            "y": 102450000
+          },
+          {
+            "x": 164150000,
+            "y": 102450000
+          },
+          {
+            "x": 171050000,
+            "y": 109350000
+          }
+        ],
+        "type": "line_chain"
+      },
+      "width": 500000
     }
   ],
   "mode": 1,

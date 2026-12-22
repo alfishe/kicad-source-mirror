@@ -30,6 +30,7 @@
 #include <eda_shape.h>
 #include <layer_ids.h> // PCB_LAYER_ID
 #include <drill/drill_span.h>
+#include <drill/drill_symbol_profile.h>
 #include <font/font.h>
 #include <geometry/shape_segment.h>
 #include <stroke_params.h>
@@ -38,6 +39,7 @@
 #include <array>
 #include <memory>
 #include <map>
+#include <optional>
 #include <set>
 #include <tuple>
 
@@ -314,6 +316,13 @@ private:
 
     void addSlotCavity( wxXmlNode* aContentNode, const PAD& aPad, const wxString& aName );
 
+    /**
+     * Write the plusTol and minusTol of a hole. A hole without a stated tolerance keeps both at zero.
+     */
+    void addHoleTolerance( wxXmlNode* aHoleNode, const std::optional<DRILL_TOLERANCE>& aTolerance );
+
+    const DRILL_SYMBOL_PROFILE& drillProfile() const;
+
     void addKnockoutText( wxXmlNode* aContentNode, PCB_TEXT* aText );
 
     void addText( wxXmlNode* aContentNode, EDA_TEXT* aShape, const KIFONT::METRICS& aFontMetrics );
@@ -336,8 +345,6 @@ private:
                          LINE_STYLE aDashType = LINE_STYLE::SOLID );
 
     size_t lineHash( int aWidth, LINE_STYLE aDashType );
-
-    size_t shapeHash( const PCB_SHAPE& aShape );
 
     wxString sanitizeId( const wxString& aStr ) const;
     wxString genString( const wxString& aStr, const char* aPrefix = nullptr ) const;

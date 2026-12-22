@@ -1,5 +1,5 @@
 ///////////////////////////////////////////////////////////////////////////
-// C++ code generated with wxFormBuilder (version 4.2.1-0-g80c4cb6a-dirty)
+// C++ code generated with wxFormBuilder (version 4.2.1-0-g80c4cb6)
 // http://www.wxformbuilder.org/
 //
 // PLEASE DO *NOT* EDIT THIS FILE!
@@ -12,6 +12,7 @@
 #include <wx/intl.h>
 class COLOR_SWATCH;
 class STD_BITMAP_BUTTON;
+class WX_DIRPICKERCTRL;
 class WX_HTML_REPORT_PANEL;
 
 #include "dialog_shim.h"
@@ -23,19 +24,20 @@ class WX_HTML_REPORT_PANEL;
 #include <wx/settings.h>
 #include <wx/sizer.h>
 #include <wx/choice.h>
-#include <wx/textctrl.h>
+#include <wx/filepicker.h>
 #include <wx/bmpbuttn.h>
 #include <wx/bitmap.h>
 #include <wx/image.h>
 #include <wx/icon.h>
 #include <wx/button.h>
 #include <wx/checklst.h>
-#include <wx/statbox.h>
 #include <wx/checkbox.h>
+#include <wx/statbox.h>
 #include <wx/radiobut.h>
 #include <wx/gbsizer.h>
 #include <wx/statbmp.h>
 #include <wx/hyperlink.h>
+#include <wx/textctrl.h>
 #include <wx/spinctrl.h>
 #include <wx/panel.h>
 #include <wx/dialog.h>
@@ -59,12 +61,12 @@ class DIALOG_PLOT_BASE : public DIALOG_SHIM
 		wxStaticText* m_variantLabel;
 		wxChoice* m_variantChoiceCtrl;
 		wxStaticText* m_staticTextDir;
-		wxTextCtrl* m_outputDirectoryName;
-		STD_BITMAP_BUTTON* m_browseButton;
+		WX_DIRPICKERCTRL* m_outputPath;
 		STD_BITMAP_BUTTON* m_openDirButton;
 		wxBoxSizer* bmiddleSizer;
 		wxStaticBoxSizer* m_LayersSizer;
 		wxCheckListBox* m_layerCheckListBox;
+		wxCheckBox* m_allCopperLayers;
 		wxBoxSizer* m_PlotOptionsSizer;
 		wxCheckBox* m_plotSheetRef;
 		wxCheckBox* m_subtractMaskFromSilk;
@@ -74,10 +76,14 @@ class DIALOG_PLOT_BASE : public DIALOG_SHIM
 		wxCheckBox* m_sketchPadsOnFabLayers;
 		wxCheckBox* m_plotPadNumbers;
 		wxCheckBox* m_zoneFillCheck;
+		wxCheckBox* m_plotFootprintValues;
+		wxCheckBox* m_plotRefDes;
 		wxStaticText* drillMarksLabel;
 		wxChoice* m_drillShapeOpt;
 		wxStaticText* scalingLabel;
 		wxChoice* m_scaleOpt;
+		wxStaticText* m_colorThemeLabel;
+		wxChoice* m_colorTheme;
 		wxCheckBox* m_useAuxOriginCheckBox;
 		wxCheckBox* m_plotMirrorOpt;
 		wxCheckBox* m_plotPSNegativeOpt;
@@ -140,13 +146,15 @@ class DIALOG_PLOT_BASE : public DIALOG_SHIM
 		// Virtual event handlers, override them in your derived class
 		virtual void OnInitDialog( wxInitDialogEvent& event ) { event.Skip(); }
 		virtual void SetPlotFormat( wxCommandEvent& event ) { event.Skip(); }
-		virtual void onOutputDirectoryBrowseClicked( wxCommandEvent& event ) { event.Skip(); }
 		virtual void onOpenOutputDirectory( wxCommandEvent& event ) { event.Skip(); }
+		virtual void onLayerToggled( wxCommandEvent& event ) { event.Skip(); }
+		virtual void onAllCopperLayers( wxCommandEvent& event ) { event.Skip(); }
 		virtual void onDNPCheckbox( wxCommandEvent& event ) { event.Skip(); }
 		virtual void onSketchPads( wxCommandEvent& event ) { event.Skip(); }
 		virtual void onBoardSetup( wxHyperlinkEvent& event ) { event.Skip(); }
 		virtual void OnGerberX2Checked( wxCommandEvent& event ) { event.Skip(); }
 		virtual void OnChangeDXFPlotMode( wxCommandEvent& event ) { event.Skip(); }
+		virtual void onSVGColorChoice( wxCommandEvent& event ) { event.Skip(); }
 		virtual void onPDFColorChoice( wxCommandEvent& event ) { event.Skip(); }
 		virtual void onRunDRC( wxCommandEvent& event ) { event.Skip(); }
 		virtual void CreateDrillFile( wxCommandEvent& event ) { event.Skip(); }

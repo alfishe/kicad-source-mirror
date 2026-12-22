@@ -103,11 +103,11 @@
 
 #include <vector>
 
+#include <wx/bitmap.h>
 #include <wx/filename.h>
 #include <wx/intl.h>
 
 
-class wxBitmap;
 class wxFileName;
 
 /**
@@ -143,9 +143,14 @@ protected:
     wxFileName m_metaPath;
     wxFileName m_metaHtmlFile;
     wxFileName m_metaIconFile;
-    wxBitmap*  m_metaIcon;
+    wxBitmap   m_metaIcon;
     wxString   m_title;
     wxString   m_error;
+
+private:
+    /// Renames only the subdirectories that came from the template. The destination path is not changed.
+    wxString mapToProjectPath( const wxFileName& aSrcFile, const wxString& aBasename,
+                               const wxFileName& aNewProjectPath ) const;
 
 public:
 
@@ -233,5 +238,12 @@ public:
  *         invalid wxFileName.
  */
 wxFileName EnsureDefaultProjectTemplate( const wxString& aBaseDir );
+
+
+/**
+ * Order of the template selector list.  Pinned templates come first, then the "Default"
+ * template, then the rest alphabetically ignoring case.
+ */
+bool TemplateListLess( const wxString& aTitleA, bool aPinnedA, const wxString& aTitleB, bool aPinnedB );
 
 #endif

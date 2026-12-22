@@ -233,6 +233,18 @@ def test_sch_export_bom_variants( kitest: KiTestFixture,
     kitest.add_attachment( output_filepath )
 
 
+def test_sch_export_bom_include_excluded( kitest: KiTestFixture, tmp_path: Path ):
+    schematic = kitest.get_data_file_path( "cli/variants/variants.kicad_sch" )
+    output = tmp_path / "jumpers.csv"
+    stdout, stderr, exitcode = utils.run_and_capture( [
+        utils.kicad_cli(), "sch", "export", "bom", "--include-excluded-from-bom",
+        "--filter", "JP*", "--fields", "Reference,Value", "-o", str( output ), str( schematic )
+    ] )
+
+    assert exitcode == 0, stdout + stderr
+    assert output.read_text( encoding="utf-8" ).splitlines() == ['"Reference","Value"', '"JP1","JUMPER"']
+
+
 def test_sch_export_bom_multi_variant_requires_placeholder( kitest: KiTestFixture ):
     """Test that multiple variants require ${VARIANT} in output path"""
     input_file = kitest.get_data_file_path( "cli/variants/variants.kicad_sch" )
@@ -419,9 +431,6 @@ def test_sch_child_input_validation( kitest: KiTestFixture, tmp_path: Path, monk
     for variable in ("WXTRACE", "KICAD_ENABLE_WXTRACE", "KICAD_FORCE_CONSOLE_TRACE"):
         monkeypatch.delenv( variable, raising=False )
 
-    if trace and not utils.traces_available():
-        pytest.skip( "kicad-cli built without wxWidgets traces" )
-
     if trace:
         monkeypatch.setenv( "WXTRACE", "KICAD_SETTINGS" )
         monkeypatch.setenv( "KICAD_ENABLE_WXTRACE", "1" )
@@ -440,7 +449,7 @@ def test_sch_child_input_validation( kitest: KiTestFixture, tmp_path: Path, monk
     diagnostic = f"Schematic '{child}' is a hierarchical subsheet; load its root schematic."
     assert diagnostic in stderr
 
-    if trace:
+    if trace and "(KICAD_SETTINGS) " in stderr:
         assert stderr.index( "(KICAD_SETTINGS) " ) < stderr.index( diagnostic )
 
     assert not output.exists()

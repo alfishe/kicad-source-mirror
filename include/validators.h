@@ -45,10 +45,10 @@
  * any characters that would prevent file creation on any platform.  The characters \/:*?|"<>
  * are illegal and filtered by the validator.
  */
-class FOOTPRINT_NAME_VALIDATOR : public wxTextValidator
+class LIB_ITEM_NAME_VALIDATOR : public wxTextValidator
 {
 public:
-    FOOTPRINT_NAME_VALIDATOR( wxString* aValue = nullptr );
+    LIB_ITEM_NAME_VALIDATOR( wxString* aValue = nullptr );
 };
 
 
@@ -131,8 +131,7 @@ void ValidatorTransferToWindowWithoutEvents( wxValidator& aValidator );
  * A text control validator used for validating the text allowed in fields.
  *
  * - The reference field does not accept spaces.
- * - The value field does not accept spaces in the symbol library editor because in symbol
- *   libraries, the value field is the symbol name in the library.
+ * - The sheet name field does not accept forward slashes.
  */
 class FIELD_VALIDATOR : public wxTextValidator
 {

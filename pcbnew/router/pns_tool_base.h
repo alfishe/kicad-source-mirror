@@ -54,24 +54,36 @@ public:
     PNS_KICAD_IFACE* GetInterface() const;
 
 protected:
+    /// @return true if the router world matches the board and needs no resync.
+    bool isWorldInSync() const;
+
+    /// Make the next Reset() rebuild the world even if the board looks unchanged.
+    void invalidateWorld() { m_worldReusable = false; }
+
     bool checkSnap( ITEM* aItem );
 
     const VECTOR2I snapToItem( ITEM* aSnapToItem, const VECTOR2I& aP);
 
     virtual ITEM* pickSingleItem( const VECTOR2I& aWhere, NET_HANDLE aNet = nullptr,
                                   int aLayer = -1, bool aIgnorePads = false,
-                                  const std::vector<ITEM*> aAvoidItems = {} );
+                                  const std::vector<ITEM*> aAvoidItems = {},
+                                  int aPermittedItemMask = ITEM::ANY_T );
 
-    virtual void highlightNets( bool aEnabled, std::set<NET_HANDLE> aNetcodes = {} );
+    /// @return true if every item of the view was recoloured.
+    virtual bool highlightNets( bool aEnabled, std::set<NET_HANDLE> aNetcodes = {} );
 
     virtual void updateStartItem( const TOOL_EVENT& aEvent, bool aIgnorePads = false );
     virtual void updateEndItem( const TOOL_EVENT& aEvent );
+
+    virtual void setSelectableItemMask( int aMask );
 
 protected:
     SIZES_SETTINGS   m_savedSizes;       // Stores sizes settings between router invocations
     ITEM*            m_startItem;
     VECTOR2I         m_startSnapPoint;
     std::set<int>    m_startHighlightNetcodes; // The set of nets highlighted before routing
+
+    bool             m_worldReusable = false;
 
     ITEM*            m_endItem;
     VECTOR2I         m_endSnapPoint;
@@ -81,6 +93,7 @@ protected:
     ROUTER*          m_router;
 
     bool             m_cancelled;
+    int              m_selectableItemMask;
 
     static const unsigned int COORDS_PADDING; // Padding from coordinates limits for this tool
 };

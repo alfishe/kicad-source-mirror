@@ -45,17 +45,22 @@ DRILL_POST_MACHINING fromPadstack( const PADSTACK::POST_MACHINING_PROPS& aProps 
 }
 
 
-bool isBackdrillSet( const PADSTACK::DRILL_PROPS& aDrill )
+bool isBackdrillSet( const BOARD& aBoard, const PADSTACK::DRILL_PROPS& aDrill )
 {
-    return aDrill.start != UNDEFINED_LAYER && aDrill.end != UNDEFINED_LAYER
-           && ( aDrill.size.x > 0 || aDrill.size.y > 0 );
+    if( aDrill.start == UNDEFINED_LAYER || aDrill.end == UNDEFINED_LAYER )
+        return false;
+
+    if( !aBoard.IsLayerEnabled( aDrill.start ) || !aBoard.IsLayerEnabled( aDrill.end ) )
+        return false;
+
+    return aDrill.size.x > 0 || aDrill.size.y > 0;
 }
 
 
-std::optional<DRILL_OPERATION> backdrillOperation( const PADSTACK::DRILL_PROPS& aDrill, DRILL_OP_KIND aKind,
-                                                   const DRILL_SPAN& aSpan, BOARD_ITEM* aItem )
+std::optional<DRILL_OPERATION> backdrillOperation( const BOARD& aBoard, const PADSTACK::DRILL_PROPS& aDrill,
+                                                   DRILL_OP_KIND aKind, const DRILL_SPAN& aSpan, BOARD_ITEM* aItem )
 {
-    if( !isBackdrillSet( aDrill ) || aDrill.start != aSpan.DrillStartLayer()
+    if( !isBackdrillSet( aBoard, aDrill ) || aDrill.start != aSpan.DrillStartLayer()
         || aDrill.end != aSpan.DrillEndLayer() )
     {
         return std::nullopt;
@@ -77,82 +82,35 @@ std::optional<DRILL_OPERATION> backdrillOperation( const PADSTACK::DRILL_PROPS& 
         op.m_Diameter = op.m_Diameter > 0 ? std::min( op.m_Diameter, aDrill.size.y ) : aDrill.size.y;
 
     op.m_IsSlot = aDrill.shape != PAD_DRILL_SHAPE::CIRCLE && aDrill.size.x != aDrill.size.y;
+
+    const BOARD_STACKUP& stackup = aBoard.GetDesignSettings().GetStackupDescriptor();
+    op.m_StubLength = stackup.GetDrillDepth( aDrill.start, aDrill.end );
+
     return op;
 }
 
 
-void enumerateVia( PCB_VIA* aVia, const BOARD& aBoard, const DRILL_QUERY& aQuery,
-                   std::vector<DRILL_OPERATION>& aOut )
+void enumerateVia( PCB_VIA* aVia, const BOARD& aBoard, const DRILL_QUERY& aQuery, std::vector<DRILL_OPERATION>& aOut )
 {
     const DRILL_SPAN& span = aQuery.m_Span;
 
-    const BOARD_DESIGN_SETTINGS& settings = aBoard.GetDesignSettings();
-
-    auto boardSide = [&]( PCB_LAYER_ID aLayer, bool aFront, bool aBack )
-    {
-        return aLayer == F_Cu ? aFront : aLayer == B_Cu ? aBack : false;
-    };
-
-    auto covered = [&]( PCB_LAYER_ID aLayer )
-    {
-        bool fallback = boardSide( aLayer, settings.m_CoverViasFront, settings.m_CoverViasBack );
-        return aVia->Padstack().IsCovered( aLayer ).value_or( fallback );
-    };
-
-    auto plugged = [&]( PCB_LAYER_ID aLayer )
-    {
-        bool fallback = boardSide( aLayer, settings.m_PlugViasFront, settings.m_PlugViasBack );
-        return aVia->Padstack().IsPlugged( aLayer ).value_or( fallback );
-    };
-
-    auto tented = [&]( PCB_LAYER_ID aLayer )
-    {
-        bool fallback = boardSide( aLayer, settings.m_TentViasFront, settings.m_TentViasBack );
-        return aVia->Padstack().IsTented( aLayer ).value_or( fallback );
-    };
-
-    auto setProtection = [&]( DRILL_OPERATION& aOp, std::optional<bool> aFilled, std::optional<bool> aCapped )
-    {
-        aOp.m_Filled = aFilled.value_or( settings.m_FillVias );
-        aOp.m_Capped = aCapped.value_or( settings.m_CapVias );
-        aOp.m_TopCovered = covered( aOp.m_TopLayer );
-        aOp.m_BottomCovered = covered( aOp.m_BottomLayer );
-        aOp.m_TopPlugged = plugged( aOp.m_TopLayer );
-        aOp.m_BottomPlugged = plugged( aOp.m_BottomLayer );
-        aOp.m_TopTented = tented( aOp.m_TopLayer );
-        aOp.m_BottomTented = tented( aOp.m_BottomLayer );
-    };
-
-    auto stubLength =
-            [&]( PCB_LAYER_ID aStart, PCB_LAYER_ID aEnd ) -> std::optional<int>
-            {
-                if( aStart == UNDEFINED_LAYER || aEnd == UNDEFINED_LAYER )
-                    return std::optional<int>();
-
-                const BOARD_STACKUP& stackup = aBoard.GetDesignSettings().GetStackupDescriptor();
-
-                return std::optional<int>( stackup.GetLayerDistance( aStart, aEnd ) );
-            };
-
     if( span.m_IsBackdrill )
     {
-        auto tryBackdrill =
-                [&]( const PADSTACK::DRILL_PROPS& aDrill, DRILL_OP_KIND aKind )
-                {
-                    std::optional<DRILL_OPERATION> op = backdrillOperation( aDrill, aKind, span, aVia );
+        auto tryBackdrill = [&]( const PADSTACK::DRILL_PROPS& aDrill, DRILL_OP_KIND aKind )
+        {
+            std::optional<DRILL_OPERATION> op = backdrillOperation( aBoard, aDrill, aKind, span, aVia );
 
-                    if( !op )
-                        return;
+            if( !op )
+                return;
 
-                    op->m_Attribute = HOLE_ATTRIBUTE::HOLE_VIA_BACKDRILL;
-                    op->m_Orientation = ANGLE_0;
-                    op->m_Position = aVia->GetStart();
-                    op->m_StubLength = stubLength( aDrill.start, aDrill.end );
-                    // Backdrills remove the via barrel, so via surface protection is not inherited
-                    op->m_Filled = aDrill.is_filled.value_or( false );
-                    op->m_Capped = aDrill.is_capped.value_or( false );
-                    aOut.push_back( std::move( *op ) );
-                };
+            op->m_Attribute = HOLE_ATTRIBUTE::HOLE_VIA_BACKDRILL;
+            op->m_Orientation = ANGLE_0;
+            op->m_Position = aVia->GetStart();
+            // Backdrills remove the via barrel, so via surface protection is not inherited
+            op->m_Filled = aDrill.is_filled.value_or( false );
+            op->m_Capped = aDrill.is_capped.value_or( false );
+            aOut.push_back( std::move( *op ) );
+        };
 
         tryBackdrill( aVia->Padstack().SecondaryDrill(), DRILL_OP_KIND::SECONDARY_DRILL );
         tryBackdrill( aVia->Padstack().TertiaryDrill(), DRILL_OP_KIND::TERTIARY_DRILL );
@@ -190,7 +148,23 @@ void enumerateVia( PCB_VIA* aVia, const BOARD& aBoard, const DRILL_QUERY& aQuery
     op.m_Position = aVia->GetStart();
     op.m_TopLayer = topLayer;
     op.m_BottomLayer = bottomLayer;
-    setProtection( op, aVia->Padstack().IsFilled(), aVia->Padstack().IsCapped() );
+    op.m_Filled = aVia->ResolveFillingMode() == FILLING_MODE::FILLED;
+    op.m_Capped = aVia->ResolveCappingMode() == CAPPING_MODE::CAPPED;
+
+    if( op.m_TopLayer == F_Cu )
+    {
+        op.m_TopCovered = aVia->ResolveFrontCoveringMode() == COVERING_MODE::COVERED;
+        op.m_TopPlugged = aVia->ResolveFrontPluggingMode() == PLUGGING_MODE::PLUGGED;
+        op.m_TopTented = aVia->ResolveFrontTentingMode() == TENTING_MODE::TENTED;
+    }
+
+    if( op.m_BottomLayer == B_Cu )
+    {
+        op.m_BottomCovered = aVia->ResolveBackCoveringMode() == COVERING_MODE::COVERED;
+        op.m_BottomPlugged = aVia->ResolveBackPluggingMode() == PLUGGING_MODE::PLUGGED;
+        op.m_BottomTented = aVia->ResolveBackTentingMode() == TENTING_MODE::TENTED;
+    }
+
     op.m_FrontPostMachining = fromPadstack( aVia->Padstack().FrontPostMachining() );
     op.m_BackPostMachining = fromPadstack( aVia->Padstack().BackPostMachining() );
     op.m_DrillStart = aVia->Padstack().Drill().start;
@@ -200,16 +174,13 @@ void enumerateVia( PCB_VIA* aVia, const BOARD& aBoard, const DRILL_QUERY& aQuery
 }
 
 
-void enumeratePad( PAD* aPad, const DRILL_QUERY& aQuery, std::vector<DRILL_OPERATION>& aOut )
+void enumeratePad( PAD* aPad, const BOARD& aBoard, const DRILL_QUERY& aQuery, std::vector<DRILL_OPERATION>& aOut )
 {
     if( aQuery.m_Span.m_IsBackdrill )
     {
-        if( !aQuery.m_PadMachining )
-            return;
-
         auto addBackdrill = [&]( const PADSTACK::DRILL_PROPS& aDrill, DRILL_OP_KIND aKind )
         {
-            std::optional<DRILL_OPERATION> op = backdrillOperation( aDrill, aKind, aQuery.m_Span, aPad );
+            std::optional<DRILL_OPERATION> op = backdrillOperation( aBoard, aDrill, aKind, aQuery.m_Span, aPad );
 
             if( !op )
                 return;
@@ -262,18 +233,15 @@ void enumeratePad( PAD* aPad, const DRILL_QUERY& aQuery, std::vector<DRILL_OPERA
     op.m_Orientation = aPad->GetOrientation();
     op.m_Diameter = std::min( aPad->GetDrillSize().x, aPad->GetDrillSize().y );
 
-    op.m_IsSlot = IsDrillSlot( *aPad );
+    op.m_IsSlot = aPad->HasHole() && !aPad->IsRoundDrill();
 
     op.m_SizeXY = aPad->GetDrillSize();
     op.m_Position = aPad->GetPosition();
     op.m_BottomLayer = B_Cu;
     op.m_TopLayer = F_Cu;
 
-    if( aQuery.m_PadMachining )
-    {
-        op.m_FrontPostMachining = fromPadstack( aPad->Padstack().FrontPostMachining() );
-        op.m_BackPostMachining = fromPadstack( aPad->Padstack().BackPostMachining() );
-    }
+    op.m_FrontPostMachining = fromPadstack( aPad->Padstack().FrontPostMachining() );
+    op.m_BackPostMachining = fromPadstack( aPad->Padstack().BackPostMachining() );
 
     aOut.push_back( op );
 }
@@ -281,18 +249,12 @@ void enumeratePad( PAD* aPad, const DRILL_QUERY& aQuery, std::vector<DRILL_OPERA
 } // namespace
 
 
-bool IsDrillSlot( const PAD& aPad )
-{
-    return aPad.HasHole() && aPad.GetDrillShape() != PAD_DRILL_SHAPE::CIRCLE
-           && aPad.GetDrillSizeX() != aPad.GetDrillSizeY();
-}
-
-
 std::vector<DRILL_OPERATION> EnumerateDrillOperations( const BOARD& aBoard, const DRILL_QUERY& aQuery )
 {
     std::vector<DRILL_OPERATION> operations;
 
-    wxASSERT( IsCopperLayerLowerThan( aQuery.m_Span.BottomLayer(), aQuery.m_Span.TopLayer() ) );
+    wxASSERT( IsCopperLayerLowerThan( aQuery.m_Span.BottomLayer(), aQuery.m_Span.TopLayer() )
+                || aQuery.m_Span.BottomLayer() == aQuery.m_Span.TopLayer() );
 
     if( !aQuery.m_NonPlatedOnly )
     {
@@ -305,13 +267,12 @@ std::vector<DRILL_OPERATION> EnumerateDrillOperations( const BOARD& aBoard, cons
         }
     }
 
-    if( ( aQuery.m_Span.m_IsBackdrill && aQuery.m_PadMachining )
-        || ( !aQuery.m_Span.m_IsBackdrill && aQuery.m_Span.Pair() == DRILL_LAYER_PAIR( F_Cu, B_Cu ) ) )
+    if( aQuery.m_Span.m_IsBackdrill || aQuery.m_Span.Pair() == DRILL_LAYER_PAIR( F_Cu, B_Cu ) )
     {
         for( FOOTPRINT* footprint : aBoard.Footprints() )
         {
             for( PAD* pad : footprint->Pads() )
-                enumeratePad( pad, aQuery, operations );
+                enumeratePad( pad, aBoard, aQuery, operations );
         }
     }
 
@@ -319,16 +280,14 @@ std::vector<DRILL_OPERATION> EnumerateDrillOperations( const BOARD& aBoard, cons
 }
 
 
-std::vector<DRILL_SPAN> EnumerateDrillSpans( const BOARD& aBoard, bool aPadBackdrills )
+std::vector<DRILL_SPAN> EnumerateDrillSpans( const BOARD& aBoard )
 {
     std::set<DRILL_SPAN> unique;
 
     auto addBackdrill = [&]( const PADSTACK::DRILL_PROPS& aDrill )
     {
-        if( isBackdrillSet( aDrill ) )
-        {
+        if( isBackdrillSet( aBoard, aDrill ) )
             unique.emplace( aDrill.start, aDrill.end, true, false );
-        }
     };
 
     for( PCB_TRACK* track : aBoard.Tracks() )
@@ -348,15 +307,12 @@ std::vector<DRILL_SPAN> EnumerateDrillSpans( const BOARD& aBoard, bool aPadBackd
         addBackdrill( via->Padstack().TertiaryDrill() );
     }
 
-    if( aPadBackdrills )
+    for( FOOTPRINT* footprint : aBoard.Footprints() )
     {
-        for( FOOTPRINT* footprint : aBoard.Footprints() )
+        for( PAD* pad : footprint->Pads() )
         {
-            for( PAD* pad : footprint->Pads() )
-            {
-                addBackdrill( pad->Padstack().SecondaryDrill() );
-                addBackdrill( pad->Padstack().TertiaryDrill() );
-            }
+            addBackdrill( pad->Padstack().SecondaryDrill() );
+            addBackdrill( pad->Padstack().TertiaryDrill() );
         }
     }
 

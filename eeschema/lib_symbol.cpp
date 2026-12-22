@@ -232,10 +232,11 @@ wxString LIB_SYMBOL::GetShownKeyWords( RESOLUTION_CONTEXT aContext, int aDepth )
     std::function<bool( wxString* )> libSymbolResolver =
             [&]( wxString* token ) -> bool
             {
-                return ResolveTextVar( token, aDepth + 1 );
+                return ResolveTextVar( token, aDepth );
             };
 
     text = ResolveTextVars( text, &libSymbolResolver, aDepth );
+    FinalizeTextVarExpansion( text, aContext );
 
     return text;
 }
@@ -324,6 +325,7 @@ LIB_SYMBOL::LIB_SYMBOL( const LIB_SYMBOL& aSymbol, LEGACY_SYMBOL_LIB* aLibrary, 
     m_lastModDate = aSymbol.m_lastModDate;
     m_options = aSymbol.m_options;
     m_libId = aSymbol.m_libId;
+    m_sourceLibId = aSymbol.m_sourceLibId;
     m_keyWords = aSymbol.m_keyWords;
 
     m_jumperPinGroups = aSymbol.m_jumperPinGroups;
@@ -432,6 +434,15 @@ void LIB_SYMBOL::Serialize( kiapi::schematic::types::SchematicSymbol& aOutput, b
     def.set_show_pin_names( GetShowPinNames() );
     PackDistance( *def.mutable_pin_name_offset(), GetPinNameOffset(), schIUScale );
 
+    // Derived symbols are serialized flattened (the inherited drawings are resolved into
+    // items above), but the inheritance relationship itself is still worth reporting.
+    if( !m_parentName.IsEmpty() )
+    {
+        LIB_ID parentId = m_libId;
+        parentId.SetLibItemName( m_parentName );
+        PackLibId( def.mutable_extends(), parentId );
+    }
+
     for( const auto& [unit, displayName] : GetUnitDisplayNames() )
     {
         SchematicUnitDisplayName* protoName = def.add_unit_display_names();
@@ -467,7 +478,9 @@ void LIB_SYMBOL::Serialize( google::protobuf::Any& aContainer ) const
 {
     kiapi::schematic::types::SchematicSymbol def;
     Serialize( def );
-    aContainer.PackFrom( def );
+
+    if( !aContainer.PackFrom( def ) )
+        wxFAIL_MSG( wxT( "Failed to pack LIB_SYMBOL" ) );
 }
 
 
@@ -486,7 +499,7 @@ bool LIB_SYMBOL::Deserialize( const kiapi::schematic::types::SchematicSymbol& aI
     {
     case SchematicSymbolType::SST_GLOBAL_POWER: SetGlobalPower(); break;
     case SchematicSymbolType::SST_LOCAL_POWER:  SetLocalPower();  break;
-    default: break;
+    default:                                                      break;
     }
 
     if( def.has_attributes() )
@@ -579,7 +592,12 @@ bool LIB_SYMBOL::Deserialize( const kiapi::schematic::types::SchematicSymbol& aI
 
     SetShowPinNumbers( def.show_pin_numbers() );
     SetShowPinNames( def.show_pin_names() );
-    SetPinNameOffset( UnpackDistance( def.pin_name_offset(), schIUScale ) );
+
+    if( def.has_pin_name_offset() )
+        SetPinNameOffset( UnpackDistance( def.pin_name_offset(), schIUScale ) );
+
+    if( def.has_extends() )
+        SetParentName( wxString::FromUTF8( def.extends().entry_name() ) );
 
     if( def.has_pin_maps() )
     {
@@ -645,6 +663,7 @@ const LIB_SYMBOL& LIB_SYMBOL::operator=( const LIB_SYMBOL& aSymbol )
     m_lastModDate = aSymbol.m_lastModDate;
     m_options = aSymbol.m_options;
     m_libId = aSymbol.m_libId;
+    m_sourceLibId = aSymbol.m_sourceLibId;
     m_keyWords = aSymbol.m_keyWords;
 
     m_jumperPinGroups = aSymbol.m_jumperPinGroups;
@@ -883,10 +902,20 @@ void LIB_SYMBOL::SetParent( LIB_SYMBOL* aParent )
 
 wxString LIB_SYMBOL::GetFootprint() const
 {
-    if( !GetField( FIELD_T::FOOTPRINT ) )
+    const SCH_FIELD* field = GetField( FIELD_T::FOOTPRINT );
+
+    if( !field )
         return wxEmptyString;
 
-    return GetFootprintField().GetShownText( INTERNAL );
+    // Placing a derived symbol inherits the parent's footprint the same way the description,
+    // keywords and filters do, so reporting none here disagrees with what lands on the schematic
+    if( field->GetText().IsEmpty() && IsDerived() )
+    {
+        if( std::shared_ptr<LIB_SYMBOL> parent = m_parent.lock() )
+            return parent->GetFootprint();
+    }
+
+    return field->GetShownText( INTERNAL );
 }
 
 
@@ -980,6 +1009,7 @@ std::unique_ptr<LIB_SYMBOL> LIB_SYMBOL::Flatten() const
         // Now apply this symbol's overrides (the original "this" symbol)
         retv->m_name = m_name;
         retv->SetLibId( m_libId );
+        retv->SetSourceLibId( m_sourceLibId );
 
         // Overwrite parent's mandatory fields for fields which are defined in this.
         for( FIELD_T fieldId : MANDATORY_FIELDS )
@@ -1330,7 +1360,7 @@ bool LIB_SYMBOL::ResolveTextVar( wxString* token, int aDepth ) const
 void LIB_SYMBOL::Plot( PLOTTER* aPlotter, bool aBackground, const SCH_PLOT_OPTS& aPlotOpts, int aUnit, int aBodyStyle,
                        const VECTOR2I& aOffset, bool aDimmed )
 {
-    wxASSERT( aPlotter != nullptr );
+    wxCHECK2( aPlotter != nullptr, return );
 
     SCH_RENDER_SETTINGS* renderSettings = getRenderSettings( aPlotter );
     COLOR4D              color = renderSettings->GetLayerColor( LAYER_DEVICE );
@@ -1375,7 +1405,7 @@ void LIB_SYMBOL::Plot( PLOTTER* aPlotter, bool aBackground, const SCH_PLOT_OPTS&
 void LIB_SYMBOL::PlotFields( PLOTTER* aPlotter, bool aBackground, const SCH_PLOT_OPTS& aPlotOpts, int aUnit,
                              int aBodyStyle, const VECTOR2I& aOffset, bool aDimmed )
 {
-    wxASSERT( aPlotter != nullptr );
+    wxCHECK2( aPlotter != nullptr, return );
 
     SCH_RENDER_SETTINGS* renderSettings = getRenderSettings( aPlotter );
     COLOR4D              color = renderSettings->GetLayerColor( LAYER_FIELDS );
@@ -1455,7 +1485,7 @@ void LIB_SYMBOL::FixupDrawItems()
 
 void LIB_SYMBOL::RemoveDrawItem( SCH_ITEM* aItem )
 {
-    wxASSERT( aItem != nullptr );
+    wxCHECK2( aItem != nullptr, return );
 
     // none of the MANDATORY_FIELDS may be removed in RAM, but they may be
     // omitted when saving to disk.
@@ -1675,12 +1705,12 @@ bool LIB_SYMBOL::PinsConflictWith( const LIB_SYMBOL& aOtherPart, bool aTestNums,
 {
     for( const SCH_PIN* pin : GetGraphicalPins() )
     {
-        wxASSERT( pin );
+        wxCHECK2( pin, continue );
         bool foundMatch = false;
 
         for( const SCH_PIN* otherPin : aOtherPart.GetGraphicalPins() )
         {
-            wxASSERT( otherPin );
+            wxCHECK2( otherPin, continue );
 
             // Same unit?
             if( pin->GetUnit() != otherPin->GetUnit() )
@@ -2649,11 +2679,12 @@ int LIB_SYMBOL::Compare( const LIB_SYMBOL& aRhs, int aCompareFlags, REPORTER* aR
             return retv;
     }
 
-    // Make sure shapes are sorted. No need with fields or pins as those are matched by id/name and number.
+    // Make sure shapes are sorted.  No need with fields as those are matched by id/name.  Pins are
+    // paired one to one below, because jumper pins can share a number.
 
     std::set<const SCH_ITEM*, SCH_ITEM::cmp_items> aShapes;
     std::set<const SCH_FIELD*>                     aFields;
-    std::set<const SCH_PIN*>                       aPins;
+    std::vector<const SCH_PIN*>                    aPins;
 
     for( auto it = m_drawings.begin(); it != m_drawings.end(); ++it )
     {
@@ -2662,12 +2693,12 @@ int LIB_SYMBOL::Compare( const LIB_SYMBOL& aRhs, int aCompareFlags, REPORTER* aR
         else if( it->Type() == SCH_FIELD_T )
             aFields.insert( static_cast<const SCH_FIELD*>( &( *it ) ) );
         else if( it->Type() == SCH_PIN_T )
-            aPins.insert( static_cast<const SCH_PIN*>( &( *it ) ) );
+            aPins.push_back( static_cast<const SCH_PIN*>( &( *it ) ) );
     }
 
     std::set<const SCH_ITEM*, SCH_ITEM::cmp_items> bShapes;
     std::set<const SCH_FIELD*>                     bFields;
-    std::set<const SCH_PIN*>                       bPins;
+    std::vector<const SCH_PIN*>                    bPins;
 
     for( auto it = aRhs.m_drawings.begin(); it != aRhs.m_drawings.end(); ++it )
     {
@@ -2676,8 +2707,14 @@ int LIB_SYMBOL::Compare( const LIB_SYMBOL& aRhs, int aCompareFlags, REPORTER* aR
         else if( it->Type() == SCH_FIELD_T )
             bFields.insert( static_cast<const SCH_FIELD*>( &( *it ) ) );
         else if( it->Type() == SCH_PIN_T )
-            bPins.insert( static_cast<const SCH_PIN*>( &( *it ) ) );
+            bPins.push_back( static_cast<const SCH_PIN*>( &( *it ) ) );
     }
+
+    // Pairing a pin consumes it, so the order the pins are visited in decides the outcome when
+    // several share a number.  Sort them into a canonical order, and keep a vector so that two
+    // identical pins both survive.
+    std::stable_sort( aPins.begin(), aPins.end(), SCH_ITEM::cmp_items() );
+    std::stable_sort( bPins.begin(), bPins.end(), SCH_ITEM::cmp_items() );
 
     if( int tmp = static_cast<int>( aShapes.size() - bShapes.size() ) )
     {
@@ -2704,9 +2741,40 @@ int LIB_SYMBOL::Compare( const LIB_SYMBOL& aRhs, int aCompareFlags, REPORTER* aR
         }
     }
 
+    // Jumper pins share a number, so pair each pin with an unused pin of that number and prefer one
+    // which matches.  Each pass claims its own pins, or two pins could both take the same one.
+    auto findPin = [aCompareFlags]( const LIB_SYMBOL& aSource, const SCH_PIN* aPin,
+                                    std::unordered_set<const SCH_PIN*>& aUsed ) -> const SCH_PIN*
+    {
+        const SCH_PIN* found = nullptr;
+
+        for( const SCH_PIN* candidate : aSource.GetGraphicalPins( aPin->GetUnit(), aPin->GetBodyStyle() ) )
+        {
+            if( candidate->GetNumber() != aPin->GetNumber() || aUsed.count( candidate ) )
+                continue;
+
+            if( static_cast<const SCH_ITEM*>( aPin )->compare( *candidate, aCompareFlags ) == 0 )
+            {
+                found = candidate;
+                break;
+            }
+
+            if( !found )
+                found = candidate;
+        }
+
+        if( found )
+            aUsed.insert( found );
+
+        return found;
+    };
+
+    std::unordered_set<const SCH_PIN*> usedAPins;
+    std::unordered_set<const SCH_PIN*> usedBPins;
+
     for( const SCH_PIN* aPin : aPins )
     {
-        const SCH_PIN* bPin = aRhs.GetPin( aPin->GetNumber(), aPin->GetUnit(), aPin->GetBodyStyle() );
+        const SCH_PIN* bPin = findPin( aRhs, aPin, usedBPins );
 
         if( !bPin )
         {
@@ -2731,9 +2799,7 @@ int LIB_SYMBOL::Compare( const LIB_SYMBOL& aRhs, int aCompareFlags, REPORTER* aR
 
     for( const SCH_PIN* bPin : bPins )
     {
-        const SCH_PIN* aPin = GetPin( bPin->GetNumber(), bPin->GetUnit(), bPin->GetBodyStyle() );
-
-        if( !aPin )
+        if( !findPin( *this, bPin, usedAPins ) )
         {
             retv = 1;
             REPORT( wxString::Format( _( "Missing pin in schematic symbol: %s." ), ITEM_DESC( bPin ) ) );
@@ -3176,6 +3242,8 @@ void LIB_SYMBOL::AppendParentEmbeddedFiles( std::vector<EMBEDDED_FILES*>& aStack
     std::set<const LIB_SYMBOL*> visited;
     visited.insert( this );
 
+    std::vector<EMBEDDED_FILES*> ancestralEmbeddedFiles;
+
     std::shared_ptr<LIB_SYMBOL> parent = m_parent.lock();
 
     while( parent )
@@ -3184,16 +3252,19 @@ void LIB_SYMBOL::AppendParentEmbeddedFiles( std::vector<EMBEDDED_FILES*>& aStack
         if( visited.count( parent.get() ) )
         {
             wxLogTrace( traceSymbolInheritance,
-                        wxT( "AppendParentEmbeddedFiles: Circular inheritance detected in "
-                             "symbol '%s' (lib: %s)" ),
+                        wxT( "AppendParentEmbeddedFiles: Circular inheritance detected in symbol '%s' (lib: %s)" ),
                         m_name, m_libId.GetLibNickname().wx_str() );
             break;
         }
 
         visited.insert( parent.get() );
-        aStack.push_back( parent->GetEmbeddedFiles() );
+        ancestralEmbeddedFiles.push_back( parent->GetEmbeddedFiles() );
         parent = parent->GetParent().lock();
     }
+
+    // Embedded files stack goes from most-global to most-local
+    for( EMBEDDED_FILES* files : std::ranges::reverse_view( ancestralEmbeddedFiles ) )
+        aStack.push_back( files );
 }
 
 

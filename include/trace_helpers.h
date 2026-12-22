@@ -270,6 +270,20 @@ extern KICOMMON_API const wxChar* const traceGalProfile;
 extern KICOMMON_API const wxChar* const traceGalContext;
 
 /**
+ * Flag to enable debug output of GAL cached group creation and drawing.
+ *
+ * Use "KICAD_GAL_GROUPS" to enable.
+ */
+extern KICOMMON_API const wxChar* const traceGalGroups;
+
+/**
+ * Flag to enable debug output of the RHI rendering backend.
+ *
+ * Use "KICAD_RHI" to enable.
+ */
+extern KICOMMON_API const wxChar* const traceRhi;
+
+/**
  * Flag to enable KiCad2Step debug tracing.
  *
  * Use "KICAD2STEP" to enable.
@@ -289,6 +303,13 @@ extern KICOMMON_API const wxChar* const traceUiProfile;
  * Use "KICAD_GIT" to enable.
  */
 extern KICOMMON_API const wxChar* const traceGit;
+
+/**
+ * Flag to enable workspace (MDW) framework debugging output.
+ *
+ * Use "KICAD_MDW" to enable.
+ */
+extern KICOMMON_API const wxChar* const traceMdw;
 
 /**
  * Flag to enable diff/merge engine and renderer debugging output.
@@ -414,6 +435,13 @@ extern KICOMMON_API const wxChar* const traceLibWatch;
  * use "KICAD_LIBRARIES" to enable.
  */
 extern KICOMMON_API const wxChar* const traceLibraries;
+
+/**
+ * Flag to enable database library tracing.
+ *
+ * Use "KICAD_DATABASE" to enable.
+ */
+extern KICOMMON_API const wxChar* const traceDatabase;
 
 /**
  * Flag to watch how schematic move tool actions are handled.

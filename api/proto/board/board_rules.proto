@@ -42,6 +42,7 @@ message MinimumConstraints
   kiapi.common.types.Distance silk_clearance = 13;
   int32 min_resolved_spokes = 14;
   kiapi.common.types.Distance min_silk_text_height = 15;
+  // Minimum silkscreen line width, which also applies to graphic shapes since 11.0
   kiapi.common.types.Distance min_silk_text_thickness = 16;
 }
 
@@ -63,11 +64,30 @@ message PresetDiffPairDimension
   kiapi.common.types.Distance via_gap = 3;
 }
 
+// Since: 11.0
+message PresetViaStack
+{
+  string name = 1;
+  kiapi.board.types.BoardLayer start_layer = 2;
+  kiapi.board.types.BoardLayer end_layer = 3;
+  kiapi.board.types.ViaStackStyle style = 4;
+  kiapi.common.types.Distance via_size = 5;
+  kiapi.common.types.Distance via_drill = 6;
+  bool use_netclass = 7;
+  // Whether hops are copper-filled.  Defaults to true when unset.
+  optional bool filled = 8;
+  bool capped = 9;
+  // Center-to-center distance between hops.  Staggered style only.
+  kiapi.common.types.Distance pitch = 10;
+}
+
 message PredefinedSizes
 {
   repeated PresetTrackWidth tracks = 1;
   repeated PresetViaDimension vias = 2;
   repeated PresetDiffPairDimension diff_pairs = 3;
+  // Since: 11.0
+  repeated PresetViaStack via_stacks = 4;
 }
 
 message SolderMaskPasteDefaults
@@ -131,6 +151,8 @@ message ViaProtectionDefaults
 
 enum DrcErrorType
 {
+  option allow_alias = true;
+
   DRCET_UNKNOWN = 0;
   DRCET_UNCONNECTED_ITEMS = 1;
   DRCET_SHORTING_ITEMS = 2;
@@ -184,7 +206,10 @@ enum DrcErrorType
   DRCET_SILK_EDGE_CLEARANCE = 50;
   DRCET_SOLDERMASK_BRIDGE = 51;
   DRCET_TEXT_HEIGHT = 52;
-  DRCET_TEXT_THICKNESS = 53;
+  // Since: 11.0
+  DRCET_LINE_WIDTH = 53;
+  // Replaced by DRCET_LINE_WIDTH, which also covers graphic shapes
+  DRCET_TEXT_THICKNESS = 53 [deprecated = true];
   DRCET_LENGTH_OUT_OF_RANGE = 54;
   DRCET_SKEW_OUT_OF_RANGE = 55;
   DRCET_VIA_COUNT_OUT_OF_RANGE = 56;
@@ -206,8 +231,10 @@ enum DrcErrorType
   DRCET_MALFORMED_MICROVIA_STACK_SPAN = 72;
   DRCET_MICROVIA_STACK_NOT_FILLED = 73;
   DRCET_MICROVIA_STACK_DEPTH = 74;
-  DRCET_MICROVIA_ASPECT_RATIO = 75;
+  DRCET_HOLE_ASPECT_RATIO = 75;
   DRCET_MICROVIA_CROSSES_CORE = 76;
+  DRCET_COPPER_OUTSIDE_BOARD = 77;
+  DRCET_MICROVIA_SPANS_DIELECTRICS = 78;
 }
 
 message DrcMarker
@@ -217,6 +244,29 @@ message DrcMarker
   // May be up to 4 items involved
   repeated kiapi.common.types.KIID items = 3;
   kiapi.board.types.BoardLayer layer = 4;
+
+  // The rule that was violated (e.g. "clearance")
+  // This field is report-only: it is filled in when available and is read-only to API clients.
+  // Since: 11.0
+  string violating_rule = 5;
+
+  // The descriptive message for the violation
+  // This field is report-only: it is filled in when available and is read-only to API clients.
+  // Since: 11.0
+  string description = 6;
+
+  // Severity of the violation
+  // This field is report-only: it is filled in when available and is read-only to API clients.
+  // Since: 11.0
+  kiapi.common.types.RuleSeverity severity = 7;
+
+  // True if the violation is suppressed by an exclusion
+  // This field is report-only: it is filled in when available and is read-only to API clients.
+  // Since: 11.0
+  bool excluded = 8;
+
+  // Since: 11.0
+  kiapi.common.types.MarkerType marker_type = 9;
 }
 
 message DrcSeveritySetting
@@ -240,6 +290,8 @@ enum CustomRuleLayerMode
 
 enum CustomRuleConstraintType
 {
+  option allow_alias = true;
+
   CRCT_UNKNOWN = 0;
   CRCT_CLEARANCE = 1;
   CRCT_CREEPAGE = 2;
@@ -250,7 +302,10 @@ enum CustomRuleConstraintType
   CRCT_COURTYARD_CLEARANCE = 7;
   CRCT_SILK_CLEARANCE = 8;
   CRCT_TEXT_HEIGHT = 9;
-  CRCT_TEXT_THICKNESS = 10;
+  // Since: 11.0
+  CRCT_LINE_WIDTH = 10;
+  // Replaced by CRCT_LINE_WIDTH, which also covers graphic shapes
+  CRCT_TEXT_THICKNESS = 10 [deprecated = true];
   CRCT_TRACK_WIDTH = 11;
   CRCT_TRACK_SEGMENT_LENGTH = 12;
   CRCT_ANNULAR_WIDTH = 13;
@@ -281,7 +336,7 @@ enum CustomRuleConstraintType
   CRCT_NET_CHAIN_STUB_LENGTH = 38;
   CRCT_NET_CHAIN_RETURN_PATH = 39;
   CRCT_MICROVIA_STACK_DEPTH = 40;
-  CRCT_MICROVIA_ASPECT_RATIO = 41;
+  CRCT_HOLE_ASPECT_RATIO = 41;
 }
 
 enum CustomRuleConstraintOption
@@ -313,17 +368,30 @@ message CustomRuleDisallowSettings
   repeated CustomRuleDisallowType types = 1;
 }
 
+// Since: 11.0
+message CustomRuleReturnPathSettings
+{
+  // Layer name as written in the rules file
+  string reference_layer = 1;
+
+  // Optional net name or wildcard limiting which zones count
+  string reference_net = 2;
+}
+
 message CustomRuleConstraint
 {
   CustomRuleConstraintType type = 1;
   optional string name = 2;
 
   oneof value {
-    // nanometers, picoseconds, or unitless depending on constraint type
+    // nanometers, attoseconds, thousandths (hole aspect ratio), or unitless depending on constraint type
     kiapi.common.types.MinOptMax numeric = 3;
     CustomRuleDisallowSettings disallow = 4;
     kiapi.board.types.ZoneConnectionStyle zone_connection = 5;
     string assertion_expression = 6;
+
+    // Since: 11.0
+    CustomRuleReturnPathSettings return_path = 7;
   }
 
   // grab bag of stuff; may be refactored to more specific messages later

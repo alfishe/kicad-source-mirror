@@ -151,6 +151,7 @@ bool CONNECTIVITY_DATA::Build( BOARD* aBoard, PROGRESS_REPORTER* aReporter )
         aReporter->KeepRefreshing( false );
     }
 
+    m_buildCancelled = aReporter && aReporter->IsCancelled();
     return true;
 }
 
@@ -345,9 +346,9 @@ int CONNECTIVITY_DATA::GetNetCount() const
 
 
 void CONNECTIVITY_DATA::FillIsolatedIslandsMap( std::map<ZONE*, std::map<PCB_LAYER_ID, ISOLATED_ISLANDS>>& aMap,
-                                                bool aConnectivityAlreadyRebuilt )
+                                                bool aConnectivityAlreadyRebuilt, COMMIT* aCommit )
 {
-    m_connAlgo->FillIsolatedIslandsMap( aMap, aConnectivityAlreadyRebuilt );
+    m_connAlgo->FillIsolatedIslandsMap( aMap, aConnectivityAlreadyRebuilt, aCommit );
 }
 
 
@@ -604,6 +605,10 @@ void CONNECTIVITY_DATA::ClearRatsnest()
 
     for( RN_NET* net : m_nets )
         net->Clear();
+
+    // An incremental update rebuilds only dirty nets, so every cleared net must be one
+    for( int net = 0; net < m_connAlgo->NetCount(); ++net )
+        m_connAlgo->MarkNetAsDirty( net );
 }
 
 
@@ -617,7 +622,7 @@ CONNECTIVITY_DATA::GetConnectedItems( const BOARD_CONNECTED_ITEM *aItem, int aFl
 
     auto clusters = m_connAlgo->SearchClusters( ( aFlags & IGNORE_NETS ) ? CSM_PROPAGATE : CSM_CONNECTIVITY_CHECK,
                                                 ( aFlags & EXCLUDE_ZONES ),
-                                                ( aFlags & IGNORE_NETS ) ? -1 : aItem->GetNetCode() );
+                                                ( aFlags & IGNORE_NETS ) ? nullptr : aItem );
 
     for( const std::shared_ptr<CN_CLUSTER>& cl : clusters )
     {

@@ -72,10 +72,10 @@ void DRC_PANEL_MATCHER::initClaims()
             std::set<DRC_CONSTRAINT_T>{},
             90 );
 
-    // Priority 80: MINIMUM_TEXT_HEIGHT_THICKNESS claims text_height + text_thickness
+    // Priority 80: MINIMUM_TEXT_HEIGHT_THICKNESS claims text_height + line_width
     m_claims.emplace_back(
             MINIMUM_TEXT_HEIGHT_AND_THICKNESS,
-            std::set<DRC_CONSTRAINT_T>{ TEXT_HEIGHT_CONSTRAINT, TEXT_THICKNESS_CONSTRAINT },
+            std::set<DRC_CONSTRAINT_T>{ TEXT_HEIGHT_CONSTRAINT, LINE_WIDTH_CONSTRAINT },
             std::set<DRC_CONSTRAINT_T>{},
             80 );
 
@@ -222,7 +222,7 @@ void DRC_PANEL_MATCHER::initClaims()
     m_claims.emplace_back( MICROVIA_STACK_DEPTH, std::set<DRC_CONSTRAINT_T>{ MICROVIA_STACK_DEPTH_CONSTRAINT },
                            std::set<DRC_CONSTRAINT_T>{}, 20 );
 
-    m_claims.emplace_back( MICROVIA_ASPECT_RATIO, std::set<DRC_CONSTRAINT_T>{ MICROVIA_ASPECT_RATIO_CONSTRAINT },
+    m_claims.emplace_back( HOLE_ASPECT_RATIO, std::set<DRC_CONSTRAINT_T>{ HOLE_ASPECT_RATIO_CONSTRAINT },
                            std::set<DRC_CONSTRAINT_T>{}, 20 );
 
     // Diff pair length matching requires both length and skew.
@@ -255,12 +255,10 @@ void DRC_PANEL_MATCHER::initClaims()
             std::set<DRC_CONSTRAINT_T>{},
             10 );
 
-    // Priority 5: Bool constraints
-    m_claims.emplace_back(
-            VIAS_UNDER_SMD,
-            std::set<DRC_CONSTRAINT_T>{ DISALLOW_CONSTRAINT },
-            std::set<DRC_CONSTRAINT_T>{},
-            5 );
+    // Priority 5: a disallow constraint is given one item and never the pad, so the page scopes
+    // a hole clearance against the pad instead
+    m_claims.emplace_back( VIAS_UNDER_SMD, std::set<DRC_CONSTRAINT_T>{ PHYSICAL_HOLE_CLEARANCE_CONSTRAINT },
+                           std::set<DRC_CONSTRAINT_T>{}, 5 );
 
     // Sort claims by priority descending
     std::sort( m_claims.begin(), m_claims.end(),
@@ -327,11 +325,15 @@ std::vector<DRC_PANEL_MATCH> DRC_PANEL_MATCHER::MatchRule( const DRC_RULE& aRule
 
         if( matchesClaim( claim, remaining, &claimed ) )
         {
-            // VIAS_UNDER_SMD requires Pad_Type == 'SMD' in the condition
+            // The page names the pad as B, so a hole clearance written against anything else
+            // belongs to another panel
             if( claim.panelType == VIAS_UNDER_SMD )
             {
-                if( !aRule.m_Condition || !aRule.m_Condition->GetExpression().Contains( wxS( "Pad_Type == 'SMD'" ) ) )
+                if( !aRule.m_Condition
+                    || !aRule.m_Condition->GetExpression().Contains( wxS( "B.Pad_Type == 'SMD'" ) ) )
+                {
                     continue;
+                }
             }
 
             matches.emplace_back( claim.panelType, claimed );
@@ -389,6 +391,32 @@ DRC_RULE_EDITOR_CONSTRAINT_NAME DRC_PANEL_MATCHER::GetPanelForConstraint( DRC_CO
         {
             return claim.panelType;
         }
+    }
+
+    return CUSTOM_RULE;
+}
+
+
+DRC_RULE_EDITOR_CONSTRAINT_NAME DRC_PANEL_MATCHER::GetHomePanel( DRC_CONSTRAINT_T aConstraintType )
+{
+    // These have a page of their own besides a combined panel that outranks it
+    switch( aConstraintType )
+    {
+    case HOLE_SIZE_CONSTRAINT: return HOLE_SIZE;
+    case SILK_CLEARANCE_CONSTRAINT: return SILK_TO_SILK_CLEARANCE;
+    case LENGTH_CONSTRAINT: return ABSOLUTE_LENGTH;
+    default: break;
+    }
+
+    DRC_RULE_EDITOR_CONSTRAINT_NAME single = GetPanelForConstraint( aConstraintType );
+
+    if( single != CUSTOM_RULE )
+        return single;
+
+    for( const DRC_PANEL_CLAIM& claim : m_claims )
+    {
+        if( claim.requiredConstraints.count( aConstraintType ) || claim.optionalConstraints.count( aConstraintType ) )
+            return claim.panelType;
     }
 
     return CUSTOM_RULE;

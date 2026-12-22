@@ -29,6 +29,7 @@
 #include <macros.h>
 #include <pcb_edit_frame.h>
 #include <board_design_settings.h>
+#include <board_design_settings_defaults.h>
 #include <board.h>
 #include <footprint.h>
 #include <lset.h>
@@ -48,6 +49,96 @@
 #include <api/api_utils.h>
 #include <properties/property.h>
 #include <properties/property_mgr.h>
+
+
+// Move every vertex of the polygon through the transform. SetVertex turns the arc a vertex
+// belongs to into segments, so a uniform transform maps each arc as an arc and only a skewing
+// one is left to flatten them.
+static void transformPolyVertices( SHAPE_POLY_SET& aPoly, const TRANSFORM_TRS& aXform, bool aInverse )
+{
+    auto map = [&]( const VECTOR2I& aPt )
+    {
+        return aInverse ? aXform.InverseApply( aPt ) : aXform.Apply( aPt );
+    };
+
+    if( !aXform.IsUniformScale() )
+    {
+        for( auto it = aPoly.IterateWithHoles(); it; it++ )
+            aPoly.SetVertex( it.GetIndex(), map( *it ) );
+
+        return;
+    }
+
+    // a mirroring transform reverses the sweep of an arc
+    const bool mirrored = aXform.GetScaleX() * aXform.GetScaleY() < 0;
+
+    auto transformChain = [&]( SHAPE_LINE_CHAIN& aChain )
+    {
+        SHAPE_LINE_CHAIN mapped;
+
+        for( int i = 0; i < aChain.PointCount(); i++ )
+        {
+            int arcIndex = aChain.ArcIndex( i );
+
+            if( arcIndex < 0 )
+            {
+                mapped.Append( map( aChain.CPoint( i ) ) );
+                continue;
+            }
+
+            const SHAPE_ARC& arc = aChain.Arc( arcIndex );
+            EDA_ANGLE        sweep = arc.GetCentralAngle();
+
+            // three points fix an arc exactly, except a full circle whose ends coincide
+            if( arc.GetP0() != arc.GetP1() )
+                mapped.Append( SHAPE_ARC( map( arc.GetP0() ), map( arc.GetArcMid() ), map( arc.GetP1() ), 0 ) );
+            else
+                mapped.Append( SHAPE_ARC( map( arc.GetCenter() ), map( arc.GetP0() ), mirrored ? -sweep : sweep ) );
+
+            while( i + 1 < aChain.PointCount() && aChain.ArcIndex( i + 1 ) == arcIndex )
+                i++;
+        }
+
+        mapped.SetClosed( aChain.IsClosed() );
+        aChain = mapped;
+    };
+
+    for( int i = 0; i < aPoly.OutlineCount(); i++ )
+    {
+        transformChain( aPoly.Outline( i ) );
+
+        for( int j = 0; j < aPoly.HoleCount( i ); j++ )
+            transformChain( aPoly.Hole( i, j ) );
+    }
+}
+
+
+static bool samePolyShape( const SHAPE_POLY_SET& aFirst, const SHAPE_POLY_SET& aSecond )
+{
+    if( aFirst.OutlineCount() != aSecond.OutlineCount() )
+        return false;
+
+    for( int ii = 0; ii < aFirst.OutlineCount(); ++ii )
+    {
+        const SHAPE_POLY_SET::POLYGON& first = aFirst.CPolygon( ii );
+        const SHAPE_POLY_SET::POLYGON& second = aSecond.CPolygon( ii );
+
+        if( first.size() != second.size() )
+            return false;
+
+        for( size_t jj = 0; jj < first.size(); ++jj )
+        {
+            // Points alone miss a flattened arc, whose sampled vertices stay put
+            if( first[jj].IsClosed() != second[jj].IsClosed() || first[jj] != second[jj]
+                || first[jj].CShapes() != second[jj].CShapes() || first[jj].CArcs() != second[jj].CArcs() )
+            {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
 
 
 namespace
@@ -261,7 +352,9 @@ void PCB_SHAPE::Serialize( google::protobuf::Any &aContainer ) const
     }
 
     kiapi::common::PackCustomProperties( msg.mutable_custom_properties(), *this );
-    aContainer.PackFrom( msg );
+
+    if( !aContainer.PackFrom( msg ) )
+        wxFAIL_MSG( wxT( "Failed to pack PCB_SHAPE" ) );
 }
 
 
@@ -389,34 +482,29 @@ void PCB_SHAPE::SetLayer( PCB_LAYER_ID aLayer )
 
 int PCB_SHAPE::GetSolderMaskExpansion() const
 {
-    int margin = 0;
+    const BOARD*       board = GetBoard();
+    std::optional<int> margin;
 
-    if( GetBoard() && GetBoard()->GetDesignSettings().m_DRCEngine
-        && GetBoard()->GetDesignSettings().m_DRCEngine->HasRulesForConstraintType(
-                   SOLDER_MASK_EXPANSION_CONSTRAINT ) )
+    if( board && board->GetDesignSettings().m_DRCEngine
+        && board->GetDesignSettings().m_DRCEngine->HasRulesForConstraintType( SOLDER_MASK_EXPANSION_CONSTRAINT ) )
     {
-        DRC_CONSTRAINT              constraint;
-        std::shared_ptr<DRC_ENGINE> drcEngine = GetBoard()->GetDesignSettings().m_DRCEngine;
-
-        constraint = drcEngine->EvalRules( SOLDER_MASK_EXPANSION_CONSTRAINT, this, nullptr, m_layer );
+        DRC_CONSTRAINT constraint = board->GetDesignSettings().m_DRCEngine->EvalRules( SOLDER_MASK_EXPANSION_CONSTRAINT,
+                                                                                       this, nullptr, m_layer );
 
         if( constraint.m_Value.HasOpt() )
             margin = constraint.m_Value.Opt();
     }
-    else if( m_solderMaskMargin.has_value() )
-    {
-        margin = m_solderMaskMargin.value();
-    }
-    else if( const BOARD* board = GetBoard() )
-    {
+
+    if( !margin.has_value() )
+        margin = m_solderMaskMargin;
+
+    if( !margin.has_value() && board )
         margin = board->GetDesignSettings().m_SolderMaskExpansion;
-    }
 
-    // Ensure the resulting mask opening has a non-negative size
-    if( margin < 0 && !IsSolidFill() )
-        margin = std::max( margin, -GetWidth() / 2 );
+    if( IsSolidFill() )
+        return margin.value_or( 0 );
 
-    return margin;
+    return std::max( margin.value_or( 0 ), -GetWidth() / 2 );
 }
 
 
@@ -457,6 +545,8 @@ LSET PCB_SHAPE::GetLayerSet() const
 
 void PCB_SHAPE::SetLayerSet( const LSET& aLayerSet )
 {
+    SetHasSolderMask( false );
+
     if( aLayerSet.count() == 1 && ( aLayerSet & LSET::AllCuMask() ).none() )
     {
         SetLayer( aLayerSet.Seq()[0] );
@@ -584,6 +674,10 @@ void PCB_SHAPE::UpdateHatching() const
 SHAPE_POLY_SET PCB_SHAPE::getHatchingKnockouts() const
 {
     SHAPE_POLY_SET knockouts;
+
+    if( !GetBoard() )
+        return knockouts;
+
     PCB_LAYER_ID   layer = GetLayer();
     BOX2I          bbox = GetBoundingBox();
     int            maxError = ARC_LOW_DEF;
@@ -672,9 +766,9 @@ int PCB_SHAPE::GetWidth() const
 }
 
 
-void PCB_SHAPE::StyleFromSettings( const BOARD_DESIGN_SETTINGS& settings, bool aCheckSide )
+void PCB_SHAPE::StyleFromSettings( const BOARD_DESIGN_SETTINGS& aSettings, bool aCheckSide )
 {
-    m_stroke.SetWidth( settings.GetLineThickness( GetLayer() ) );
+    m_stroke.SetWidth( aSettings.GetLineThickness( GetLayer() ) );
 }
 
 
@@ -872,6 +966,7 @@ void PCB_SHAPE::Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
              || m_libShape == SHAPE_T::RECTANGLE || m_libShape == SHAPE_T::BEZIER || m_libShape == SHAPE_T::POLY ) )
     {
         const VECTOR2I libCenter = xform.InverseApply( aCentre );
+        bool           swappedLibEnds = false;
 
         auto mirrorPt =
                 [&]( VECTOR2I& p )
@@ -888,6 +983,7 @@ void PCB_SHAPE::Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
             mirrorPt( m_libEnd );
             mirrorPt( m_libArcMid );
             std::swap( m_libStart, m_libEnd );
+            swappedLibEnds = true;
         }
         else
         {
@@ -901,18 +997,17 @@ void PCB_SHAPE::Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
             mirrorPt( m_libBezierC2 );
         }
 
+        // Mirror() moves the arcs of the polygon as arcs, which a vertex at a time would turn into segments
         if( m_libShape == SHAPE_T::POLY )
-        {
-            for( auto it = m_libPoly.IterateWithHoles(); it; it++ )
-            {
-                VECTOR2I p = *it;
-                mirrorPt( p );
-                m_libPoly.SetVertex( it.GetIndex(), p );
-            }
-        }
+            m_libPoly.Mirror( libCenter, aFlipDirection );
 
-        SetLayer( GetBoard()->FlipLayer( GetLayer() ) );
+        SetLayer( GetFlippedLayer( GetLayer() ) );
         rebakeFromTransform( xform );
+
+        // Rebaking bypasses SetArcGeometry so the swap is flagged here
+        if( swappedLibEnds )
+            m_endsSwapped = true;
+
         return;
     }
 
@@ -941,14 +1036,14 @@ void PCB_SHAPE::Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
             m_libEllipseEndAngle = -oldStart;
         }
 
-        SetLayer( GetBoard()->FlipLayer( GetLayer() ) );
+        SetLayer( GetFlippedLayer( GetLayer() ) );
         rebakeFromTransform( xform );
         return;
     }
 
     flip( aCentre, aFlipDirection );
 
-    SetLayer( GetBoard()->FlipLayer( GetLayer() ) );
+    SetLayer( GetFlippedLayer( GetLayer() ) );
     syncLibCoords();
 }
 
@@ -963,6 +1058,13 @@ void PCB_SHAPE::SetStart( const VECTOR2I& aStart )
 void PCB_SHAPE::SetEnd( const VECTOR2I& aEnd )
 {
     EDA_SHAPE::SetEnd( aEnd );
+    syncLibCoords();
+}
+
+
+void PCB_SHAPE::SetCenter( const VECTOR2I& aCenter )
+{
+    EDA_SHAPE::SetCenter( aCenter );
     syncLibCoords();
 }
 
@@ -1037,7 +1139,7 @@ void PCB_SHAPE::RebakeFromLib()
 
 void PCB_SHAPE::rebakeFromTransform( const TRANSFORM_TRS& xform )
 {
-    const bool nonUniform = xform.GetScaleX() != xform.GetScaleY();
+    const bool nonUniform = !xform.IsUniformScale();
 
     if( m_libShape == SHAPE_T::CIRCLE )
     {
@@ -1237,8 +1339,8 @@ void PCB_SHAPE::rebakeFromTransform( const TRANSFORM_TRS& xform )
                 VECTOR2I       libCenter = ( m_libStart + m_libEnd ) / 2;
                 VECTOR2I       libSize( std::abs( m_libEnd.x - m_libStart.x ), std::abs( m_libEnd.y - m_libStart.y ) );
 
-                TransformRoundChamferedRectToPolygon( rounded, libCenter, libSize, ANGLE_0, m_cornerRadius, 0.0, 0, 0,
-                                                      getMaxError(), ERROR_INSIDE );
+                TransformRoundChamferedRectToPolygon( rounded, libCenter, libSize, ANGLE_0, m_libCornerRadius, 0.0,
+                                                      0, 0, getMaxError(), ERROR_INSIDE );
 
                 poly.NewOutline();
 
@@ -1266,8 +1368,7 @@ void PCB_SHAPE::rebakeFromTransform( const TRANSFORM_TRS& xform )
         SHAPE_POLY_SET& poly = GetPolyShape();
         poly = m_libPoly;
 
-        for( auto it = poly.IterateWithHoles(); it; it++ )
-            poly.SetVertex( it.GetIndex(), xform.Apply( *it ) );
+        transformPolyVertices( poly, xform, false );
 
         // m_libStart/m_libEnd are not seeded for POLY, skip the start/end fall-through below.
         return;
@@ -1332,11 +1433,33 @@ SHAPE_POLY_SET PCB_SHAPE::GetLibraryPolyShape() const
     {
         const TRANSFORM_TRS& xform = fp->GetTransform();
 
-        for( auto it = poly.IterateWithHoles(); it; it++ )
-            poly.SetVertex( it.GetIndex(), xform.InverseApply( *it ) );
+        transformPolyVertices( poly, xform, true );
     }
 
     return poly;
+}
+
+
+bool PCB_SHAPE::LibraryPolyMatchesBoard() const
+{
+    const FOOTPRINT* fp = transformFp();
+
+    if( !fp )
+        return false;
+
+    SHAPE_POLY_SET rebaked = m_libPoly;
+
+    transformPolyVertices( rebaked, fp->GetTransform(), false );
+    return samePolyShape( rebaked, GetPolyShape() );
+}
+
+
+void PCB_SHAPE::SyncLibPolyFromBoard()
+{
+    if( m_shape != SHAPE_T::POLY || m_libShape != SHAPE_T::POLY || !transformFp() || LibraryPolyMatchesBoard() )
+        return;
+
+    syncLibCoords();
 }
 
 
@@ -1473,10 +1596,7 @@ void PCB_SHAPE::syncLibCoords()
         m_libPoly = GetPolyShape();
 
         if( hasXform )
-        {
-            for( auto it = m_libPoly.IterateWithHoles(); it; it++ )
-                m_libPoly.SetVertex( it.GetIndex(), xform.InverseApply( *it ) );
-        }
+            transformPolyVertices( m_libPoly, xform, true );
 
         return;
     }
@@ -1524,7 +1644,14 @@ void PCB_SHAPE::syncLibCoords()
 
 void PCB_SHAPE::Mirror( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
 {
-    flip( aCentre, aFlipDirection );
+    Mirror( MIRROR_AXIS( aCentre, aFlipDirection ) );
+}
+
+
+void PCB_SHAPE::Mirror( const SEG& aAxis )
+{
+    EDA_SHAPE::mirror( aAxis );
+    syncLibCoords();
 }
 
 
@@ -1551,8 +1678,8 @@ void PCB_SHAPE::SetIsProxyItem( bool aIsProxy )
     {
         if( GetShape() == SHAPE_T::SEGMENT )
         {
-            if( parentPad && parentPad->GetLocalThermalSpokeWidthOverride().has_value() )
-                SetWidth( parentPad->GetLocalThermalSpokeWidthOverride().value() );
+            if( parentPad && parentPad->GetLocalThermalSpokeWidthOverride( m_layer ).has_value() )
+                SetWidth( parentPad->GetLocalThermalSpokeWidthOverride( m_layer ).value() );
             else
                 SetWidth( pcbIUScale.mmToIU( ZONE_THERMAL_RELIEF_COPPER_WIDTH_MM ) );
         }
@@ -1770,7 +1897,12 @@ const BOX2I PCB_SHAPE::GetBoundingBox() const
 
 std::shared_ptr<SHAPE> PCB_SHAPE::GetEffectiveShape( PCB_LAYER_ID aLayer, FLASHING, DRC_CONSTRAINT_T ) const
 {
-    return std::make_shared<SHAPE_COMPOUND>( MakeEffectiveShapesWithLineEndings( GetEffectiveWidth() ) );
+    int width = GetEffectiveWidth();
+
+    if( IsSolderMaskLayer( aLayer ) && HasSolderMask() && IsCopperLayer( GetLayer() ) )
+        width += 2 * GetSolderMaskExpansion();
+
+    return std::make_shared<SHAPE_COMPOUND>( MakeEffectiveShapesWithLineEndings( width ) );
 }
 
 
@@ -1906,6 +2038,9 @@ bool PCB_SHAPE::operator==( const PCB_SHAPE& aOther ) const
     if( m_isKnockout != other.m_isKnockout )
         return false;
 
+    if( m_proxyItem != other.m_proxyItem )
+        return false;
+
     if( m_isLocked != other.m_isLocked )
         return false;
 
@@ -1994,7 +2129,8 @@ static struct PCB_SHAPE_DESC
 
         propMgr.ReplaceProperty( TYPE_HASH( BOARD_CONNECTED_ITEM ), _HKI( "Layer" ),
                     new PROPERTY_ENUM<PCB_SHAPE, PCB_LAYER_ID>( _HKI( "Layer" ),
-                                shapeLayerSetter, shapeLayerGetter ) ).SetIsCopyable();
+                                shapeLayerSetter, shapeLayerGetter ) )
+                .SetIsCopyable();
 
         auto isPolygonOrEllipse =
                 []( INSPECTABLE* aItem ) -> bool
@@ -2149,12 +2285,14 @@ static struct PCB_SHAPE_DESC
         propMgr.AddProperty( new PROPERTY<PCB_SHAPE, bool>( _HKI( "Soldermask" ),
                     &PCB_SHAPE::SetHasSolderMask, &PCB_SHAPE::HasSolderMask ),
                     groupTechLayers )
-                .SetAvailableFunc( isExternalCuLayer ).SetIsCopyable();
+                .SetAvailableFunc( isExternalCuLayer )
+                .SetIsCopyable();
 
         propMgr.AddProperty( new PROPERTY<PCB_SHAPE, std::optional<int>>( _HKI( "Soldermask Margin Override" ),
                     &PCB_SHAPE::SetLocalSolderMaskMargin, &PCB_SHAPE::GetLocalSolderMaskMargin,
                     PROPERTY_DISPLAY::PT_SIZE ),
                     groupTechLayers )
-                .SetAvailableFunc( isExternalCuLayer ).SetIsCopyable();
+                .SetAvailableFunc( isExternalCuLayer )
+                .SetIsCopyable();
     }
 } _PCB_SHAPE_DESC;

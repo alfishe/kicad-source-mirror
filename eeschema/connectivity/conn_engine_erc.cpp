@@ -765,9 +765,7 @@ std::vector<UNCONNECTED_PIN> ENGINE::UnconnectedPins() const
 
             if( island.value.dangling.at( pin.id ) == 0 )
             {
-                if( const auto found = auxiliary.NeighborsOf().find( { pin.id, key.inst } );
-                    found != auxiliary.NeighborsOf().end() )
-                    attached = std::ranges::any_of( found->second, contact );
+                attached = std::ranges::any_of( auxiliary.Neighbors( { pin.id, key.inst } ), contact );
 
                 for( const auto& [first, second] : island.value.ncContacts )
                 {
@@ -835,7 +833,9 @@ std::vector<LABEL_WIRE_CONFLICT> ENGINE::LabelWireConflicts() const
     wxASSERT( MODEL_THREAD::IsModelThread() );
     std::map<std::pair<KIID_PATH, VECTOR2I>, LABEL_WIRE_CONFLICT, SHEET_POSITION_LESS> locations;
 
-    for( const auto& [key, neighbors] : m_published.Auxiliary().NeighborsOf() )
+    const auto& auxiliary = m_published.Auxiliary();
+
+    for( const auto& [key, island] : auxiliary.IslandOf() )
     {
         const auto& facts = m_inputs.InstanceScreenFacts( key.inst ).items;
         const ITEM_FACT* label = findFact( facts, key.item );
@@ -846,7 +846,7 @@ std::vector<LABEL_WIRE_CONFLICT> ENGINE::LabelWireConflicts() const
         const VECTOR2I position = label->ports.front().position;
         std::vector<KIID> wires;
 
-        for( const KIID& id : neighbors )
+        for( const KIID& id : auxiliary.Neighbors( key ) )
         {
             const ITEM_FACT* wire = findFact( facts, id );
 
@@ -1136,6 +1136,41 @@ std::vector<SOURCE_LOCATION> ENGINE::EmptyLabels() const
 
             if( text.Trim( false ).Trim( true ).IsEmpty() )
                 result.push_back( { m_keys.Instance( instance ), fact.id, fact.ports.front().position } );
+        }
+    }
+
+    return result;
+}
+
+std::vector<SOURCE_LOCATION> ENGINE::EmptyPowerValues() const
+{
+    wxASSERT( MODEL_THREAD::IsModelThread() );
+    std::vector<SOURCE_LOCATION> result;
+
+    for( INST_ID instance : instancesInPageOrder() )
+    {
+        for( const ITEM_FACT& fact : m_inputs.InstanceScreenFacts( instance ).items )
+        {
+            for( const PIN_FACT& pin : fact.pins )
+            {
+                // Only a power pin owned by a power symbol takes its net name from the value.
+                // A hidden power input on an ordinary symbol is named from the pin instead.
+                if( ( !pin.globalPower && !pin.localPower ) || ( !pin.globalPowerParent && !pin.localPowerParent ) )
+                {
+                    continue;
+                }
+
+                if( const auto* text = m_inputs.Text( { pin.id, instance } ) )
+                {
+                    wxString name = text->value.name;
+
+                    if( name.Trim( false ).Trim( true ).IsEmpty() )
+                    {
+                        result.push_back( { m_keys.Instance( instance ), pin.id, pin.position } );
+                        break;
+                    }
+                }
+            }
         }
     }
 

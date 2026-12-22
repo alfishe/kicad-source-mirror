@@ -109,6 +109,32 @@ std::vector<PROPERTY_BASE*> PROPERTY_MANAGER::GetProperties( const INSPECTABLE* 
 }
 
 
+std::vector<PROPERTY_BASE*>
+PROPERTY_MANAGER::GetCommonDynamicProperties( const std::vector<const INSPECTABLE*>& aObjects ) const
+{
+    if( aObjects.empty() )
+        return {};
+
+    std::vector<PROPERTY_BASE*> common = aObjects.front()->GetDynamicProperties();
+
+    for( size_t ii = 1; ii < aObjects.size() && !common.empty(); ++ii )
+    {
+        std::set<wxString> names;
+
+        for( PROPERTY_BASE* prop : aObjects[ii]->GetDynamicProperties() )
+            names.insert( prop->Name() );
+
+        std::erase_if( common,
+                       [&]( PROPERTY_BASE* aProp )
+                       {
+                           return !names.contains( aProp->Name() );
+                       } );
+    }
+
+    return common;
+}
+
+
 const std::map<PROPERTY_BASE*, int>& PROPERTY_MANAGER::GetDisplayOrder( TYPE_ID aType ) const
 {
     ensureBuilt();
@@ -450,9 +476,9 @@ void PROPERTY_MANAGER::CLASS_DESC::collectPropsRecur( std::vector<PROPERTY_BASE*
 }
 
 
-PROPERTY_MANAGER::CLASSES_INFO PROPERTY_MANAGER::GetAllClasses()
+std::vector<PROPERTY_MANAGER::CLASS_INFO> PROPERTY_MANAGER::GetAllClasses()
 {
-    CLASSES_INFO rv;
+    std::vector<CLASS_INFO> rv;
 
     for( std::pair<const TYPE_ID, CLASS_DESC>& classEntry : m_classes )
     {
@@ -497,8 +523,8 @@ void PROPERTY_MANAGER::PropertyChanged( INSPECTABLE* aObject, PROPERTY_BASE* aPr
 PROPERTY_COMMIT_HANDLER::PROPERTY_COMMIT_HANDLER( COMMIT* aCommit )
 {
     // This is a hard failure.  wxCHECK2() will just allow us to crash later in a less-pertinent place
-    wxASSERT_MSG( PROPERTY_MANAGER::Instance().m_managedCommit == nullptr,
-                  wxT( "Can't have more than one managed commit at a time!" ) );
+    if( PROPERTY_MANAGER::Instance().m_managedCommit != nullptr )
+        throw std::runtime_error( "Can't have more than one managed commit at a time!" );
 
     PROPERTY_MANAGER::Instance().m_managedCommit = aCommit;
     m_ownsCommit = true;

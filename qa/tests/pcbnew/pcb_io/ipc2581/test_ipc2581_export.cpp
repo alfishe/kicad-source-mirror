@@ -710,6 +710,30 @@ BOOST_AUTO_TEST_CASE( Ipc2581VariantPropertySelectsPopulation )
 }
 
 
+BOOST_AUTO_TEST_CASE( Ipc2581VariantPropertySelectsAvlMpn )
+{
+    std::unique_ptr<BOARD> board = LoadBoard( "variant_test/variant_test.kicad_pcb" );
+    BOOST_REQUIRE( board );
+    KI_TEST::SCOPED_TEMP_DIR dir( wxT( "ipc_variant_avl" ) );
+    wxString                 output = wxString( ( dir.Path() / "variant.xml" ).wstring() );
+    JOB_EXPORT_PCB_IPC2581   job;
+    job.m_variantNames = { wxS( "Variant A" ) };
+    job.m_colInternalId = wxS( "Datasheet" );
+    job.m_colMfgPn = wxS( "Datasheet" );
+    job.SetConfiguredOutputPath( output );
+    WX_STRING_REPORTER reporter;
+    BOOST_REQUIRE_MESSAGE( GenerateIpc2581File( job, board.get(), nullptr, &reporter ),
+                           reporter.GetMessages().ToStdString() );
+    wxXmlDocument document;
+    BOOST_REQUIRE( document.Load( output ) );
+    std::vector<wxXmlNode*> mpns;
+    CollectXmlElements( document.GetRoot(), wxS( "AvlMpn" ), mpns );
+
+    BOOST_REQUIRE_EQUAL( mpns.size(), 1 );
+    BOOST_CHECK_EQUAL( mpns.front()->GetAttribute( wxS( "name" ) ), wxString( wxS( "test" ) ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( IpcBackBlindDrillSpanUsesStackOrder )
 {
     std::unique_ptr<BOARD> board = LoadBoard( "issue23451/3Rs_bv.kicad_pcb" );
@@ -834,8 +858,8 @@ BOOST_AUTO_TEST_CASE( SurfaceFinishExport )
  */
 BOOST_AUTO_TEST_CASE( NoSurfaceFinishExport )
 {
-    // Load a board without surface finish (vme-wren.kicad_pcb has "None")
-    std::unique_ptr<BOARD> board = LoadBoard( "vme-wren.kicad_pcb" );
+    // Load a board without surface finish (via_stacks.kicad_pcb has "None")
+    std::unique_ptr<BOARD> board = LoadBoard( "via_stacks.kicad_pcb" );
 
     BOOST_REQUIRE( board );
 
@@ -1592,7 +1616,7 @@ BOOST_AUTO_TEST_CASE( SlotCavityUsesDrillPosition )
     const PAD* pad = dynamic_cast<const PAD*>(
             board->ResolveItem( KIID( wxS( "3fad97f9-a9d0-4388-8119-c4cdfce21fd9" ) ), true ) );
     BOOST_REQUIRE( pad );
-    BOOST_REQUIRE( IsDrillSlot( *pad ) );
+    BOOST_REQUIRE( pad->HasHole() && ! pad->IsRoundDrill() );
     VECTOR2I offset = pad->GetOffset( pad->Padstack().EffectiveLayerFor( pad->GetLayer() ) );
     BOOST_REQUIRE( offset.x != 0 || offset.y != 0 );
 
@@ -2185,7 +2209,7 @@ BOOST_AUTO_TEST_CASE( RoundUnequalDrillHasPadstackHole )
             board->ResolveItem( KIID( wxS( "bd1ca0c2-74bb-4a01-94e6-11796af0cb7e" ) ), true ) );
     BOOST_REQUIRE( pad );
     BOOST_REQUIRE( pad->GetDrillShape() == PAD_DRILL_SHAPE::CIRCLE );
-    BOOST_REQUIRE_NE( pad->GetDrillSizeX(), pad->GetDrillSizeY() );
+    BOOST_REQUIRE_NE( pad->GetDrillSize().x, pad->GetDrillSize().y );
 
     wxString                    tempPath = CreateTempFile();
     std::map<std::string, UTF8> props = { { "units", "mm" }, { "version", "C" }, { "sigfig", "6" } };
@@ -2244,7 +2268,7 @@ BOOST_AUTO_TEST_CASE( RoundUnequalDrillHasPadstackHole )
     BOOST_REQUIRE_MESSAGE( padstackHole, "Round unequal drill padstack must define its hole" );
     BOOST_CHECK_EQUAL( padstackHole->GetAttribute( wxS( "platingStatus" ) ), wxS( "PLATED" ) );
     BOOST_CHECK_SMALL( wxAtof( padstackHole->GetAttribute( wxS( "diameter" ) ) ) - layerHole, 0.001 );
-    BOOST_CHECK_SMALL( layerHole - pcbIUScale.IUTomm( std::min( pad->GetDrillSizeX(), pad->GetDrillSizeY() ) ),
+    BOOST_CHECK_SMALL( layerHole - pcbIUScale.IUTomm( std::min( pad->GetDrillSize().x, pad->GetDrillSize().y ) ),
                        0.001 );
 }
 
@@ -2257,7 +2281,7 @@ BOOST_AUTO_TEST_CASE( SlotPostMachiningSpecRefs )
     const PAD* machinedSlot = dynamic_cast<const PAD*>(
             board->ResolveItem( KIID( wxS( "34428461-7652-43ea-869c-ef8abe86da6c" ) ), true ) );
     BOOST_REQUIRE( machinedSlot );
-    BOOST_REQUIRE( IsDrillSlot( *machinedSlot ) );
+    BOOST_REQUIRE( machinedSlot->HasHole() && !machinedSlot->IsRoundDrill() );
     BOOST_REQUIRE( machinedSlot->GetFrontPostMachiningMode() == PAD_DRILL_POST_MACHINING_MODE::COUNTERSINK );
     BOOST_REQUIRE( machinedSlot->GetBackPostMachiningMode() == PAD_DRILL_POST_MACHINING_MODE::COUNTERBORE );
 
@@ -2325,7 +2349,7 @@ BOOST_AUTO_TEST_CASE( NpthMaskOnlyOpeningUsesAuthoredSize )
         for( PAD* pad : footprint->Pads() )
         {
             if( pad->GetAttribute() == PAD_ATTRIB::NPTH && pad->IsOnLayer( F_Mask ) && !pad->IsOnLayer( F_Cu )
-                && pad->GetDrillSizeX() == pcbIUScale.mmToIU( 2.7 )
+                && pad->GetDrillSize().x == pcbIUScale.mmToIU( 2.7 )
                 && pad->GetSize( F_Mask ).x == pcbIUScale.mmToIU( 5.0 ) )
             {
                 if( !source )
@@ -2577,6 +2601,32 @@ BOOST_AUTO_TEST_CASE( Ipc2581ComponentAndPartNamesStayInTheirOwnNamespaces )
                 BOOST_CHECK( ValidateXmlWithXsd( path, GetXsdPath( version ) ).IsEmpty() );
         }
     }
+}
+
+
+/**
+ * A control character in a footprint field must not make the XML ill-formed (Issue #26218).
+ */
+BOOST_AUTO_TEST_CASE( ControlCharacterInFieldKeepsXmlWellFormed_Issue26218 )
+{
+    std::unique_ptr<BOARD> board = LoadBoard( "ipc2581/control-char-field.kicad_pcb" );
+    BOOST_REQUIRE( board );
+
+    wxString tempPath = CreateTempFile();
+
+    std::map<std::string, UTF8> props;
+    props["units"] = "mm";
+    props["version"] = "C";
+
+    m_ipc2581Plugin.SaveBoard( tempPath, *board, &props );
+
+    wxXmlDocument doc;
+    BOOST_REQUIRE_MESSAGE( doc.Load( tempPath ), "Exported IPC-2581 XML is not well-formed" );
+
+    std::vector<wxXmlNode*> boms;
+    CollectXmlElements( doc.GetRoot(), wxS( "BomItem" ), boms );
+    BOOST_REQUIRE( !boms.empty() );
+    BOOST_CHECK_EQUAL( boms.front()->GetAttribute( wxS( "description" ) ), wxS( "RES 10K OHM 1%0603" ) );
 }
 
 

@@ -18,9 +18,16 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "dialog_dimension_properties.h"
+
+#include <algorithm>
+
+#include <wx/msgdlg.h>
+
 #include <widgets/bitmap_button.h>
 #include <widgets/font_choice.h>
 #include <base_units.h>
+#include <bitmaps.h>
 #include <eda_units.h>
 #include <math/util.h>
 #include <board.h>
@@ -30,15 +37,10 @@
 #include <pcb_base_edit_frame.h>
 #include <pcb_layer_box_selector.h>
 #include <widgets/unit_binder.h>
-#include <wx/msgdlg.h>
 
 #include <constraints/pcb_constraint.h>
 #include <constraints/board_constraint_adapter.h>
 #include <constraints/constraint_builder.h>
-
-#include "dialog_dimension_properties.h"
-
-#include <algorithm>
 
 
 DIALOG_DIMENSION_PROPERTIES::DIALOG_DIMENSION_PROPERTIES( PCB_BASE_EDIT_FRAME* aParent,
@@ -103,10 +105,7 @@ DIALOG_DIMENSION_PROPERTIES::DIALOG_DIMENSION_PROPERTIES( PCB_BASE_EDIT_FRAME* a
 
     // Value mode choice offered only for aligned orthogonal and radial
     // centre and leader have no measured value
-    if( hasValueModeChoice() )
-        buildValueModeChoice();
-    else
-        m_choiceValueMode->Show( false );
+    m_choiceValueMode->Show( hasValueModeChoice() );
 
     m_separator0->SetIsSeparator();
 
@@ -130,6 +129,9 @@ DIALOG_DIMENSION_PROPERTIES::DIALOG_DIMENSION_PROPERTIES( PCB_BASE_EDIT_FRAME* a
     m_mirrored->SetBitmap( KiBitmapBundle( BITMAPS::text_mirrored ) );
 
     m_separator3->SetIsSeparator();
+
+    m_autoTextThickness->SetIsCheckButton();
+    m_autoTextThickness->SetBitmap( KiBitmapBundle( BITMAPS::link ) );
 
     // Fix the size after hiding/showing some of the properties
     Layout();
@@ -210,6 +212,8 @@ DIALOG_DIMENSION_PROPERTIES::DIALOG_DIMENSION_PROPERTIES( PCB_BASE_EDIT_FRAME* a
                 m_txtTextPosY->Enable( allowPositioning );
             } );
 
+    m_txtTextWidth->Bind( wxEVT_TEXT, &DIALOG_DIMENSION_PROPERTIES::onTextSize, this );
+
     m_cbKeepAligned->Bind( wxEVT_CHECKBOX,
             [&]( wxCommandEvent& aEvt )
             {
@@ -274,7 +278,18 @@ bool DIALOG_DIMENSION_PROPERTIES::TransferDataToWindow()
 
     m_textWidth.SetValue( m_dimension->GetTextSize().x );
     m_textHeight.SetValue( m_dimension->GetTextSize().y );
-    m_textThickness.SetValue( m_dimension->GetTextThickness() );
+
+    if( m_dimension->GetAutoThickness() )
+    {
+        // Must match EDA_TEXT::SetAutoThickness() so unchecking auto keeps the rendered width
+        m_autoTextThickness->Check( true );
+        m_textThickness.SetValue( GetPenSizeForNormal( m_dimension->GetTextWidth() ) );
+        m_textThickness.Enable( false );
+    }
+    else
+    {
+        m_textThickness.SetValue( m_dimension->GetTextThickness() );
+    }
 
     m_textPosX.SetValue( m_dimension->GetTextPos().x );
     m_textPosY.SetValue( m_dimension->GetTextPos().y );
@@ -336,7 +351,7 @@ bool DIALOG_DIMENSION_PROPERTIES::TransferDataToWindow()
         m_txtValueActual->SetValue( m_dimension->GetValueText() );
     }
 
-    if( PCB_DIM_LEADER* leader = static_cast<PCB_DIM_LEADER*>( m_dimension ) )
+    if( PCB_DIM_LEADER* leader = dynamic_cast<PCB_DIM_LEADER*>( m_dimension ) )
         m_cbTextFrame->SetSelection( static_cast<int>( leader->GetTextBorder() ) );
 
     return DIALOG_DIMENSION_PROPERTIES_BASE::TransferDataToWindow();
@@ -348,9 +363,18 @@ bool DIALOG_DIMENSION_PROPERTIES::TransferDataFromWindow()
     if( !DIALOG_DIMENSION_PROPERTIES_BASE::TransferDataFromWindow() )
         return false;
 
-    // Non positive length keeps dialog open avoids collapsing constraint to zero
     if( hasValueModeChoice() && selectedValueMode() == DIM_VALUE_MODE::DRIVING )
     {
+        // Offer the mode even when it cannot be taken, and say what it needs. Dropping it from
+        // the list left no way to find out the mode exists (issue 26068)
+        if( !DimensionCanDrive( m_frame->GetBoard(), m_dimension ) )
+        {
+            wxMessageBox( _( "Driving requires both dimension endpoints bound to objects" ),
+                          _( "Driving Not Available" ), wxOK | wxICON_ERROR, this );
+            return false;
+        }
+
+        // Non positive length keeps dialog open avoids collapsing constraint to zero
         int lengthIU = 0;
 
         if( !parseDrivingLength( lengthIU ) )
@@ -408,57 +432,25 @@ bool DIALOG_DIMENSION_PROPERTIES::hasValueModeChoice() const
 }
 
 
-void DIALOG_DIMENSION_PROPERTIES::buildValueModeChoice()
-{
-    m_valueModeHasDriving = DimensionCanDrive( m_frame->GetBoard(), m_dimension );
-
-    m_choiceValueMode->Clear();
-    m_choiceValueMode->Append( _( "Driven" ) );
-
-    if( m_valueModeHasDriving )
-        m_choiceValueMode->Append( _( "Driving" ) );
-
-    m_choiceValueMode->Append( _( "Arbitrary" ) );
-    m_choiceValueMode->SetSelection( 0 );
-    m_choiceValueMode->Show( true );
-}
-
-
 DIM_VALUE_MODE DIALOG_DIMENSION_PROPERTIES::selectedValueMode() const
 {
-    int selection = m_choiceValueMode->GetSelection();
-
-    if( selection <= 0 )
-        return DIM_VALUE_MODE::DRIVEN;
-
-    if( m_valueModeHasDriving )
-        return selection == 1 ? DIM_VALUE_MODE::DRIVING : DIM_VALUE_MODE::ARBITRARY;
-
-    return DIM_VALUE_MODE::ARBITRARY;
+    switch( m_choiceValueMode->GetSelection() )
+    {
+    case 1: return DIM_VALUE_MODE::DRIVING;
+    case 2: return DIM_VALUE_MODE::ARBITRARY;
+    default: return DIM_VALUE_MODE::DRIVEN;
+    }
 }
 
 
 void DIALOG_DIMENSION_PROPERTIES::setValueModeSelection( DIM_VALUE_MODE aMode )
 {
-    int selection = 0;
-
     switch( aMode )
     {
-    case DIM_VALUE_MODE::DRIVEN:
-        selection = 0;
-        break;
-
-    case DIM_VALUE_MODE::DRIVING:
-        // Driving may not be offered (endpoints not both bound); fall back to Driven.
-        selection = m_valueModeHasDriving ? 1 : 0;
-        break;
-
-    case DIM_VALUE_MODE::ARBITRARY:
-        selection = m_valueModeHasDriving ? 2 : 1;
-        break;
+    case DIM_VALUE_MODE::DRIVEN: m_choiceValueMode->SetSelection( 0 ); break;
+    case DIM_VALUE_MODE::DRIVING: m_choiceValueMode->SetSelection( 1 ); break;
+    case DIM_VALUE_MODE::ARBITRARY: m_choiceValueMode->SetSelection( 2 ); break;
     }
-
-    m_choiceValueMode->SetSelection( selection );
 }
 
 
@@ -531,7 +523,33 @@ void DIALOG_DIMENSION_PROPERTIES::resolveDrivingConstraint( PCB_CONSTRAINT* aCon
 
 void DIALOG_DIMENSION_PROPERTIES::onFontSelected( wxCommandEvent & aEvent )
 {
-    m_textThickness.Show( KIFONT::FONT::IsStroke( aEvent.GetString() ) );
+    bool stroke = KIFONT::FONT::IsStroke( aEvent.GetString() );
+
+    m_textThickness.Show( stroke );
+    m_autoTextThickness->Show( stroke );
+}
+
+
+void DIALOG_DIMENSION_PROPERTIES::onTextSize( wxCommandEvent& aEvent )
+{
+    if( m_autoTextThickness->IsChecked() )
+        m_textThickness.SetValue( GetPenSizeForNormal( m_textWidth.GetValue() ) );
+
+    aEvent.Skip();
+}
+
+
+void DIALOG_DIMENSION_PROPERTIES::onAutoTextThickness( wxCommandEvent& aEvent )
+{
+    if( aEvent.IsChecked() )
+    {
+        m_textThickness.SetValue( GetPenSizeForNormal( m_textWidth.GetValue() ) );
+        m_textThickness.Enable( false );
+    }
+    else
+    {
+        m_textThickness.Enable( true );
+    }
 }
 
 
@@ -576,7 +594,7 @@ void DIALOG_DIMENSION_PROPERTIES::updateDimensionFromDialog( PCB_DIMENSION_BASE*
 
     aTarget->SetPrefix( board->ConvertCrossReferencesToKIIDs( m_txtPrefix->GetValue() ) );
     aTarget->SetSuffix( board->ConvertCrossReferencesToKIIDs( m_txtSuffix->GetValue() ) );
-    aTarget->SetLayer( static_cast<PCB_LAYER_ID>( m_cbLayerActual->GetLayerSelection() ) );
+    aTarget->SetLayer( m_cbLayerActual->GetLayerIDSelection() );
 
     switch ( m_cbArrowDirection->GetSelection() ) {
         case 0: aTarget->SetArrowDirection( DIM_ARROW_DIRECTION::INWARD );  break;
@@ -609,7 +627,11 @@ void DIALOG_DIMENSION_PROPERTIES::updateDimensionFromDialog( PCB_DIMENSION_BASE*
     aTarget->SetTextAngle( m_orientation.GetAngleValue().Normalize() );
     aTarget->SetTextWidth( m_textWidth.GetValue() );
     aTarget->SetTextHeight( m_textHeight.GetValue() );
-    aTarget->SetTextThickness( m_textThickness.GetValue() );
+
+    if( m_autoTextThickness->IsChecked() )
+        aTarget->SetAutoThickness( true );
+    else
+        aTarget->SetTextThickness( m_textThickness.GetValue() );
 
     if( m_fontCtrl->HaveFontSelection() )
         aTarget->SetFont( m_fontCtrl->GetFontSelection( m_bold->IsChecked(), m_italic->IsChecked() ) );

@@ -540,6 +540,16 @@ public:
     }
 
 
+    /// Every member of the row's group, including those a collapsed real parent row hides
+    const std::vector<ITEM_TYPE>& GetRowGroupItems( int aRow ) const
+    {
+        static const std::vector<ITEM_TYPE> empty;
+
+        wxCHECK( aRow >= 0 && aRow < (int) m_rows.size(), empty );
+        return m_rows[aRow].m_items;
+    }
+
+
     /**
      * Go through and revert all the fields in the row to their live values from the item (symbol/footprint/etc).
      *
@@ -708,6 +718,7 @@ public:
                     else if( ColIsComputed( aCol ) )
                     {
                         itemFieldValue = getFieldResolvedLiveValue( item, m_cols[aCol].m_fieldName );
+                        FinalizeTextVarExpansion( itemFieldValue, FOR_GUI );
                     }
                     // We have a field that contains both non-variable text and a variable
                     else if( IsGeneratedValue( itemFieldValue ) )
@@ -715,6 +726,7 @@ public:
                         // Resolve variables in the un-applied value using the parent symbol and instance
                         // data.
                         itemFieldValue = resolveTextVars( item, itemFieldValue );
+                        FinalizeTextVarExpansion( itemFieldValue, FOR_GUI );
                     }
                 }
 
@@ -773,7 +785,12 @@ public:
             // C1-15, C17 kind of formatting
             if( ColIsReference( aCol ) )
             {
-                fieldValue = UTIL::FormatRefDesRanges( itemIdentifiers, refDelimiter, refRangeDelimiter );
+                std::vector<std::pair<wxString, wxString>> bases;
+
+                for( const ITEM_TYPE& item : items )
+                    bases.emplace_back( getItemIdentifier( item ), getItemRefSuffix( item ) );
+
+                fieldValue = UTIL::FormatRefDesRanges( bases, refDelimiter, refRangeDelimiter );
             }
             else
             {
@@ -854,7 +871,7 @@ protected:
                 continue;
 
             wxString value;
-            getStoredFieldValue( aItem, col.m_fieldName, value );
+            getEffectiveFieldValue( aItem, col.m_fieldName, value );
 
             // We want to match on things like DNP and Excluded from BOM when the
             // checkbox is checked
@@ -963,7 +980,10 @@ protected:
     // Used for sorting items that are grouped within a single row by their item identifiers.
     virtual bool cmpRowItems( const ITEM_TYPE& lhItem, const ITEM_TYPE& rhItem )
     {
-        return StrNumCmp( getItemIdentifier( lhItem ), getItemIdentifier( rhItem ), true ) < 0;
+        int cmp = StrNumCmp( getItemIdentifier( lhItem ), getItemIdentifier( rhItem ), CMP_T::IGNORE_CASE );
+
+        // Duplicate removal only merges neighbours, so each channel's units must sort together
+        return cmp != 0 ? cmp < 0 : getItemRefSuffix( lhItem ) < getItemRefSuffix( rhItem );
     }
 
     virtual bool unitMatch( const ITEM_TYPE& lhItem, const ITEM_TYPE& rhItem ) = 0;
@@ -997,8 +1017,8 @@ protected:
 
             wxString lh;
             wxString rh;
-            getStoredFieldValue( lhItem, fieldName, lh );
-            getStoredFieldValue( rhItem, fieldName, rh );
+            getEffectiveFieldValue( lhItem, fieldName, lh );
+            getEffectiveFieldValue( rhItem, fieldName, rh );
 
             // Normalize attributes so absent and explicitly false values group together, while
             // still honoring edits in the data store and effective values inherited from sheets.
@@ -1417,6 +1437,9 @@ protected:
 public:
     virtual KIID_PATH getDataStoreKey( const ITEM_TYPE& aItem ) const = 0;
     virtual wxString  getItemIdentifier( const ITEM_TYPE& aItem ) const = 0;
+
+    /// Return the sheet suffix shown after the item's identifier, which is a base reference.
+    virtual wxString getItemRefSuffix( const ITEM_TYPE& aItem ) const { return wxEmptyString; }
 
     /**
      * Explicitly bypasses the data store's field values and retries them from

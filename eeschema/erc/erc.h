@@ -27,6 +27,9 @@
 #include <sch_screen.h>
 #include <sch_reference_list.h>
 #include <connection_graph.h>
+#include <widgets/mdw_member_index.h>
+#include <functional>
+#include <optional>
 #include <vector>
 #include <map>
 
@@ -38,6 +41,7 @@ class PROGRESS_REPORTER;
 struct KIFACE;
 class PROJECT;
 class SCH_RULE_AREA;
+class SCH_SYMBOL;
 
 
 extern const wxString CommentERC_H[];
@@ -100,6 +104,11 @@ public:
      * Check for labels with empty or whitespace-only names.
      */
     int TestEmptyLabelNames();
+
+    /**
+     * Check for power symbols whose value resolves to nothing, leaving their net unnamed.
+     */
+    int TestEmptyPowerValues();
 
     /**
      * Test if all units of each multiunit symbol have the same footprint assigned.
@@ -220,6 +229,34 @@ public:
      */
     int TestVariantSymbols();
 
+    /**
+     * Test the annotation of every symbol: unannotated, duplicate and mismatched units.
+     */
+    int TestAnnotation();
+
+    /**
+     * Test that the instances of each reused sheet compose distinct reference suffixes.
+     */
+    int TestDuplicateSheetSuffixes();
+
+    /**
+     * Report symbols whose saved reference lacked the reference suffix of their sheet instance.
+     */
+    int TestRefSuffixMismatch();
+
+    /// What the member index holds of the symbol library a nickname names
+    using LIBRARY_LISTING = std::function<MDW_LIBRARY_LISTING( const wxString& aNickname )>;
+
+    /// Replace how TestLibPartNotReleased reads the team libraries, which is from the member index by default
+    void SetLibraryListing( LIBRARY_LISTING aListing ) { m_listing = std::move( aListing ); }
+
+    /**
+     * Report symbols placed from a team library part that never was released, differs from every release, sits in
+     * a state designs may not use or not for new designs, is not published or was never checked in, once per
+     * reference. A library whose listing has not arrived is reported once, since none of its parts can be checked.
+     */
+    int TestLibPartNotReleased();
+
     void RunTests( DS_PROXY_VIEW_ITEM* aDrawingSheet, SCH_EDIT_FRAME* aEditFrame,
                    KIFACE* aCvPcb, PROJECT* aProject, PROGRESS_REPORTER* aProgressReporter );
 
@@ -233,6 +270,7 @@ private:
     SCH_MULTI_UNIT_REFERENCE_MAP m_refMap;
     const NET_MAP&               m_nets;
     bool                         m_showAllErrors;
+    LIBRARY_LISTING              m_listing;
 };
 
 

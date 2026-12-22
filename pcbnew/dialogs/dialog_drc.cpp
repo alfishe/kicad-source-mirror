@@ -19,15 +19,25 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "dialog_drc.h"
+
+#include <wx/app.h>
+#include <wx/filedlg.h>
+#include <wx/msgdlg.h>
+#include <wx/statusbr.h>
+#include <wx/wupdlock.h>
+
+#include <bitmaps.h>
 #include <confirm.h>
 #include <core/throttle.h>
-#include <dialog_drc.h>
 #include <board_design_settings.h>
 #include <kiface_base.h>
 #include <macros.h>
 #include <pad.h>
+#include <drc/drc_engine.h>
 #include <drc/drc_item.h>
 #include <drc/drc_report.h>
+#include <drc/drc_rule.h>
 #include <connectivity/connectivity_data.h>
 #include <connectivity/connectivity_algo.h>
 #include <drawing_sheet/ds_proxy_view_item.h>
@@ -38,11 +48,6 @@
 #include <pcb_marker.h>
 #include <pcb_track.h>
 #include <pgm_base.h>
-#include <wx/app.h>
-#include <wx/filedlg.h>
-#include <wx/msgdlg.h>
-#include <wx/statusbr.h>
-#include <wx/wupdlock.h>
 #include <widgets/appearance_controls.h>
 #include <widgets/ui_common.h>
 #include <widgets/std_bitmap_button.h>
@@ -67,6 +72,18 @@ static bool    g_lastDRCRun = false;
 static bool    g_lastFootprintTestsRun = false;
 
 static std::vector<std::pair<wxString, int>> g_lastIgnored;
+
+
+static PCB_MARKER* findMarker( BOARD* aBoard, const std::shared_ptr<RC_ITEM>& aItem )
+{
+    for( PCB_MARKER* marker : aBoard->Markers() )
+    {
+        if( marker->GetRCItem() == aItem )
+            return marker;
+    }
+
+    return nullptr;
+}
 
 
 DIALOG_DRC::DIALOG_DRC( PCB_EDIT_FRAME* aEditorFrame, wxWindow* aParent ) :
@@ -438,6 +455,20 @@ void DIALOG_DRC::OnCharHook( wxKeyEvent& aEvt )
         }
     }
 
+    int  key = aEvt.GetKeyCode();
+    bool space = key == WXK_SPACE || key == WXK_NUMPAD_SPACE;
+    bool enter = key == WXK_RETURN || key == WXK_NUMPAD_ENTER;
+    bool cancelFocused = FindFocus() == m_sdbSizerCancel;
+    bool cancelDefault = GetDefaultItem() == m_sdbSizerCancel;
+
+    // GTK clicks a key-activated button from a timer that can fire after Cancel becomes Close
+    if( m_running && aEvt.GetModifiers() == wxMOD_NONE
+            && ( ( space && cancelFocused ) || ( enter && ( cancelFocused || cancelDefault ) ) ) )
+    {
+        m_cancelled = true;
+        return;
+    }
+
     DIALOG_SHIM::OnCharHook( aEvt );
 }
 
@@ -493,12 +524,18 @@ void DIALOG_DRC::OnRunDRCClick( wxCommandEvent& aEvent )
 
     for( std::reference_wrapper<RC_ITEM>& item : violations )
     {
-        if( bds().GetSeverity( item.get().GetErrorCode() ) == RPT_SEVERITY_IGNORE )
+        const int code = item.get().GetErrorCode();
+
+        // Group headings carry code 0 and have no severity of their own.
+        if( code <= 0 )
+            continue;
+
+        if( bds().GetSeverity( code ) == RPT_SEVERITY_IGNORE )
         {
             wxListItem listItem;
             listItem.SetId( m_ignoredList->GetItemCount() );
             listItem.SetText( wxT( " • " ) + item.get().GetErrorText( true ) );
-            listItem.SetData( item.get().GetErrorCode() );
+            listItem.SetData( code );
 
             m_ignoredList->InsertItem( listItem );
         }
@@ -541,8 +578,18 @@ void DIALOG_DRC::OnRunDRCClick( wxCommandEvent& aEvent )
                 if( totalSeconds >= 60 )
                     return wxString::Format( _( "%1$d min %2$d s" ), totalSeconds / 60, totalSeconds % 60 );
 
-                return wxString::Format( _( "%.2f s" ), elapsedMs / 1000.0 );
+                return wxString::Format( wxS( "%.2f s" ), elapsedMs / 1000.0 );
             };
+
+    // Consume a Cancel queued during the run before the button becomes Close
+    // The run already finished, so keep it uncancelled
+    bool cancelled = m_cancelled;
+    Pgm().App().SafeYieldFor( this, wxEVT_CATEGORY_NATIVE_EVENTS );
+    m_cancelled = cancelled;
+
+    // Disabling ends a press the drain began, so its release cannot click Close
+    bool cancelHadFocus = FindFocus() == m_sdbSizerCancel;
+    m_sdbSizerCancel->Disable();
 
     if( m_cancelled )
     {
@@ -564,6 +611,12 @@ void DIALOG_DRC::OnRunDRCClick( wxCommandEvent& aEvent )
 
     m_running = false;
     m_sdbSizerCancel->SetLabel( _( "Close" ) );
+    m_sdbSizerCancel->Enable();
+
+    // GTK drops focus from a disabled button, and Escape needs it back
+    if( cancelHadFocus )
+        m_sdbSizerCancel->SetFocus();
+
     m_sdbSizerOK->Enable( true );
     m_DeleteCurrentMarkerButton->Enable( true );
     m_DeleteAllMarkersButton->Enable( true );
@@ -626,16 +679,7 @@ void DIALOG_DRC::OnDRCItemSelected( wxDataViewEvent& aEvent )
     // can dangle once the owning marker is deleted (board edited, DRC re-run, undo) while this
     // modeless dialog stays open.  Recover the still-live marker by matching the shared RC_ITEM
     // against the board's current markers instead of trusting the raw back-pointer.
-    PCB_MARKER* parentMarker = nullptr;
-
-    for( PCB_MARKER* marker : board->Markers() )
-    {
-        if( marker->GetRCItem() == rc_item )
-        {
-            parentMarker = marker;
-            break;
-        }
-    }
+    PCB_MARKER* parentMarker = findMarker( board, rc_item );
 
     if( rc_item->GetErrorCode() == DRCE_UNRESOLVED_VARIABLE && parentMarker
             && parentMarker->GetMarkerType() == MARKER_BASE::MARKER_DRAWING_SHEET )
@@ -655,10 +699,10 @@ void DIALOG_DRC::OnDRCItemSelected( wxDataViewEvent& aEvent )
         return;
     }
 
-    PCB_LAYER_ID principalLayer;
+    PCB_LAYER_ID principalLayer = UNDEFINED_LAYER;
     LSET         violationLayers;
-    BOARD_ITEM*  a = board->ResolveItem( rc_item->GetMainItemID(), true );
-    BOARD_ITEM*  b = board->ResolveItem( rc_item->GetAuxItemID(), true );
+    const BOARD_ITEM*  a = board->ResolveItem( rc_item->GetMainItemID(), true );
+    const BOARD_ITEM*  b = board->ResolveItem( rc_item->GetAuxItemID(), true );
 
     auto focus = [&]( BOARD_ITEM* aItem )
     {
@@ -797,8 +841,12 @@ void DIALOG_DRC::OnDRCItemRClick( wxDataViewEvent& aEvent )
     std::shared_ptr<RC_ITEM>           rcItem = node->m_RcItem;
     DRC_ITEM*                          drcItem = static_cast<DRC_ITEM*>( rcItem.get() );
     std::shared_ptr<CONNECTIVITY_DATA> conn = m_currentBoard->GetConnectivity();
+    PCB_MARKER*                        currentMarker = findMarker( m_currentBoard, rcItem );
     wxString                           listName;
     wxMenu                             menu;
+
+    if( !currentMarker )
+        return;
 
     switch( bds().m_DRCSeverities[ rcItem->GetErrorCode() ] )
     {
@@ -823,7 +871,7 @@ void DIALOG_DRC::OnDRCItemRClick( wxDataViewEvent& aEvent )
         ID_EDIT_SEVERITIES
     };
 
-    if( rcItem->GetParent()->IsExcluded() )
+    if( currentMarker->IsExcluded() )
     {
         menu.Append( ID_REMOVE_EXCLUSION,
                      _( "Remove exclusion for this violation" ),
@@ -903,14 +951,27 @@ void DIALOG_DRC::OnDRCItemRClick( wxDataViewEvent& aEvent )
     bool modified = false;
     int  command = GetPopupMenuSelectionFromUser( menu );
 
+    // A popup runs a nested event loop, so the marker may have been removed while it was open.
+    currentMarker = findMarker( m_currentBoard, rcItem );
+    node = RC_TREE_MODEL::ToNode( aEvent.GetItem() );
+
+    if( !currentMarker || !node )
+        return;
+
     switch( command )
     {
     case ID_EDIT_EXCLUSION_COMMENT:
-        if( PCB_MARKER* marker = dynamic_cast<PCB_MARKER*>( node->m_RcItem->GetParent() ) )
+        if( PCB_MARKER* marker = currentMarker )
         {
             WX_TEXT_ENTRY_DIALOG dlg( this, wxEmptyString, _( "Exclusion Comment" ), marker->GetComment(), true );
 
             if( dlg.ShowModal() == wxID_CANCEL )
+                break;
+
+            marker = findMarker( m_currentBoard, rcItem );
+            node = RC_TREE_MODEL::ToNode( aEvent.GetItem() );
+
+            if( !marker || !node )
                 break;
 
             marker->SetExcluded( true, dlg.GetValue() );
@@ -928,7 +989,7 @@ void DIALOG_DRC::OnDRCItemRClick( wxDataViewEvent& aEvent )
         break;
 
     case ID_REMOVE_EXCLUSION:
-        if( PCB_MARKER* marker = dynamic_cast<PCB_MARKER*>( rcItem->GetParent() ) )
+        if( PCB_MARKER* marker = currentMarker )
         {
             marker->SetExcluded( false );
             bds().m_DrcExclusions.erase( DRC_EXCLUSION::FromMarker( *marker ) );
@@ -952,7 +1013,7 @@ void DIALOG_DRC::OnDRCItemRClick( wxDataViewEvent& aEvent )
 
     case ID_ADD_EXCLUSION:
     case ID_ADD_EXCLUSION_WITH_COMMENT:
-        if( PCB_MARKER* marker = dynamic_cast<PCB_MARKER*>( rcItem->GetParent() ) )
+        if( PCB_MARKER* marker = currentMarker )
         {
             wxString comment;
 
@@ -961,6 +1022,12 @@ void DIALOG_DRC::OnDRCItemRClick( wxDataViewEvent& aEvent )
                 WX_TEXT_ENTRY_DIALOG dlg( this, wxEmptyString, _( "Exclusion Comment" ), wxEmptyString, true );
 
                 if( dlg.ShowModal() == wxID_CANCEL )
+                    break;
+
+                marker = findMarker( m_currentBoard, rcItem );
+                node = RC_TREE_MODEL::ToNode( aEvent.GetItem() );
+
+                if( !marker || !node )
                     break;
 
                 comment = dlg.GetValue();
@@ -1028,11 +1095,11 @@ void DIALOG_DRC::OnDRCItemRClick( wxDataViewEvent& aEvent )
         break;
 
     case ID_INSPECT_VIOLATION:
-        inspectionTool->InspectDRCError( node->m_RcItem );
+        inspectionTool->InspectDRCError( rcItem );
         break;
 
     case ID_FIX_VIOLATION:
-        drcTool->FixDRCError( node->m_RcItem );
+        drcTool->FixDRCError( rcItem );
         break;
 
     case ID_SET_SEVERITY_TO_ERROR:
@@ -1184,6 +1251,9 @@ void DIALOG_DRC::OnSaveReport( wxCommandEvent& aEvent )
     if( fn.GetExt().IsEmpty() )
         fn.SetExt( FILEEXT::ReportFileExtension );
 
+    if( !ConfirmAddedExtensionOverwrite( this, dlg.GetPath(), fn.GetFullPath() ) )
+        return;
+
     if( !fn.IsAbsolute() )
     {
         wxString prj_path = Prj().GetProjectPath();
@@ -1312,7 +1382,7 @@ void DIALOG_DRC::ExcludeMarker()
 
     if( node && node->m_RcItem )
     {
-        PCB_MARKER* marker = dynamic_cast<PCB_MARKER*>( node->m_RcItem->GetParent() );
+        PCB_MARKER* marker = findMarker( m_currentBoard, node->m_RcItem );
 
         if( marker && marker->GetSeverity() != RPT_SEVERITY_EXCLUSION )
         {

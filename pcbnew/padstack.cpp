@@ -26,6 +26,8 @@
 #include <api/api_utils.h>
 #include <api/api_pcb_utils.h>
 #include <api/board/board_types.pb.h>
+#include <board_design_settings.h>
+#include <board_stackup_manager/board_stackup.h>
 #include <layer_range.h>
 #include <macros.h>
 #include <magic_enum.hpp>
@@ -138,8 +140,15 @@ bool PADSTACK::operator==( const PADSTACK& aOther ) const
     if( m_layerSet != aOther.m_layerSet )
         return false;
 
-    if(  CustomName() != aOther.CustomName() )
+    if( m_customName && aOther.m_customName )
+    {
+        if( *m_customName != *aOther.m_customName )
+            return false;
+    }
+    else if( (bool) m_customName != (bool) aOther.m_customName )
+    {
         return false;
+    }
 
     if(  m_orientation != aOther.m_orientation )
         return false;
@@ -170,6 +179,22 @@ bool PADSTACK::operator==( const PADSTACK& aOther ) const
 
     if( m_backPostMachining != aOther.m_backPostMachining )
         return false;
+
+    // A custom padstack stores some layers and reads the rest through, so compare what every copper
+    // layer resolves to; walking only one side's stored layers makes equality one-sided
+    if( m_mode == MODE::CUSTOM )
+    {
+        if( m_copperProps.empty() || aOther.m_copperProps.empty() )
+            return m_copperProps.empty() == aOther.m_copperProps.empty();
+
+        for( PCB_LAYER_ID layer : LSET::AllCuMask().Seq() )
+        {
+            if( CopperLayer( layer ) != aOther.CopperLayer( layer ) )
+                return false;
+        }
+
+        return true;
+    }
 
     bool copperMatches = true;
 
@@ -224,11 +249,13 @@ bool PADSTACK::unpackCopperLayer( const kiapi::board::types::PadStackLayer& aPro
 
     for( const BoardGraphicShape& shapeProto : aProto.custom_shapes() )
     {
-        a.PackFrom( shapeProto );
-        std::unique_ptr<PCB_SHAPE> shape = std::make_unique<PCB_SHAPE>( m_parent );
+        if( a.PackFrom( shapeProto ) )
+        {
+            std::unique_ptr<PCB_SHAPE> shape = std::make_unique<PCB_SHAPE>( m_parent );
 
-        if( shape->Deserialize( a ) )
-            AddPrimitive( shape.release(), layer );
+            if( shape->Deserialize( a ) )
+                AddPrimitive( shape.release(), layer );
+        }
     }
 
     return true;
@@ -262,9 +289,9 @@ bool PADSTACK::Deserialize( const kiapi::board::types::PadStack& padstack )
         default: aDest.mode = std::nullopt; break;
         }
 
-        aDest.size = aProto.size();
-        aDest.depth = aProto.depth();
-        aDest.angle = aProto.angle();
+        aDest.size = kiapi::common::UnpackDistance( aProto.size() );
+        aDest.depth = kiapi::common::UnpackDistance( aProto.depth() );
+        aDest.angle = EDA_ANGLE( aProto.angle().value_degrees(), DEGREES_T ).AsTenthsOfADegree();
     };
 
 
@@ -546,22 +573,26 @@ BACKDRILL_MODE PADSTACK::GetBackdrillMode() const
 
 void PADSTACK::SetBackdrillMode( BACKDRILL_MODE aMode )
 {
-    auto apply = [this]( bool aTop, bool aWant )
-    {
-        if( aWant )
-        {
-            DRILL_PROPS& drill = backdrillWriteSlot( aTop );
-            drill.start = aTop ? F_Cu : B_Cu;
-            drill.shape = PAD_DRILL_SHAPE::CIRCLE;
+    auto apply =
+            [this]( bool aTop, bool aWant )
+            {
+                if( aWant )
+                {
+                    DRILL_PROPS& drill = backdrillWriteSlot( aTop );
+                    drill.start = aTop ? F_Cu : B_Cu;
+                    drill.shape = PAD_DRILL_SHAPE::CIRCLE;
 
-            if( drill.size.x <= 0 )
-                drill.size = m_drill.size * 1.1; // Backdrill slightly larger than main drill
-        }
-        else
-        {
-            clearBackdrillSide( aTop );
-        }
-    };
+                    if( drill.end == UNDEFINED_LAYER )
+                        drill.end = drill.start;             // Must-cut a single copper layer
+
+                    if( drill.size.x <= 0 )
+                        drill.size = m_drill.size * 1.1;     // Backdrill slightly larger than main drill
+                }
+                else
+                {
+                    clearBackdrillSide( aTop );
+                }
+            };
 
     apply( true, aMode == BACKDRILL_MODE::BACKDRILL_TOP || aMode == BACKDRILL_MODE::BACKDRILL_BOTH );
     apply( false, aMode == BACKDRILL_MODE::BACKDRILL_BOTTOM || aMode == BACKDRILL_MODE::BACKDRILL_BOTH );
@@ -681,9 +712,9 @@ void PADSTACK::Serialize( kiapi::board::types::PadStack& padstack ) const
             }
         }
 
-        aProto->set_size( aProps.size );
-        aProto->set_depth( aProps.depth );
-        aProto->set_angle( aProps.angle );
+        kiapi::common::PackDistance( *aProto->mutable_size(), aProps.size );
+        kiapi::common::PackDistance( *aProto->mutable_depth(), aProps.depth );
+        aProto->mutable_angle()->set_value_degrees( EDA_ANGLE( aProps.angle / 10.0, DEGREES_T ).AsDegrees() );
     };
 
     if( m_frontPostMachining.mode.has_value() || m_frontPostMachining.size > 0 )
@@ -725,7 +756,9 @@ void PADSTACK::Serialize( kiapi::board::types::PadStack& padstack ) const
                 {
                     google::protobuf::Any a;
                     shape->Serialize( a );
-                    a.UnpackTo( layer->add_custom_shapes() );
+
+                    if( !a.UnpackTo( layer->add_custom_shapes() ) )
+                        wxFAIL_MSG( wxT( "Failed to unpack PADSTACK from internal serialization" ) );
                 }
             } );
 
@@ -847,7 +880,9 @@ void PADSTACK::Serialize( google::protobuf::Any& aContainer ) const
 {
     kiapi::board::types::PadStack padstack;
     Serialize( padstack );
-    aContainer.PackFrom( padstack );
+
+    if( !aContainer.PackFrom( padstack ) )
+        wxFAIL_MSG( wxT( "Failed to pack PADSTACK" ) );
 }
 
 
@@ -1187,17 +1222,42 @@ PADSTACK::COPPER_LAYER_PROPS& PADSTACK::CopperLayer( PCB_LAYER_ID aLayer )
     if( m_mode == MODE::NORMAL )
         return m_copperProps[ALL_LAYERS];
 
+    PCB_LAYER_ID key = aLayer;
+
     if( m_mode == MODE::FRONT_INNER_BACK )
     {
         if( IsFrontLayer( aLayer ) )
-            return m_copperProps[F_Cu];
+            key = F_Cu;
         else if( IsBackLayer( aLayer ) )
-            return m_copperProps[B_Cu];
+            key = B_Cu;
         else
-            return m_copperProps[INNER_LAYERS];
+            key = INNER_LAYERS;
     }
 
-    return m_copperProps[aLayer];
+    // A write for an undefined non-copper layer must land where the readers look. Copper layers
+    // keep their own entry, which per-layer padstacks rely on.
+    if( m_mode == MODE::CUSTOM && IsNonCopperLayer( aLayer ) )
+        return const_cast<COPPER_LAYER_PROPS&>( std::as_const( *this ).CopperLayer( aLayer ) );
+
+    // A layer without an entry reads through to another one, so a new entry starts from what was read
+    const bool readsThrough = m_copperProps.contains( ALL_LAYERS )
+                              || ( m_mode == MODE::CUSTOM && !m_copperProps.empty() );
+
+    if( !m_copperProps.contains( key ) && readsThrough )
+    {
+        COPPER_LAYER_PROPS inherited = std::as_const( *this ).CopperLayer( aLayer );
+
+        // the new layer owns its primitives, as flipping or editing one layer must not change the other
+        for( std::shared_ptr<PCB_SHAPE>& shape : inherited.custom_shapes )
+        {
+            shape.reset( static_cast<PCB_SHAPE*>( shape->Clone() ) );
+            shape->SetParent( m_parent );
+        }
+
+        return m_copperProps.emplace( key, std::move( inherited ) ).first->second;
+    }
+
+    return m_copperProps[key];
 }
 
 
@@ -1331,6 +1391,80 @@ LSET PADSTACK::RelevantShapeLayers( const PADSTACK& aOther ) const
 }
 
 
+// Only an oblong drill's narrow axis is cleared all the way round the hole
+static int effectiveDrillDiameter( const VECTOR2I& aSize )
+{
+    return aSize.y > 0 ? std::min( aSize.x, aSize.y ) : aSize.x;
+}
+
+
+static int surfaceKnockout( const BOARD_STACKUP& aStackup, const PADSTACK::POST_MACHINING_PROPS& aProps,
+                            PCB_LAYER_ID aSurface, PCB_LAYER_ID aLayer )
+{
+    if( !aProps.mode.has_value()
+            || *aProps.mode == PAD_DRILL_POST_MACHINING_MODE::NOT_POST_MACHINED
+            || *aProps.mode == PAD_DRILL_POST_MACHINING_MODE::UNKNOWN
+            || aProps.size <= 0 )
+    {
+        return 0;
+    }
+
+    bool   tapered = *aProps.mode == PAD_DRILL_POST_MACHINING_MODE::COUNTERSINK && aProps.angle > 0;
+    double tanHalfAngle = tapered ? tan( ( aProps.angle / 10.0 ) * M_PI / 360.0 ) : 0.0;
+    int    depth = aProps.depth;
+
+    // A countersink given no depth bottoms out where its taper closes on the drill
+    if( depth <= 0 && tapered )
+        depth = static_cast<int>( ( aProps.size / 2.0 ) / tanHalfAngle );
+
+    if( depth <= 0 )
+        return 0;
+
+    int layerDist = aStackup.GetLayerDistance( aSurface, aLayer );
+
+    if( layerDist >= depth )
+        return 0;
+
+    return std::max( 0, aProps.size - static_cast<int>( 2.0 * layerDist * tanHalfAngle ) );
+}
+
+
+int PADSTACK::PostMachiningKnockout( const BOARD_STACKUP& aStackup, PCB_LAYER_ID aLayer ) const
+{
+    return std::max( surfaceKnockout( aStackup, m_frontPostMachining, F_Cu, aLayer ),
+                     surfaceKnockout( aStackup, m_backPostMachining, B_Cu, aLayer ) );
+}
+
+
+int PADSTACK::MachiningKnockout( const BOARD& aBoard, PCB_LAYER_ID aLayer ) const
+{
+    if( m_secondaryDrill.size.x <= 0 && m_tertiaryDrill.size.x <= 0
+            && !m_frontPostMachining.mode.has_value() && !m_backPostMachining.mode.has_value() )
+    {
+        return 0;
+    }
+
+    int knockout = PostMachiningKnockout( aBoard.GetDesignSettings().GetStackupDescriptor(), aLayer );
+
+    for( const DRILL_PROPS* drill : { &m_secondaryDrill, &m_tertiaryDrill } )
+    {
+        if( drill->size.x <= 0 || drill->start == UNDEFINED_LAYER || drill->end == UNDEFINED_LAYER )
+            continue;
+
+        // An off-stack endpoint would widen the span onto layers the drill never reaches
+        if( !aBoard.IsLayerEnabled( drill->start ) || !aBoard.IsLayerEnabled( drill->end ) )
+            continue;
+
+        // Contains honours copper Z-order; comparing raw PCB_LAYER_ID values instead puts B_Cu
+        // above the inner layers and mis-spans any bottom-anchored backdrill
+        if( LAYER_RANGE::Contains( drill->start, drill->end, aLayer ) )
+            knockout = std::max( knockout, effectiveDrillDiameter( drill->size ) );
+    }
+
+    return knockout;
+}
+
+
 int PADSTACK::GetMaxHoleSize() const
 {
     int maxHoleSize = Drill().size.x;
@@ -1418,7 +1552,13 @@ int PADSTACK::Compare( const PADSTACK* aLeft, const PADSTACK* aRight )
     TEST( (int) aLeft->m_mode, (int) aRight->m_mode );
 
     if( aLeft->m_layerSet != aRight->m_layerSet )
-        return aLeft->m_layerSet.Seq() < aRight->m_layerSet.Seq();
+    {
+        const LSEQ leftSeq = aLeft->m_layerSet.Seq();
+        const LSEQ rightSeq = aRight->m_layerSet.Seq();
+
+        if( leftSeq != rightSeq )
+            return leftSeq < rightSeq ? -1 : 1;
+    }
 
     if( ( diff = wxString( aLeft->CustomName() ).Cmp( aRight->CustomName() ) ) != 0 )
         return diff;
@@ -1449,6 +1589,21 @@ int PADSTACK::Compare( const PADSTACK* aLeft, const PADSTACK* aRight )
 
     if( ( diff = aLeft->m_backPostMachining.Compare( aRight->m_backPostMachining ) ) != 0 )
         return diff;
+
+    // Custom padstacks store some layers and read the rest through, so walk every copper layer
+    if( aLeft->m_mode == MODE::CUSTOM )
+    {
+        if( aLeft->m_copperProps.empty() || aRight->m_copperProps.empty() )
+            return (int) aRight->m_copperProps.empty() - (int) aLeft->m_copperProps.empty();
+
+        for( PCB_LAYER_ID layer : LSET::AllCuMask().Seq() )
+        {
+            if( ( diff = aLeft->CopperLayer( layer ).Compare( aRight->CopperLayer( layer ) ) ) != 0 )
+                return diff;
+        }
+
+        return 0;
+    }
 
     aLeft->ForEachUniqueLayer(
             [&]( PCB_LAYER_ID aLayer )
@@ -1527,14 +1682,19 @@ double PADSTACK::Similarity( const PADSTACK& aOther ) const
 
 void PADSTACK::FlipLayers( BOARD* aBoard )
 {
+    auto flipLayer = [aBoard]( PCB_LAYER_ID aLayer )
+    {
+        return aBoard ? aBoard->FlipLayer( aLayer ) : ::FlipLayer( aLayer );
+    };
+
     if( m_mode == MODE::FRONT_INNER_BACK )
     {
         std::unordered_map<PCB_LAYER_ID, COPPER_LAYER_PROPS> oldCopperProps = m_copperProps;
         m_copperProps.clear();
 
-        m_copperProps[aBoard->FlipLayer( F_Cu )] = oldCopperProps[F_Cu];
+        m_copperProps[flipLayer( F_Cu )] = oldCopperProps[F_Cu];
         m_copperProps[INNER_LAYERS] = oldCopperProps[INNER_LAYERS];
-        m_copperProps[aBoard->FlipLayer( B_Cu )] = oldCopperProps[B_Cu];
+        m_copperProps[flipLayer( B_Cu )] = oldCopperProps[B_Cu];
     }
     else if( m_mode == MODE::CUSTOM )
     {
@@ -1542,19 +1702,19 @@ void PADSTACK::FlipLayers( BOARD* aBoard )
         m_copperProps.clear();
 
         for( const auto& [layer, props] : oldCopperProps )
-            m_copperProps[aBoard->FlipLayer( layer )] = props;
+            m_copperProps[flipLayer( layer )] = props;
     }
 
     std::swap( m_frontMaskProps, m_backMaskProps );
 
-    m_drill.start = aBoard->FlipLayer( m_drill.start );
-    m_drill.end = aBoard->FlipLayer( m_drill.end );
+    m_drill.start = flipLayer( m_drill.start );
+    m_drill.end = flipLayer( m_drill.end );
 
-    m_secondaryDrill.start = aBoard->FlipLayer( m_secondaryDrill.start );
-    m_secondaryDrill.end = aBoard->FlipLayer( m_secondaryDrill.end );
+    m_secondaryDrill.start = flipLayer( m_secondaryDrill.start );
+    m_secondaryDrill.end = flipLayer( m_secondaryDrill.end );
 
-    m_tertiaryDrill.start = aBoard->FlipLayer( m_tertiaryDrill.start );
-    m_tertiaryDrill.end = aBoard->FlipLayer( m_tertiaryDrill.end );
+    m_tertiaryDrill.start = flipLayer( m_tertiaryDrill.start );
+    m_tertiaryDrill.end = flipLayer( m_tertiaryDrill.end );
 
     std::swap( m_frontPostMachining, m_backPostMachining );
 }
@@ -1665,8 +1825,12 @@ bool PADSTACK::COPPER_LAYER_PROPS::operator==( const COPPER_LAYER_PROPS& aOther 
 
     if( custom_shapes.size() != aOther.custom_shapes.size() ) return false;
 
-    // Deep compare of shapes?
-    // For now, just check pointers or size
+    for( size_t ii = 0; ii < custom_shapes.size(); ++ii )
+    {
+        if( !( *custom_shapes[ii] == *aOther.custom_shapes[ii] ) )
+            return false;
+    }
+
     return true;
 }
 

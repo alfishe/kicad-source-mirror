@@ -24,16 +24,19 @@
 #include "pgm_base.h"
 
 
-// These are true singletons so it's OK for them to be globals.
+// Library loading initializes and reads these caches on worker threads. Keep them local to
+// each thread so initialization and language changes cannot invalidate another thread's data.
 
-static std::vector<BITMAPS> g_typeIcons;
-static wxArrayString        g_typeNames;
+static thread_local std::vector<BITMAPS> g_typeIcons;
+static thread_local wxArrayString        g_typeNames;
 
-static std::vector<BITMAPS> g_shapeIcons;
-static wxArrayString        g_shapeNames;
+static thread_local std::vector<BITMAPS> g_shapeIcons;
+static thread_local wxArrayString        g_shapeNames;
 
-static std::vector<BITMAPS> g_orientationIcons;
-static wxArrayString        g_orientationNames;
+static thread_local std::vector<BITMAPS> g_orientationIcons;
+static thread_local wxArrayString        g_orientationNames;
+
+static wxArrayString        g_numberDisplayNames;
 
 
 struct pinTypeStruct
@@ -48,12 +51,12 @@ struct pinShapeStruct
     BITMAPS  bitmap;
 };
 
-static std::map<ELECTRICAL_PINTYPE, struct pinTypeStruct>  g_pinElectricalTypes;
-static std::map<GRAPHIC_PINSHAPE,   struct pinShapeStruct> g_pinShapes;
-static std::map<PIN_ORIENTATION,    struct pinShapeStruct> g_pinOrientations;
+static thread_local std::map<ELECTRICAL_PINTYPE, struct pinTypeStruct> g_pinElectricalTypes;
+static thread_local std::map<GRAPHIC_PINSHAPE, struct pinShapeStruct>  g_pinShapes;
+static thread_local std::map<PIN_ORIENTATION, struct pinShapeStruct>   g_pinOrientations;
 
 
-static int g_language = wxLANGUAGE_UNKNOWN;
+static thread_local int g_language = wxLANGUAGE_UNKNOWN;
 
 
 PIN_ORIENTATION PinOrientationCode( size_t index )
@@ -113,7 +116,20 @@ void InitTables()
         { PIN_ORIENTATION::PIN_DOWN,  { _( "Down" ),        BITMAPS::pinorient_down } },
         { PIN_ORIENTATION::INHERIT,   { _( "Unspecified" ), BITMAPS::pintype_notspecif } },
     };
+
+    // Indexed by PIN_NUMBER_DISPLAY, so the order is the enum's, not alphabetical
+    const wxString numberDisplayNames[] = {
+        _( "All numbers" ),
+        _( "First number only" ),
+        _( "First number and icon" ),
+        _( "First number and count" ),
+        _( "Icon only" ),
+    };
+
+    g_numberDisplayNames = wxArrayString( WXSIZEOF( numberDisplayNames ), numberDisplayNames );
     // clang-format on
+
+    wxASSERT( g_numberDisplayNames.GetCount() == PIN_NUMBER_DISPLAYS_TOTAL );
 
     g_language = Pgm().GetSelectedLanguageIdentifier();
 
@@ -267,6 +283,32 @@ wxString PinOrientationName( PIN_ORIENTATION aOrientation )
                  wxString::Format( "Pin orientation not found for type %d!", (int) aOrientation ) );
 
     return it->second.name;
+}
+
+
+const wxArrayString& PinNumberDisplayNames()
+{
+    if( g_numberDisplayNames.empty() || g_language != Pgm().GetSelectedLanguageIdentifier() )
+        InitTables();
+
+    return g_numberDisplayNames;
+}
+
+
+PIN_NUMBER_DISPLAY PinNumberDisplayCode( size_t index )
+{
+    wxCHECK( index < static_cast<size_t>( PIN_NUMBER_DISPLAYS_TOTAL ), PIN_NUMBER_DISPLAY::ALL );
+
+    return static_cast<PIN_NUMBER_DISPLAY>( index );
+}
+
+
+int PinNumberDisplayIndex( PIN_NUMBER_DISPLAY code )
+{
+    if( code == PIN_NUMBER_DISPLAY::INHERIT )
+        return wxNOT_FOUND;
+
+    return static_cast<int>( code );
 }
 
 

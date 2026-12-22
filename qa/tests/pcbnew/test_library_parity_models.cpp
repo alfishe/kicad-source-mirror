@@ -180,17 +180,15 @@ BOOST_AUTO_TEST_CASE( ParityLeavesTheBoardIndexAlone )
     PAD* pad = new PAD( m_fp );
     pad->SetNumber( wxS( "1" ) );
     m_fp->Add( pad );
-    m_board.CacheItemById( pad );
-
-    const size_t indexed = m_board.GetItemByIdCache().size();
+    m_board.CacheItemById( *pad );
 
     bool differs = true;
     differenceAfter( []( FOOTPRINT& ) {}, &differs );
 
     BOOST_CHECK( !differs );
-    BOOST_CHECK_EQUAL( m_board.GetItemByIdCache().size(), indexed );
-    BOOST_CHECK( m_board.GetItemByIdCache().count( pad->m_Uuid )
-                 && m_board.GetItemByIdCache().at( pad->m_Uuid ) == pad );
+    BOOST_CHECK( m_board.IsItemIndexedById( pad ) );
+    BOOST_CHECK( m_board.IsItemIndexedById( pad->m_Uuid ) );
+    BOOST_CHECK( m_board.FindPadByUuid( pad->m_Uuid ) == pad );
     BOOST_CHECK( pad->IsIndexedInBoard() );
 }
 

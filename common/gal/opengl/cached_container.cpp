@@ -177,7 +177,22 @@ VERTEX* CACHED_CONTAINER::Allocate( unsigned int aSize )
 void CACHED_CONTAINER::Delete( VERTEX_ITEM* aItem )
 {
     assert( aItem != nullptr );
-    assert( isStored( aItem ) || aItem->GetSize() == 0 );
+    assert( isStored( aItem ) || aItem == m_item || aItem->GetSize() == 0 );
+
+    // The item being edited is stored only in FinishItem(), which an exception out of
+    // Allocate() skips, so it gives back the chunk reserved for it here
+    if( aItem == m_item )
+    {
+        if( m_chunkSize > 0 )
+            addFreeChunk( m_chunkOffset, m_chunkSize );
+
+        aItem->setSize( 0 );
+        unstoreItem( aItem );
+        m_item = nullptr;
+        m_chunkSize = 0;
+        m_chunkOffset = 0;
+        return;
+    }
 
     int size = aItem->GetSize();
 
@@ -225,6 +240,15 @@ void CACHED_CONTAINER::Clear()
     // in the container anymore
     forEachStored( []( VERTEX_ITEM* aItem ) { aItem->setSize( 0 ); } );
     unstoreAll();
+
+    // An item left mid-edit by a failed allocation is not among the stored items
+    if( m_item )
+    {
+        m_item->setSize( 0 );
+        m_item = nullptr;
+        m_chunkSize = 0;
+        m_chunkOffset = 0;
+    }
 
     // Now there is only free space left
     m_freeChunks.clear();

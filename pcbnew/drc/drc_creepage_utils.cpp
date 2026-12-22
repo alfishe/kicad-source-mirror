@@ -16,9 +16,13 @@
     * along with this program.  If not, see <https://www.gnu.org/licenses/>.
     */
 
+#include <optional>
+#include <unordered_set>
+
 #include "drc/drc_creepage_utils.h"
 
 #include <geometry/intersection.h>
+#include <geometry/shape_ellipse.h>
 #include <geometry/shape_simple.h>
 #include <pcb_track.h>
 #include <thread_pool.h>
@@ -44,8 +48,9 @@ void BuildCreepageBoardEdges( BOARD& aBoard, std::vector<BOARD_ITEM*>& aVector,
                 return parent && aExclude->count( parent );
             };
 
-    // The creepage graph only handles SEGMENT/ARC/CIRCLE/RECTANGLE/POLY, so Bezier curves must be
-    // flattened to segments or they are silently ignored and creepage paths pass through them
+    // The creepage graph only handles SEGMENT/ARC/CIRCLE/RECTANGLE/POLY, so the curves it cannot
+    // represent must be flattened to segments or they are silently ignored and creepage paths
+    // pass through them
     auto addEdgeDrawing =
             [&]( BOARD_ITEM* aDrawing )
             {
@@ -62,14 +67,39 @@ void BuildCreepageBoardEdges( BOARD& aBoard, std::vector<BOARD_ITEM*>& aVector,
                 if( !shape )
                     return;
 
-                if( shape->GetShape() != SHAPE_T::BEZIER )
+                std::vector<VECTOR2I> pts;
+
+                switch( shape->GetShape() )
                 {
-                    aVector.push_back( shape );
-                    return;
+                case SHAPE_T::BEZIER:
+                    shape->RebuildBezierToSegmentsPointsList( errorMax );
+                    pts = shape->GetBezierPoints();
+                    break;
+
+                case SHAPE_T::ELLIPSE:
+                case SHAPE_T::ELLIPSE_ARC:
+                {
+                    const ELLIPSE<int>& e = shape->GetEllipse();
+
+                    // A full ellipse has no start and end angle, and handing it the unset ones
+                    // collapses the sweep to a point
+                    SHAPE_ELLIPSE se = shape->GetShape() == SHAPE_T::ELLIPSE_ARC
+                                               ? SHAPE_ELLIPSE( e.Center, e.MajorRadius, e.MinorRadius, e.Rotation,
+                                                                e.StartAngle, e.EndAngle )
+                                               : SHAPE_ELLIPSE( e.Center, e.MajorRadius, e.MinorRadius, e.Rotation );
+
+                    SHAPE_LINE_CHAIN chain = se.ConvertToPolyline( errorMax );
+                    pts = chain.CPoints();
+
+                    // ConvertToPolyline leaves a closed chain open
+                    if( chain.IsClosed() && !pts.empty() )
+                        pts.push_back( pts.front() );
+
+                    break;
                 }
 
-                shape->RebuildBezierToSegmentsPointsList( errorMax );
-                const std::vector<VECTOR2I>& pts = shape->GetBezierPoints();
+                default: aVector.push_back( shape ); return;
+                }
 
                 for( size_t i = 1; i < pts.size(); ++i )
                 {
@@ -1647,18 +1677,18 @@ std::vector<PATH_CONNECTION> CU_SHAPE_SEGMENT::Paths( const CU_SHAPE_ARC& aS2, d
 
     CU_SHAPE_CIRCLE  csc1( aS2.GetStartPoint(), halfWidth2 );
     CU_SHAPE_CIRCLE  csc2( aS2.GetEndPoint(), halfWidth2 );
-    PATH_CONNECTION* bestPath = nullptr;
+    std::optional<PATH_CONNECTION> bestPath;
 
     for( PATH_CONNECTION& pc : this->Paths( csc1, aMaxWeight, aMaxSquaredWeight ) )
     {
         if( !bestPath || ( bestPath->weight > pc.weight ) )
-            bestPath = &pc;
+            bestPath = pc;
     }
 
     for( PATH_CONNECTION& pc : this->Paths( csc2, aMaxWeight, aMaxSquaredWeight ) )
     {
         if( !bestPath || ( bestPath->weight > pc.weight ) )
-            bestPath = &pc;
+            bestPath = pc;
     }
 
     CU_SHAPE_CIRCLE csc3( s_start, halfWidth1 );
@@ -1667,14 +1697,14 @@ std::vector<PATH_CONNECTION> CU_SHAPE_SEGMENT::Paths( const CU_SHAPE_ARC& aS2, d
     for( PATH_CONNECTION& pc : csc3.Paths( aS2, aMaxWeight, aMaxSquaredWeight ) )
     {
         if( !bestPath || ( bestPath->weight > pc.weight ) )
-            bestPath = &pc;
+            bestPath = pc;
     }
 
 
     for( PATH_CONNECTION& pc : csc4.Paths( aS2, aMaxWeight, aMaxSquaredWeight ) )
     {
         if( !bestPath || ( bestPath->weight > pc.weight ) )
-            bestPath = &pc;
+            bestPath = pc;
     }
 
     if( bestPath )
@@ -2214,10 +2244,10 @@ bool SegmentIntersectsBoard( const VECTOR2I& aP1, const VECTOR2I& aP2,
 
     for( const VECTOR2I& v : intersectionPoints )
     {
-        minx = v.x < minx ? v.x : minx;
-        maxx = v.x > maxx ? v.x : maxx;
-        miny = v.x < miny ? v.x : miny;
-        maxy = v.x > maxy ? v.x : maxy;
+        minx = std::min( v.x, minx );
+        maxx = std::max( v.x, maxx );
+        miny = std::min( v.y, miny );
+        maxy = std::max( v.y, maxy );
     }
 
     if( abs( maxx - minx ) > abs( maxy - miny ) )
@@ -2359,6 +2389,45 @@ std::vector<PATH_CONNECTION> GetPaths( CREEP_SHAPE* aS1, CREEP_SHAPE* aS2, doubl
     return result;
 }
 
+// Graph build order and adjacency sets follow addresses, so equal paths are told apart by content
+static bool graphNodeLess( const GRAPH_NODE* aA, const GRAPH_NODE* aB )
+{
+    auto shapeKey =
+            []( const CREEP_SHAPE* aShape )
+            {
+                if( !aShape )
+                    return std::make_tuple( -1, VECTOR2I(), 0, VECTOR2I(), VECTOR2I(), niluuid );
+
+                const BOARD_ITEM* item = aShape->GetParent();
+                VECTOR2I          start = aShape->GetStartPoint();
+                VECTOR2I          end = aShape->GetEndPoint();
+
+                if( const CU_SHAPE_SEGMENT* segment = dynamic_cast<const CU_SHAPE_SEGMENT*>( aShape ) )
+                {
+                    start = segment->GetStart();
+                    end = segment->GetEnd();
+                }
+
+                return std::make_tuple( static_cast<int>( aShape->GetType() ), aShape->GetPos(), aShape->GetRadius(),
+                                        start, end, item ? item->m_Uuid : niluuid );
+            };
+
+    auto keyA = std::make_tuple( aA->m_pos, static_cast<int>( aA->m_type ), aA->m_net );
+    auto keyB = std::make_tuple( aB->m_pos, static_cast<int>( aB->m_type ), aB->m_net );
+
+    if( keyA != keyB )
+        return keyA < keyB;
+
+    auto shapeA = shapeKey( aA->m_parent );
+    auto shapeB = shapeKey( aB->m_parent );
+
+    if( shapeA != shapeB )
+        return shapeA < shapeB;
+
+    return aA < aB;
+}
+
+
 double CREEPAGE_GRAPH::Solve( std::shared_ptr<GRAPH_NODE>& aFrom, std::shared_ptr<GRAPH_NODE>& aTo,
                               std::vector<std::shared_ptr<GRAPH_CONNECTION>>& aResult ) // Change to vector of pointers
 {
@@ -2380,7 +2449,8 @@ double CREEPAGE_GRAPH::Solve( std::shared_ptr<GRAPH_NODE>& aFrom, std::shared_pt
     auto cmp = []( const QUEUE_ITEM& aLeft, const QUEUE_ITEM& aRight )
     {
         if( aLeft.first == aRight.first )
-            return aLeft.second > aRight.second; // Compare addresses to avoid ties.
+            return graphNodeLess( aRight.second, aLeft.second );
+
         return aLeft.first > aRight.first;
     };
     std::priority_queue<QUEUE_ITEM, std::vector<QUEUE_ITEM>, decltype( cmp )> pq( cmp );
@@ -2396,6 +2466,8 @@ double CREEPAGE_GRAPH::Solve( std::shared_ptr<GRAPH_NODE>& aFrom, std::shared_pt
     distances[aTo.get()] = std::numeric_limits<double>::infinity();
     pq.push( { 0.0, aFrom.get() } );
 
+    std::unordered_set<GRAPH_NODE*> settled;
+
     // Dijkstra's main loop
     while( !pq.empty() )
     {
@@ -2404,7 +2476,7 @@ double CREEPAGE_GRAPH::Solve( std::shared_ptr<GRAPH_NODE>& aFrom, std::shared_pt
 
         // A stale entry left behind by a decrease-key reinsertion; its shorter copy was already
         // processed
-        if( dist > distances[current] )
+        if( dist > distances[current] || !settled.insert( current ).second )
             continue;
 
         if( current == aTo.get() )
@@ -2436,6 +2508,12 @@ double CREEPAGE_GRAPH::Solve( std::shared_ptr<GRAPH_NODE>& aFrom, std::shared_pt
                 previous[neighbor] = current;
                 pq.push( { alt, neighbor } );
             }
+            else if( alt == distances[neighbor] && !settled.count( neighbor )
+                     && graphNodeLess( current, previous[neighbor] ) )
+            {
+                // Equal paths would otherwise keep whichever predecessor comes first by address
+                previous[neighbor] = current;
+            }
         }
     }
 
@@ -2450,17 +2528,30 @@ double CREEPAGE_GRAPH::Solve( std::shared_ptr<GRAPH_NODE>& aFrom, std::shared_pt
 
     while( step != aFrom.get() )
     {
-        GRAPH_NODE* prevNode = previous[step];
+        GRAPH_NODE*                       prevNode = previous[step];
+        std::shared_ptr<GRAPH_CONNECTION> best;
 
+        // Parallel connections sit in address order, so pick by weight and geometry
         for( const std::shared_ptr<GRAPH_CONNECTION>& node_conn : step->m_node_conns )
         {
             if( ( ( node_conn->n1 ).get() == prevNode && ( node_conn->n2 ).get() == step )
                 || ( ( node_conn->n1 ).get() == step && ( node_conn->n2 ).get() == prevNode ) )
             {
-                aResult.push_back( node_conn );
-                break;
+                const PATH_CONNECTION& pc = node_conn->m_path;
+
+                if( !best
+                        || std::tie( pc.weight, pc.a1.x, pc.a1.y, pc.a2.x, pc.a2.y )
+                                   < std::tie( best->m_path.weight, best->m_path.a1.x, best->m_path.a1.y,
+                                               best->m_path.a2.x, best->m_path.a2.y ) )
+                {
+                    best = node_conn;
+                }
             }
         }
+
+        if( best )
+            aResult.push_back( best );
+
         step = prevNode;
     }
 
@@ -2496,35 +2587,22 @@ void CREEPAGE_GRAPH::Addshape( const SHAPE& aShape, std::shared_ptr<GRAPH_NODE>&
     {
         const SHAPE_ARC& arc = dynamic_cast<const SHAPE_ARC&>( aShape );
         EDA_ANGLE        alpha, beta;
-        VECTOR2I         start, end;
 
-        EDA_SHAPE edaArc( SHAPE_T::ARC, 0, FILL_T::NO_FILL );
-
-        if( arc.IsClockwise() )
-        {
-            edaArc.SetArcGeometry( arc.GetP0(), arc.GetArcMid(), arc.GetP1() );
-            start = arc.GetP0();
-            end = arc.GetP1();
-        }
-        else
-        {
-            edaArc.SetArcGeometry( arc.GetP1(), arc.GetArcMid(), arc.GetP0() );
-            start = arc.GetP1();
-            end = arc.GetP0();
-        }
+        EDA_SHAPE edaArc( arc );
 
         edaArc.CalcArcAngles( alpha, beta );
 
-        auto cuarc = std::make_unique<CU_SHAPE_ARC>( edaArc.getCenter(), edaArc.GetRadius(), alpha, beta,
+        auto cuArc = std::make_unique<CU_SHAPE_ARC>( edaArc.getCenter(), edaArc.GetRadius(), alpha, beta,
                                                      arc.GetP0(), arc.GetP1() );
-        cuarc->SetWidth( arc.GetWidth() );
-        newshape = std::move( cuarc );
+        cuArc->SetWidth( arc.GetWidth() );
+        newshape = std::move( cuArc );
         break;
     }
 
     case SH_COMPOUND:
     {
-        int nbShapes = static_cast<const SHAPE_COMPOUND*>( &aShape )->Shapes().size();
+        int nbShapes = (int) static_cast<const SHAPE_COMPOUND*>( &aShape )->Shapes().size();
+
         for( const SHAPE* subshape : ( static_cast<const SHAPE_COMPOUND*>( &aShape )->Shapes() ) )
         {
             if( subshape )
@@ -2774,8 +2852,8 @@ void CREEPAGE_GRAPH::GeneratePaths( double aMaxWeight, PCB_LAYER_ID aLayer,
         {
             const BOARD_ITEM* parent2 = entry2->parent;
 
-            // Only process if parent1 < parent2 to avoid duplicates
-            if( parent1 >= parent2 )
+            // Visit each pair once, ordered by UUID since its direction picks among equally short paths
+            if( parent1 == parent2 || CompareByUuid()( parent2, parent1 ) )
                 return true;
 
             // Precise bbox distance check
@@ -2825,8 +2903,8 @@ void CREEPAGE_GRAPH::GeneratePaths( double aMaxWeight, PCB_LAYER_ID aLayer,
                         {
                             VECTOR2I pos1 = gn1->m_parent->GetPos();
                             VECTOR2I pos2 = gn2->m_parent->GetPos();
-                            int      r1 = gn1->m_parent->GetRadius();
-                            int      r2 = gn2->m_parent->GetRadius();
+                            int      r1 = gn1->m_parent->GetBoundingRadius();
+                            int      r2 = gn2->m_parent->GetBoundingRadius();
 
                             int64_t centerDistSq = ( pos1 - pos2 ).SquaredEuclideanNorm();
                             double  threshold = aMaxWeight + r1 + r2;
@@ -2884,13 +2962,20 @@ void CREEPAGE_GRAPH::GeneratePaths( double aMaxWeight, PCB_LAYER_ID aLayer,
     for( const auto& [parent, net_groups] : parent_net_groups )
     {
         std::vector<std::shared_ptr<GRAPH_NODE>> sameParentNodes;
+        std::vector<size_t>                      conductiveRunEnd;
 
         for( const auto& [net, nodeList] : net_groups )
+        {
+            size_t runEnd = nodeList.front()->m_parent->IsConductive() ? sameParentNodes.size() + nodeList.size() : 0;
+
             sameParentNodes.insert( sameParentNodes.end(), nodeList.begin(), nodeList.end() );
+            conductiveRunEnd.insert( conductiveRunEnd.end(), nodeList.size(), runEnd );
+        }
 
         for( size_t i = 0; i < sameParentNodes.size(); i++ )
         {
-            for( size_t j = i + 1; j < sameParentNodes.size(); j++ )
+            // A zone fill is one parent with thousands of same-net nodes; none of them pair with each other
+            for( size_t j = std::max( i + 1, conductiveRunEnd[i] ); j < sameParentNodes.size(); j++ )
             {
                 auto& gn1 = sameParentNodes[i];
                 auto& gn2 = sameParentNodes[j];
@@ -2908,8 +2993,8 @@ void CREEPAGE_GRAPH::GeneratePaths( double aMaxWeight, PCB_LAYER_ID aLayer,
 
                 VECTOR2I pos1 = gn1->m_parent->GetPos();
                 VECTOR2I pos2 = gn2->m_parent->GetPos();
-                int      r1 = gn1->m_parent->GetRadius();
-                int      r2 = gn2->m_parent->GetRadius();
+                int      r1 = gn1->m_parent->GetBoundingRadius();
+                int      r2 = gn2->m_parent->GetBoundingRadius();
 
                 int64_t centerDistSq = ( pos1 - pos2 ).SquaredEuclideanNorm();
                 double  threshold = aMaxWeight + r1 + r2;
@@ -3039,7 +3124,7 @@ void CREEPAGE_GRAPH::detachConnection( const std::shared_ptr<GRAPH_CONNECTION>& 
 }
 
 
-void CREEPAGE_GRAPH::TruncateToPrefix( size_t aNodeCount, size_t aConnectionCount )
+void CREEPAGE_GRAPH::TruncateToPrefix( size_t aNodeCount, size_t aConnectionCount, size_t aShapeCount )
 {
     size_t vectorSize = m_connections.size();
 
@@ -3049,6 +3134,9 @@ void CREEPAGE_GRAPH::TruncateToPrefix( size_t aNodeCount, size_t aConnectionCoun
 
     m_connections.resize( aConnectionCount, nullptr );
     m_nodes.resize( aNodeCount, nullptr );
+
+    // Only the dropped nodes pointed at these, so the shapes go with them
+    m_shapeCollection.resize( aShapeCount );
 
     // Without this, stale per-solve nodes corrupt subsequent FindNode/AddNode lookups
     m_nodeset.clear();
@@ -3144,6 +3232,9 @@ std::shared_ptr<GRAPH_NODE> CREEPAGE_GRAPH::AddNetElements( int aNetCode, PCB_LA
             if( pad->GetNetCode() != aNetCode || !pad->IsOnLayer( aLayer ) )
                 continue;
 
+            if( pad->HasCopperRemoved( aLayer ) )
+                continue;
+
             if( std::shared_ptr<SHAPE> padShape = pad->GetEffectiveShape( aLayer ) )
                 Addshape( *padShape, virtualNode, pad );
         }
@@ -3152,6 +3243,9 @@ std::shared_ptr<GRAPH_NODE> CREEPAGE_GRAPH::AddNetElements( int aNetCode, PCB_LA
     for( PCB_TRACK* track : m_board.Tracks() )
     {
         if( track->GetNetCode() != aNetCode || !track->IsOnLayer( aLayer ) )
+            continue;
+
+        if( track->Type() == PCB_VIA_T && static_cast<const PCB_VIA*>( track )->HasCopperRemoved( aLayer ) )
             continue;
 
         if( std::shared_ptr<SHAPE> shape = track->GetEffectiveShape() )

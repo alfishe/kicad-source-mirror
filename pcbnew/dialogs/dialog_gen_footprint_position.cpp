@@ -31,14 +31,13 @@
 #include <confirm.h>
 #include <pcb_edit_frame.h>
 #include <project/project_file.h>
-#include <bitmaps.h>
 #include <reporter.h>
 #include <tools/board_editor_control.h>
 #include <wildcards_and_files_ext.h>
 #include <kiface_base.h>
 #include <string_utils.h>
 #include <widgets/wx_html_report_panel.h>
-#include <widgets/std_bitmap_button.h>
+#include <widgets/wx_dirpickerctrl.h>
 #include <exporters/place_file_exporter.h>
 #include "gerber_placefile_writer.h"
 #include <jobs/job_export_pcb_pos.h>
@@ -52,7 +51,19 @@ DIALOG_GEN_FOOTPRINT_POSITION::DIALOG_GEN_FOOTPRINT_POSITION( PCB_EDIT_FRAME* aE
     m_messagesPanel->SetFileName( Prj().GetProjectPath() + wxT( "report.txt" ) );
     m_messagesPanel->MsgPanelSetMinSize( wxSize( -1, 160 ) );
 
-    m_browseButton->SetBitmap( KiBitmapBundle( BITMAPS::small_folder ) );
+    m_outputPath->SetupPathHandlers(
+            [this]( const wxString& aRawPath )
+            {
+                std::function<bool( wxString* )> textResolver =
+                        [&]( wxString* token ) -> bool
+                        {
+                            return resolveTextVar( token );
+                        };
+
+                return ExpandPathVariables( aRawPath, &Prj(), &textResolver );
+            },
+            // Pos files are generated relative to board path, not project path
+            wxFileName( m_editFrame->GetBoard()->GetFileName() ).GetPathWithSep() );
 
     m_variantChoiceCtrl->Append( m_editFrame->GetBoard()->GetVariantNamesForUI() );
 
@@ -84,16 +95,15 @@ DIALOG_GEN_FOOTPRINT_POSITION::DIALOG_GEN_FOOTPRINT_POSITION( PCB_EDIT_FRAME* aE
 }
 
 
-DIALOG_GEN_FOOTPRINT_POSITION::DIALOG_GEN_FOOTPRINT_POSITION( JOB_EXPORT_PCB_POS* aJob,
-                                                              PCB_EDIT_FRAME*     aEditFrame,
-                                                              wxWindow*           aParent ) :
+DIALOG_GEN_FOOTPRINT_POSITION::DIALOG_GEN_FOOTPRINT_POSITION( JOB_EXPORT_PCB_POS* aJob, PCB_EDIT_FRAME* aEditFrame,
+                                                              wxWindow* aParent ) :
         DIALOG_GEN_FOOTPRINT_POSITION_BASE( aParent ),
         m_editFrame( aEditFrame ),
         m_job( aJob )
 {
     SetTitle( m_job->GetSettingsDialogTitle() );
 
-    m_browseButton->Hide();
+    m_outputPath->HideBrowseButton();
     m_units = m_job->m_units == JOB_EXPORT_PCB_POS::UNITS::INCH ? EDA_UNITS::INCH : EDA_UNITS::MM;
     m_staticTextDir->SetLabel( _( "Output file:" ) );
 
@@ -117,7 +127,7 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::TransferDataToWindow()
 {
     if( m_job )
     {
-        m_outputDirectoryName->SetValue( m_job->GetConfiguredOutputPath() );
+        m_outputPath->SetPath( m_job->GetConfiguredOutputPath() );
 
         m_unitsCtrl->SetSelection( static_cast<int>( m_job->m_units ) );
         m_singleFile->SetValue( m_job->m_singleFile );
@@ -212,41 +222,13 @@ void DIALOG_GEN_FOOTPRINT_POSITION::onUpdateUIincludeBoardEdge( wxUpdateUIEvent&
 }
 
 
-void DIALOG_GEN_FOOTPRINT_POSITION::onOutputDirectoryBrowseClicked( wxCommandEvent& event )
-{
-    // Build the absolute path of current output directory to preselect it in the file browser.
-    wxString path = ExpandEnvVarSubstitutions( m_outputDirectoryName->GetValue(), &Prj() );
-    path = Prj().AbsolutePath( path );
-
-    wxDirDialog dirDialog( this, _( "Select Output Directory" ), path );
-
-    if( dirDialog.ShowModal() == wxID_CANCEL )
-        return;
-
-    wxFileName dirName = wxFileName::DirName( dirDialog.GetPath() );
-
-    if( IsOK( this, _( "Use a relative path?" ) ) )
-    {
-        wxString boardFilePath = ( (wxFileName) m_editFrame->GetBoard()->GetFileName() ).GetPath();
-
-        if( !dirName.MakeRelativeTo( boardFilePath ) )
-        {
-            DisplayErrorMessage( this, _( "Cannot make path relative (target volume different from board "
-                                          "file volume)!" ) );
-        }
-    }
-
-    m_outputDirectoryName->SetValue( dirName.GetFullPath() );
-}
-
-
 void DIALOG_GEN_FOOTPRINT_POSITION::onGenerate( wxCommandEvent& event )
 {
     if( !m_job )
     {
         m_units  = m_unitsCtrl->GetSelection() == 0 ? EDA_UNITS::INCH : EDA_UNITS::MM;
 
-        m_outputDirectory = m_outputDirectoryName->GetValue();
+        m_outputDirectory = m_outputPath->GetResolvedPath();
         // Keep unix directory format convention in cfg files
         m_outputDirectory.Replace( wxT( "\\" ), wxT( "/" ) );
 
@@ -257,7 +239,7 @@ void DIALOG_GEN_FOOTPRINT_POSITION::onGenerate( wxCommandEvent& event )
     }
     else
     {
-        m_job->SetConfiguredOutputPath( m_outputDirectoryName->GetValue() );
+        m_job->SetConfiguredOutputPath( m_outputPath->GetPath() );
         m_job->m_units = m_unitsCtrl->GetSelection() == 0 ? JOB_EXPORT_PCB_POS::UNITS::INCH
                                                           : JOB_EXPORT_PCB_POS::UNITS::MM;
         m_job->m_format = selectedFormat();
@@ -281,6 +263,7 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::CreateGerberFiles()
 {
     BOARD*     brd = m_editFrame->GetBoard();
     wxString   msg;
+    int        fpcount = 0;
     int        fullcount = 0;
 
     // Create output directory if it does not exist (also transform it in absolute form).
@@ -290,7 +273,7 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::CreateGerberFiles()
             [&]( wxString* token ) -> bool
             {
                 // Handles board->GetTitleBlock() *and* board->GetProject()
-                return m_editFrame->GetBoard()->ResolveTextVar( token, 0 );
+                return resolveTextVar( token );
             };
 
     wxString path = m_outputDirectory;
@@ -318,10 +301,9 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::CreateGerberFiles()
     // Set the selected variant for variant-aware DNP/BOM/position file filtering
     exporter.SetVariant( getSelectedVariant() );
 
-    wxString                filename = exporter.GetPlaceFileName( fn.GetFullPath(), F_Cu );
+    wxString filename = exporter.GetPlaceFileName( fn.GetFullPath(), F_Cu );
 
-    int fpcount = exporter.CreatePlaceFile( filename, F_Cu, m_cbIncludeBoardEdge->GetValue(),
-                                            ExcludeDNP(), ExcludeBOM() );
+    fpcount = exporter.CreatePlaceFile( filename, F_Cu, m_cbIncludeBoardEdge->GetValue(), ExcludeDNP(), ExcludeBOM() );
 
     if( fpcount < 0 )
     {
@@ -342,8 +324,7 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::CreateGerberFiles()
 
     filename = exporter.GetPlaceFileName( fn.GetFullPath(), B_Cu );
 
-    fpcount = exporter.CreatePlaceFile( filename, B_Cu, m_cbIncludeBoardEdge->GetValue(),
-                                        ExcludeDNP(), ExcludeBOM() );
+    fpcount = exporter.CreatePlaceFile( filename, B_Cu, m_cbIncludeBoardEdge->GetValue(), ExcludeDNP(), ExcludeBOM() );
 
     if( fpcount < 0 )
     {
@@ -372,11 +353,12 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::CreateGerberFiles()
 
 bool DIALOG_GEN_FOOTPRINT_POSITION::CreateAsciiFiles()
 {
-    BOARD*     brd = m_editFrame->GetBoard();
+    BOARD*     board = m_editFrame->GetBoard();
     wxString   msg;
     bool       singleFile = OneFileOnly();
     bool       useCSVfmt = selectedFormat() == JOB_EXPORT_PCB_POS::FORMAT::CSV;
     bool       useAuxOrigin = m_useDrillPlaceOrigin->GetValue();
+    int        fpcount = 0;
     int        fullcount = 0;
     int        topSide = true;
     int        bottomSide = true;
@@ -384,9 +366,8 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::CreateAsciiFiles()
 
     // Test for any footprint candidate in list.
     {
-        PLACE_FILE_EXPORTER exporter( brd, UnitsMM(), OnlySMD(), ExcludeAllTH(), ExcludeDNP(),
-                                      ExcludeBOM(), topSide, bottomSide, useCSVfmt, useAuxOrigin,
-                                      negateBottomX );
+        PLACE_FILE_EXPORTER exporter( board, UnitsMM(), OnlySMD(), ExcludeAllTH(), ExcludeDNP(), ExcludeBOM(),
+                                      topSide, bottomSide, useCSVfmt, useAuxOrigin, negateBottomX );
 
         // Set the selected variant for variant-aware DNP/BOM/position file filtering
         exporter.SetVariant( getSelectedVariant() );
@@ -407,7 +388,7 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::CreateAsciiFiles()
             [&]( wxString* token ) -> bool
             {
                 // Handles board->GetTitleBlock() *and* board->GetProject()
-                return m_editFrame->GetBoard()->ResolveTextVar( token, 0 );
+                return resolveTextVar( token );
             };
 
     wxString path = m_outputDirectory;
@@ -441,9 +422,9 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::CreateAsciiFiles()
         fn.SetExt( wxT( "csv" ) );
     }
 
-    int fpcount = m_editFrame->DoGenFootprintsPositionFile( fn.GetFullPath(), UnitsMM(), OnlySMD(),
-                                                            ExcludeAllTH(), ExcludeDNP(), ExcludeBOM(), topSide,
-                                                            bottomSide, useCSVfmt, useAuxOrigin, negateBottomX );
+    fpcount = m_editFrame->DoGenFootprintsPositionFile( fn.GetFullPath(), UnitsMM(), OnlySMD(), ExcludeAllTH(),
+                                                        ExcludeDNP(), ExcludeBOM(), topSide, bottomSide, useCSVfmt,
+                                                        useAuxOrigin, negateBottomX, getSelectedVariant() );
     if( fpcount < 0 )
     {
         msg.Printf( _( "Failed to create file '%s'." ), fn.GetFullPath() );
@@ -472,7 +453,7 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::CreateAsciiFiles()
     fullcount = fpcount;
     topSide = false;
     bottomSide = true;
-    fn = brd->GetFileName();
+    fn = board->GetFileName();
     fn.SetPath( outputDir.GetPath() );
     fn.SetName( PLACE_FILE_EXPORTER::DecorateFilename( fn.GetName(), topSide, bottomSide ) );
     fn.SetExt( FILEEXT::FootprintPlaceFileExtension );
@@ -483,9 +464,9 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::CreateAsciiFiles()
         fn.SetExt( wxT( "csv" ) );
     }
 
-    fpcount = m_editFrame->DoGenFootprintsPositionFile( fn.GetFullPath(), UnitsMM(), OnlySMD(),
-                                                        ExcludeAllTH(), ExcludeDNP(), ExcludeBOM(), topSide,
-                                                        bottomSide, useCSVfmt, useAuxOrigin, negateBottomX );
+    fpcount = m_editFrame->DoGenFootprintsPositionFile( fn.GetFullPath(), UnitsMM(), OnlySMD(), ExcludeAllTH(),
+                                                        ExcludeDNP(), ExcludeBOM(), topSide, bottomSide, useCSVfmt,
+                                                        useAuxOrigin, negateBottomX, getSelectedVariant() );
 
     if( fpcount < 0 )
     {
@@ -517,6 +498,13 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::CreateAsciiFiles()
 }
 
 
+bool DIALOG_GEN_FOOTPRINT_POSITION::resolveTextVar( wxString* aToken ) const
+{
+    // The output path must follow the variant chosen here, not the one active in the editor
+    return m_editFrame->GetBoard()->ResolveTextVar( aToken, getSelectedVariant(), 0 );
+}
+
+
 wxString DIALOG_GEN_FOOTPRINT_POSITION::getSelectedVariant() const
 {
     wxString variant;
@@ -538,10 +526,10 @@ int BOARD_EDITOR_CONTROL::GeneratePosFile( const TOOL_EVENT& aEvent )
 }
 
 
-int PCB_EDIT_FRAME::DoGenFootprintsPositionFile( const wxString& aFullFileName, bool aUnitsMM,
-                                                 bool aOnlySMD, bool aNoTHItems, bool aExcludeDNP,
-                                                 bool aExcludeBOM, bool aTopSide, bool aBottomSide,
-                                                 bool aFormatCSV, bool aUseAuxOrigin, bool aNegateBottomX )
+int PCB_EDIT_FRAME::DoGenFootprintsPositionFile( const wxString& aFullFileName, bool aUnitsMM, bool aOnlySMD,
+                                                 bool aNoTHItems, bool aExcludeDNP, bool aExcludeBOM, bool aTopSide,
+                                                 bool aBottomSide, bool aFormatCSV, bool aUseAuxOrigin,
+                                                 bool aNegateBottomX, const wxString& aVariant )
 {
     FILE * file = nullptr;
 
@@ -553,13 +541,11 @@ int PCB_EDIT_FRAME::DoGenFootprintsPositionFile( const wxString& aFullFileName, 
             return -1;
     }
 
-    std::string data;
-    PLACE_FILE_EXPORTER exporter( GetBoard(), aUnitsMM, aOnlySMD, aNoTHItems, aExcludeDNP,
-                                  aExcludeBOM, aTopSide, aBottomSide, aFormatCSV, aUseAuxOrigin,
-                                  aNegateBottomX );
+    std::string         data;
+    PLACE_FILE_EXPORTER exporter( GetBoard(), aUnitsMM, aOnlySMD, aNoTHItems, aExcludeDNP, aExcludeBOM, aTopSide,
+                                  aBottomSide, aFormatCSV, aUseAuxOrigin, aNegateBottomX );
 
-    // Set the current variant for variant-aware DNP/BOM/position file filtering
-    exporter.SetVariant( GetBoard()->GetCurrentVariant() );
+    exporter.SetVariant( aVariant );
 
     data = exporter.GenPositionData();
 
@@ -585,7 +571,11 @@ int BOARD_EDITOR_CONTROL::GenFootprintsReport( const TOOL_EVENT& aEvent )
     wxFileName fn;
 
     wxString    boardFilePath = ( (wxFileName) board->GetFileName() ).GetPath();
+#ifdef __WXMAC__
+    wxDirDialog dirDialog( m_frame, _( "Select Output Folder" ), boardFilePath );
+#else
     wxDirDialog dirDialog( m_frame, _( "Select Output Directory" ), boardFilePath );
+#endif
 
     if( dirDialog.ShowModal() == wxID_CANCEL )
         return 0;

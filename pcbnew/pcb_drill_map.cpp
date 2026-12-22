@@ -28,6 +28,9 @@
 #include <board_design_settings.h>
 #include <drill/drill_chart_template.h>
 #include <drill/drill_enumerator.h>
+#include <geometry/shape_compound.h>
+#include <geometry/shape_rect.h>
+#include <geometry/shape_segment.h>
 #include <i18n_utility.h>
 #include <properties/property_mgr.h>
 #include <view/view.h>
@@ -71,10 +74,7 @@ void PCB_DRILL_MAP::Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aDirection )
 {
     // The offset is a displacement of every mark from its own hole, so there is nothing to
     // mirror. The side the map documents is still the side it belongs on
-    const BOARD* board = GetBoard();
-
-    SetLayer( board ? board->FlipLayer( GetLayer() ) : ::FlipLayer( GetLayer() ) );
-
+    SetLayer( GetFlippedLayer( GetLayer() ) );
 }
 
 
@@ -94,6 +94,12 @@ int PCB_DRILL_MAP::GetSymbolExtent() const
 }
 
 
+static int outlineStrokeWidth( const BOARD& aBoard )
+{
+    return std::max( aBoard.GetDesignSettings().GetDrillSymbolProfile().GetSymbolWidth(), 1 );
+}
+
+
 const BOX2I PCB_DRILL_MAP::GetBoundingBox() const
 {
     BOX2I box;
@@ -104,7 +110,15 @@ const BOX2I PCB_DRILL_MAP::GetBoundingBox() const
         // cuts rather than against whatever hole happens to be outermost
         box = board->DrillSymbolCache()->m_HoleExtent;
         box.Inflate( GetSymbolExtent() );
-        box.Merge( board->GetBoardEdgesBoundingBox() );
+
+        BOX2I edges = board->GetBoardEdgesBoundingBox();
+
+        // Merging an invalid box would stretch the map to the origin
+        if( edges.IsValid() )
+        {
+            edges.Inflate( ( outlineStrokeWidth( *board ) + 1 ) / 2 );
+            box.Merge( edges );
+        }
     }
 
     box.Move( m_offset );
@@ -201,6 +215,57 @@ bool PCB_DRILL_MAP::HitTest( const BOX2I& aRect, bool aContained, int aAccuracy 
 }
 
 
+std::shared_ptr<SHAPE> PCB_DRILL_MAP::GetEffectiveShape( PCB_LAYER_ID aLayer, FLASHING aFlash,
+                                                         DRC_CONSTRAINT_T aUsage ) const
+{
+    std::shared_ptr<SHAPE_COMPOUND> shape = std::make_shared<SHAPE_COMPOUND>();
+    const BOARD*                    board = GetBoard();
+
+    // Empty off its own documentation layer, so a map never reads as copper or as a grouped item's layer
+    if( !board || !DocumentationLayers().Contains( GetLayer() )
+        || ( aLayer != UNDEFINED_LAYER && aLayer != GetLayer() ) )
+    {
+        return shape;
+    }
+
+    const int reach = GetSymbolExtent() / 2;
+    const std::shared_ptr<const DRILL_SYMBOL_CACHE> cache = board->DrillSymbolCache();
+
+    for( const auto& [itemId, entries] : cache->m_ByItem )
+    {
+        for( const DRILL_SYMBOL_ENTRY& entry : entries )
+        {
+            if( !m_allSpans && !( entry.m_Span == m_span ) )
+                continue;
+
+            const VECTOR2I corner = entry.m_Position + m_offset - VECTOR2I( reach, reach );
+            shape->AddShape( new SHAPE_RECT( corner, 2 * reach, 2 * reach ) );
+        }
+    }
+
+    const int outlineWidth = outlineStrokeWidth( *board );
+    const std::shared_ptr<const SHAPE_POLY_SET> outlines = GetBoardOutlines();
+
+    for( auto seg = outlines->CIterateSegmentsWithHoles(); seg; seg++ )
+        shape->AddShape( new SHAPE_SEGMENT( *seg, outlineWidth ) );
+
+    return shape;
+}
+
+
+double PCB_DRILL_MAP::GetCoverageArea( int aTextMargin ) const
+{
+    SHAPE_POLY_SET poly;
+
+    GetEffectiveShape()->TransformToPolygon( poly, ARC_LOW_DEF, ERROR_OUTSIDE );
+
+    // Marks and outline strokes overlap, and the area would count the overlap twice
+    poly.Simplify();
+
+    return polygonArea( poly );
+}
+
+
 std::vector<int> PCB_DRILL_MAP::ViewGetLayers() const
 {
     // Its own layer only. The selection outline is drawn there, in the selected colour, and
@@ -237,6 +302,16 @@ void PCB_DRILL_MAP::swapData( BOARD_ITEM* aImage )
     std::swap( m_allSpans, other->m_allSpans );
     std::swap( m_outlineSlots, other->m_outlineSlots );
     std::swap( m_guideCross, other->m_guideCross );
+}
+
+
+void PCB_DRILL_MAP::CopyFrom( const BOARD_ITEM* aOther )
+{
+    wxCHECK( aOther && aOther->Type() == Type(), /* void */ );
+
+    // BOARD_ITEM's copy stops at the base. swapData covers every member of the map
+    std::unique_ptr<BOARD_ITEM> copy( static_cast<BOARD_ITEM*>( aOther->Clone() ) );
+    SwapItemData( copy.get() );
 }
 
 
@@ -289,7 +364,8 @@ void PCB_DRILL_MAP::Serialize( google::protobuf::Any& aContainer ) const
     map.set_guide_cross( m_guideCross );
     kiapi::common::PackDistance( *map.mutable_symbol_size(), m_symbolSize );
 
-    aContainer.PackFrom( map );
+    if( !aContainer.PackFrom( map ) )
+        wxFAIL_MSG( wxT( "Failed to pack PCB_DRILL_MAP" ) );
 }
 
 

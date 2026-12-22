@@ -23,8 +23,10 @@
 #include "pcm.h"
 #include "pgm_kicad.h"
 #include "project_tree.h"
+#include "project_tree_item.h"
 #include "project_tree_pane.h"
 #include <dialogs/dialog_git_mr_review.h>
+#include <widgets/git_commit_pane.h>
 #include "local_history_pane.h"
 #include "widgets/bitmap_button.h"
 
@@ -47,18 +49,28 @@
 #include <gestfich.h>
 #include <kiplatform/app.h>
 #include <kiplatform/environment.h>
+#include <kiplatform/io.h>
 #include <kiplatform/ui.h>
 #include <kiplatform/policy.h>
 #include <build_version.h>
+#include <jobs/scratch_doc.h>
+#include <kiid.h>
 #include <kiway.h>
 #include <kiway_mail.h>
 #include <launch_ext.h>
+#include <lib_id.h>
 #include <lockfile.h>
+#include <mail_type.h>
 #include <notifications_manager.h>
 #include <reporter.h>
+#include <project/project_file.h>
 #include <project/project_local_settings.h>
 #include <sch_file_versions.h>
 #include <settings/common_settings.h>
+#include <widgets/mdw_status_pill.h>
+#include <mdw/client/mdw_client.h>
+#include <mdw/client/mdw_event_notice.h>
+#include <mdw/client/mdw_source.h>
 #include <settings/settings_manager.h>
 #include <tool/action_manager.h>
 #include <tool/actions.h>
@@ -73,10 +85,13 @@
 #include <widgets/app_progress_dialog.h>
 #include <widgets/kistatusbar.h>
 #include <widgets/ui_common.h>
+#include <widgets/wx_infobar.h>
 #include <wx/ffile.h>
 #include <wx/filedlg.h>
 #include <wx/dnd.h>
 #include <wx/process.h>
+#include <wx/regex.h>
+#include <wx/textfile.h>
 #include <algorithm>
 #include <atomic>
 #include <set>
@@ -129,6 +144,7 @@ BEGIN_EVENT_TABLE( KICAD_MANAGER_FRAME, EDA_BASE_FRAME )
     EVT_MENU( ID_IMPORT_GEDA_PROJECT, KICAD_MANAGER_FRAME::OnImportGedaFiles )
     EVT_MENU( ID_IMPORT_DIPTRACE_PROJECT, KICAD_MANAGER_FRAME::OnImportDipTraceFiles )
     EVT_MENU( ID_IMPORT_EASYPC_PROJECT, KICAD_MANAGER_FRAME::OnImportEasyPcFiles )
+    EVT_MENU( ID_IMPORT_TARGET3001_PROJECT, KICAD_MANAGER_FRAME::OnImportTarget3001Files )
     EVT_MENU( ID_IMPORT_ORCAD_PROJECT, KICAD_MANAGER_FRAME::OnImportOrcadFiles )
     EVT_MENU( ID_COMPARE_PROJECT_BRANCHES,
               KICAD_MANAGER_FRAME::OnCompareProjectBranches )
@@ -148,16 +164,18 @@ END_EVENT_TABLE()
 // See below the purpose of this include
 #include <wx/xml/xml.h>
 
-KICAD_MANAGER_FRAME::KICAD_MANAGER_FRAME( wxWindow* parent, const wxString& title,
-                                          const wxPoint& pos, const wxSize&   size ) :
+KICAD_MANAGER_FRAME::KICAD_MANAGER_FRAME( wxWindow* parent, const wxString& title, const wxPoint& pos,
+                                          const wxSize& size ) :
         EDA_BASE_FRAME( parent, KICAD_MAIN_FRAME_T, title, pos, size, KICAD_DEFAULT_DRAWFRAME_STYLE,
                         KICAD_MANAGER_FRAME_NAME, &::Kiway, unityScale ),
         m_openSavedWindows( false ),
         m_restoredFromHistory( false ),
         m_active_project( false ),
         m_showHistoryPanel( false ),
+        m_showGitCommitPanel( true ),
         m_projectTreePane( nullptr ),
         m_historyPane( nullptr ),
+        m_gitCommitPane( nullptr ),
         m_launcher( nullptr ),
         m_lastToolbarIconSize( 0 ),
         m_pcmButton( nullptr ),
@@ -178,14 +196,34 @@ KICAD_MANAGER_FRAME::KICAD_MANAGER_FRAME( wxWindow* parent, const wxString& titl
     // is for Reporter (currently used by archiver/unarchiver and PCM).
     // Note: this is a KISTATUSBAR status bar. Therefore the specified number of fields
     // is the extra number of fields, not the full field count.
-    // We need here 2 fields: the extra fiels to display the project name, and another field
-    // to display a info (specific to Windows) using the FIELD_OFFSET_BGJOB_TEXT id offset (=1)
-    // So the extra field count is 1
-    CreateStatusBar( 2 );
+    // We need here 3 fields for the project name, the Design Workspace pill and an info field
+    // (specific to Windows) that must stay the last one so a background job label clears it
+    CreateStatusBar( 3 );
     Pgm().GetBackgroundJobMonitor().RegisterStatusBar( (KISTATUSBAR*) GetStatusBar() );
     Pgm().GetNotificationsManager().RegisterStatusBar( (KISTATUSBAR*) GetStatusBar() );
     Pgm().RegisterLibraryLoadStatusBar( (KISTATUSBAR*) GetStatusBar() );
     GetStatusBar()->SetFont( KIUI::GetStatusFont( this ) );
+
+    m_workspacePill = new MDW_STATUS_PILL( GetStatusBar() );
+    m_workspacePill->PlaceInStatusBar( 1 );
+    m_workspacePill->SetShowInVersionControl(
+            [this]()
+            {
+                if( !GitCommitPaneShown() )
+                    ToggleGitCommitPane();
+            } );
+
+    m_backendEvents = MDW_CLIENT::Get().Subscribe( this,
+                                                   [this]( const MDW_EVENT& aEvent )
+                                                   {
+                                                       onBackendEvent( aEvent );
+                                                   } );
+
+    m_connections = MDW_CLIENT::Get().SubscribeConnections( this,
+                                                            [this]( const wxString& aProjectPath )
+                                                            {
+                                                                onConnectionChanged( aProjectPath );
+                                                            } );
 
     // Give an icon
     wxIcon icon;
@@ -255,6 +293,37 @@ KICAD_MANAGER_FRAME::KICAD_MANAGER_FRAME( wxWindow* parent, const wxString& titl
     if( m_showHistoryPanel )
         m_auimgr.GetPane( m_historyPane ).Show();
 
+    m_gitCommitPane = new GIT_COMMIT_PANE( this );
+    m_auimgr.AddPane( m_gitCommitPane, EDA_PANE()
+                                               .Palette()
+                                               .Name( GitCommitPaneName() )
+                                               .Left()
+                                               .Layer( 1 )
+                                               .Position( 2 )
+                                               .Caption( _( "Version Control" ) )
+                                               .MinSize( wxSize( m_gitCommitPane->GetMinDockWidth(), -1 ) )
+                                               .PaneBorder( false )
+                                               .Floatable( false )
+                                               .Movable( false )
+                                               .CloseButton( true )
+                                               .Hide() );
+
+    if( m_showGitCommitPanel )
+        m_auimgr.GetPane( m_gitCommitPane ).Show();
+
+    // Refresh the changed-file list when the user returns to the project manager, since
+    // edits are made in the separate editor windows.
+    Bind( wxEVT_ACTIVATE,
+          [this]( wxActivateEvent& aEvent )
+          {
+              aEvent.Skip();
+
+              // Reading the status walks the repository, so only do it for a pane the user can
+              // actually see. Showing the pane refreshes it, so the gate cannot leave it stale.
+              if( aEvent.GetActive() && GitCommitPaneShown() )
+                  m_gitCommitPane->RefreshFileList();
+          } );
+
     wxSize client_size = GetClientSize();
     m_notebook = new wxAuiNotebook( this, wxID_ANY, wxPoint( client_size.x, client_size.y ),
                                     FromDIP( wxSize( 700, 590 ) ),
@@ -275,8 +344,22 @@ KICAD_MANAGER_FRAME::KICAD_MANAGER_FRAME( wxWindow* parent, const wxString& titl
     m_notebook->SetTabCtrlHeight( 0 );
     m_notebook->Thaw();
 
-    m_auimgr.AddPane( m_notebook, EDA_PANE().Canvas().Name( "Editors" ).Center().Caption( EDITORS_CAPTION )
-                                            .PaneBorder( false ).MinSize( m_notebook->GetBestSize() ) );
+    // The infobar shares a pane with the notebook, since the frame has no canvas to overlay it on
+    EDA_INFOBAR_PANEL* infoBarPanel = new EDA_INFOBAR_PANEL( this );
+
+    // Anchored to the panel so the bar spans the launcher pane, not the whole frame
+    m_infoBar = new WX_INFOBAR( infoBarPanel );
+
+    infoBarPanel->AddInfoBar( m_infoBar );
+    infoBarPanel->AddOtherItem( m_notebook );
+
+    m_auimgr.AddPane( infoBarPanel, EDA_PANE()
+                                            .Canvas()
+                                            .Name( "Editors" )
+                                            .Center()
+                                            .Caption( EDITORS_CAPTION )
+                                            .PaneBorder( false )
+                                            .MinSize( m_notebook->GetBestSize() ) );
 
     m_auimgr.Update();
 
@@ -329,6 +412,9 @@ KICAD_MANAGER_FRAME::~KICAD_MANAGER_FRAME()
     Pgm().GetNotificationsManager().UnregisterStatusBar( (KISTATUSBAR*) GetStatusBar() );
     Pgm().UnregisterLibraryLoadStatusBar( (KISTATUSBAR*) GetStatusBar() );
 
+    m_backendEvents.Reset();
+    m_connections.Reset();
+
     // Shutdown all running tools
     if( m_toolManager )
         m_toolManager->ShutdownAllTools();
@@ -336,9 +422,8 @@ KICAD_MANAGER_FRAME::~KICAD_MANAGER_FRAME()
     if( m_pcm )
         m_pcm->StopBackgroundUpdate();
 
-    // Stop update manager before tearing down the AUI framework. The update
-    // task runs on the thread pool and may call CallAfter on this frame, so it
-    // must complete before we uninitialize AUI or destroy child windows.
+    // Stop update manager before tearing down the AUI framework.  Its task can call CallAfter
+    // on this frame, so it must complete before we uninitialize AUI or destroy child windows
     m_updateManager.reset();
 
     delete m_actions;
@@ -389,8 +474,7 @@ void KICAD_MANAGER_FRAME::onNotebookPageCloseRequest( wxAuiNotebookEvent& evt )
 }
 
 
-wxStatusBar* KICAD_MANAGER_FRAME::OnCreateStatusBar( int number, long style, wxWindowID id,
-                                                     const wxString& name )
+wxStatusBar* KICAD_MANAGER_FRAME::OnCreateStatusBar( int number, long style, wxWindowID id, const wxString& name )
 {
     KISTATUSBAR* sb = new KISTATUSBAR( number, this, id,
                                        static_cast<KISTATUSBAR::STYLE_FLAGS>( KISTATUSBAR::NOTIFICATION_ICON
@@ -404,18 +488,22 @@ wxStatusBar* KICAD_MANAGER_FRAME::OnCreateStatusBar( int number, long style, wxW
         sbFieldSizes[i] = sb->GetStatusWidth( static_cast<int>( i ) );
 
     // Field 0 (the project path) is the only stretchable field so it uses all the leftover width
-    // before ellipsizing. Field 1 gets a fixed width sized to its watcher text; longer content
+    // before ellipsizing. Field 2 gets a fixed width sized to its watcher text; longer content
     // (archive progress) is ellipsized rather than allowed to steal the path's width.
     if( sbFieldCnt > 0 )
         sbFieldSizes[0] = -1;
 
+    // The workspace pill widens its field only while it is shown
     if( sbFieldCnt > 1 )
+        sbFieldSizes[1] = 0;
+
+    if( sbFieldCnt > 2 )
     {
         int margin = KIUI::GetTextSize( wxT( "XX" ), sb ).x;
         int watcherWidth = std::max( KIUI::GetTextSize( _( "Local path: monitoring folder changes" ), sb ).x,
                                      KIUI::GetTextSize( _( "Network path: not monitoring folder changes" ), sb ).x );
 
-        sbFieldSizes[1] = watcherWidth + margin;
+        sbFieldSizes[2] = watcherWidth + margin;
     }
 
     sb->SetStatusWidths( sbFieldCnt, sbFieldSizes.data() );
@@ -433,27 +521,28 @@ void KICAD_MANAGER_FRAME::CreatePCM()
     m_pcm = std::make_shared<PLUGIN_CONTENT_MANAGER>(
             [this]( int aUpdateCount )
             {
-                if( Pgm().m_Quitting )
-                    return;
-
-                m_pcmUpdateCount = aUpdateCount;
-
-                if( aUpdateCount > 0 )
-                {
-                    Pgm().GetNotificationsManager().CreateOrUpdate(
-                            wxS( "pcm" ),
-                            _( "PCM Updates Available" ),
-                            wxString::Format( _( "%d package update(s) available" ), aUpdateCount ),
-                            wxT( "" ) );
-                }
-                else
-                {
-                    Pgm().GetNotificationsManager().Remove( wxS( "pcm" ) );
-                }
-
+                // Runs on the update thread so the widget updates go to the UI thread
                 CallAfter(
-                        [this]()
+                        [this, aUpdateCount]()
                         {
+                            if( Pgm().m_Quitting )
+                                return;
+
+                            m_pcmUpdateCount = aUpdateCount;
+
+                            if( aUpdateCount > 0 )
+                            {
+                                Pgm().GetNotificationsManager().CreateOrUpdate(
+                                        wxS( "pcm" ),
+                                        _( "PCM Updates Available" ),
+                                        wxString::Format( _( "%d package update(s) available" ), aUpdateCount ),
+                                        wxT( "" ) );
+                            }
+                            else
+                            {
+                                Pgm().GetNotificationsManager().Remove( wxS( "pcm" ) );
+                            }
+
                             updatePcmButtonBadge();
                         } );
             });
@@ -488,7 +577,7 @@ void KICAD_MANAGER_FRAME::setupUIConditions()
 
     ACTION_MANAGER* manager = m_toolManager->GetActionManager();
 
-    wxASSERT( manager );
+    wxCHECK2( manager, return );
 
     auto activeProject =
             [this] ( const SELECTION& )
@@ -502,6 +591,7 @@ void KICAD_MANAGER_FRAME::setupUIConditions()
     activeProjectCond.Enable( activeProject );
 
     manager->SetConditions( ACTIONS::saveAs,                       activeProjectCond );
+    manager->SetConditions( ACTIONS::exportForOlderVersion, activeProjectCond );
     manager->SetConditions( KICAD_MANAGER_ACTIONS::closeProject,   activeProjectCond );
     manager->SetConditions( KICAD_MANAGER_ACTIONS::archiveProject, activeProjectCond );
     manager->SetConditions( KICAD_MANAGER_ACTIONS::newJobsetFile,  activeProjectCond );
@@ -514,6 +604,13 @@ void KICAD_MANAGER_FRAME::setupUIConditions()
             };
 
     manager->SetConditions( KICAD_MANAGER_ACTIONS::showLocalHistory, ACTION_CONDITIONS().Check( historyCond ) );
+
+    auto gitCommitPaneCond = [this]( const SELECTION& )
+    {
+        return GitCommitPaneShown();
+    };
+
+    manager->SetConditions( ACTIONS::showGitCommitPane, ACTION_CONDITIONS().Check( gitCommitPaneCond ) );
 
     // These are just here for text boxes, search boxes, etc. in places such as the standard
     // file dialogs.
@@ -534,7 +631,7 @@ wxWindow* KICAD_MANAGER_FRAME::GetToolCanvas() const
 APP_SETTINGS_BASE* KICAD_MANAGER_FRAME::config() const
 {
     APP_SETTINGS_BASE* ret = PgmTop().PgmSettings();
-    wxASSERT( ret );
+    wxCHECK( ret, nullptr );
     return ret;
 }
 
@@ -542,7 +639,7 @@ APP_SETTINGS_BASE* KICAD_MANAGER_FRAME::config() const
 KICAD_SETTINGS* KICAD_MANAGER_FRAME::kicadSettings() const
 {
     KICAD_SETTINGS* ret = dynamic_cast<KICAD_SETTINGS*>( config() );
-    wxASSERT( ret );
+    wxCHECK( ret, nullptr );
     return ret;
 }
 
@@ -626,6 +723,73 @@ void KICAD_MANAGER_FRAME::ReCreateTreePrj()
 }
 
 
+void KICAD_MANAGER_FRAME::onBackendEvent( const MDW_EVENT& aEvent )
+{
+    std::shared_ptr<MDW_SOURCE> source = MDW_CLIENT::Get().ProjectSource();
+    const wxString              project = source ? source->Info().locator : wxString();
+
+    if( std::optional<MDW_NOTICE> notice = MdwEventNotice( aEvent, project ) )
+        Pgm().GetNotificationsManager().CreateOrUpdate( notice->key, notice->title, notice->message );
+}
+
+
+void KICAD_MANAGER_FRAME::onConnectionChanged( const wxString& aProjectPath )
+{
+    if( aProjectPath != Prj().GetProjectFullName() )
+        return;
+
+    MDW_CONNECTION phase = MDW_CLIENT::Get().ProjectConnection( Prj() ).status.phase;
+
+    // A restarted backend reconnects before it settles, so CONNECTING is no outcome yet
+    if( phase == MDW_CONNECTION::CONNECTING )
+        return;
+
+    bool restarting = m_restartingProject == aProjectPath;
+    m_restartingProject = phase == MDW_CONNECTION::BACKEND_RESTARTING ? aProjectPath : wxString();
+
+    NOTIFICATIONS_MANAGER& notices = Pgm().GetNotificationsManager();
+
+    // Restart from the strip reconnects without passing through BACKEND_RESTARTING
+    if( phase == MDW_CONNECTION::ONLINE )
+        notices.Remove( wxS( "mdw-backend-stopped" ) );
+
+    if( restarting && phase == MDW_CONNECTION::ONLINE )
+    {
+        notices.CreateOrUpdate( wxS( "mdw-backend-reconnected" ), _( "Design Workspace" ),
+                                _( "The workspace backend stopped and has been reconnected." ) );
+    }
+    else if( restarting && phase == MDW_CONNECTION::BACKEND_STOPPED )
+    {
+        notices.Remove( wxS( "mdw-backend-reconnected" ) );
+        notices.CreateOrUpdate( wxS( "mdw-backend-stopped" ), _( "Design Workspace" ),
+                                _( "The workspace backend keeps stopping. Choose Restart to try again." ) );
+    }
+}
+
+
+void KICAD_MANAGER_FRAME::UpdateWorkspacePill()
+{
+    if( !m_workspacePill )
+        return;
+
+    bool enabled = Pgm().MdwFrameworkOrNull() != nullptr;
+
+    m_workspacePill->TrackProject( Prj().GetProjectFullName(), enabled,
+                                   [this]() -> wxString
+                                   {
+                                       return GetProjectFileName();
+                                   } );
+
+    // Notifications outlive a restart, so none a session raised may stay while integration is off. A restart
+    // cut short by turning it off never settles, so a later session's connect must not read as its outcome
+    if( !enabled )
+    {
+        Pgm().GetNotificationsManager().RemoveWithPrefix( wxS( "mdw-" ) );
+        m_restartingProject.clear();
+    }
+}
+
+
 const SEARCH_STACK& KICAD_MANAGER_FRAME::sys_search()
 {
     return PgmTop().SysSearch();
@@ -704,6 +868,24 @@ void KICAD_MANAGER_FRAME::DoWithAcceptedFiles()
 
 bool KICAD_MANAGER_FRAME::canCloseWindow( wxCloseEvent& aEvent )
 {
+    // Shutdown blocks must be determined and vetoed as early as possible, before any jobset prompt
+    if( isBlockableSessionEnd() )
+    {
+        for( size_t i = 0; i < m_notebook->GetPageCount(); i++ )
+        {
+            PANEL_JOBSET* jobset = dynamic_cast<PANEL_JOBSET*>( m_notebook->GetPage( i ) );
+
+            if( jobset && jobset->GetJobsFile()->GetDirty() )
+            {
+                KIPLATFORM::APP::SetShutdownBlockReason( this, _( "Jobset changes are unsaved" ) );
+                return false;
+            }
+        }
+
+        // Drop the reason a cancelled logoff left behind once its jobset has been saved
+        KIPLATFORM::APP::RemoveShutdownBlockReason( this );
+    }
+
     KICAD_SETTINGS* settings = kicadSettings();
     settings->m_OpenProjects = GetSettingsManager()->GetOpenProjects();
 
@@ -791,7 +973,7 @@ void KICAD_MANAGER_FRAME::SaveOpenJobSetsToLocalSettings( bool aIsExplicitUserSa
 
 void KICAD_MANAGER_FRAME::OnExit( wxCommandEvent& event )
 {
-    Close( true );
+    Close( false );
 }
 
 
@@ -802,11 +984,18 @@ bool KICAD_MANAGER_FRAME::CloseProject( bool aSave )
 
     // Abort any in-progress background load, since the threads depend on the project not changing.
     // Only a loaded kiface can have one: closing must not load (or fail to load) a kiface.
-    for( KIWAY::FACE_T face : { KIWAY::FACE_SCH, KIWAY::FACE_PCB } )
+    // Both preloads share the thread pool, so one waited out alone keeps the other's workers running
+    for( bool block : { false, true } )
     {
-        if( KIFACE* kiface = Kiway().KiFACE( face, false ) )
-            kiface->CancelPreload();
+        for( KIWAY::FACE_T face : { KIWAY::FACE_SCH, KIWAY::FACE_PCB } )
+        {
+            if( KIFACE* kiface = Kiway().KiFACE( face, false ) )
+                kiface->CancelPreload( block );
+        }
     }
+
+    // Notices name items of the project being closed
+    Pgm().GetNotificationsManager().RemoveWithPrefix( wxS( "mdw-" ) );
 
     // Save the project file for the currently loaded project.
     if( m_active_project )
@@ -866,6 +1055,12 @@ bool KICAD_MANAGER_FRAME::CloseProject( bool aSave )
         // Unregister the project saver before unloading the project to prevent
         // dangling references
         Kiway().LocalHistory().UnregisterSaver( &Prj() );
+
+        // Must run before the unload below, which releases the git session without waiting.
+        m_projectTreePane->WaitForGitOperations();
+
+        // A session outliving its project would keep its backend running and its git session stale
+        MDW_CLIENT::Get().CloseProject( GetProjectFileName() );
 
         mgr.UnloadProject( &Prj() );
     }
@@ -958,10 +1153,6 @@ bool KICAD_MANAGER_FRAME::LoadProject( const wxFileName& aProjectFileName )
         if( !AskOverrideLock( this, msg ) )
             return false;  // User clicked Cancel - abort project loading entirely
 
-        // Clear the lock so the load below can take it
-        LOCKFILE overridden( fullPath );
-        overridden.OverrideLock();
-
         lockOverrideGranted = true;
     }
 
@@ -977,7 +1168,9 @@ bool KICAD_MANAGER_FRAME::LoadProject( const wxFileName& aProjectFileName )
     // current extension. Be very careful with aProjectFileName vs. Prj().GetProjectPath()
     // from here on out.
 
-    Pgm().GetSettingsManager().LoadProject( fullPath );
+    // The load overrides the lock in place.  Releasing it here and taking it again there would
+    // delete and recreate the lock file, which fails on Windows while another handle is open.
+    Pgm().GetSettingsManager().LoadProject( fullPath, true, lockOverrideGranted );
 
     // Propagate lock override decision to the loaded project
     if( lockOverrideGranted )
@@ -1015,7 +1208,8 @@ bool KICAD_MANAGER_FRAME::LoadProject( const wxFileName& aProjectFileName )
         if( dlg.ShowModal() == wxID_YES )
         {
             // The dialog above is the confirmation, skip RestoreCommit's own prompt.
-            Kiway().LocalHistory().RestoreCommit( Prj().GetProjectPath(), head, this, false );
+            if( Kiway().LocalHistory().RestoreCommit( Prj().GetProjectPath(), head, this, false ) )
+                reloadProjectSettings();
         }
         else
         {
@@ -1033,6 +1227,9 @@ bool KICAD_MANAGER_FRAME::LoadProject( const wxFileName& aProjectFileName )
 
     m_projectTreePane->ReCreateTreePrj();
     m_historyPane->RefreshHistory( Prj().GetProjectPath() );
+
+    if( GitCommitPaneShown() )
+        m_gitCommitPane->RefreshFileList();
 
     for( const wxString& jobset : Prj().GetLocalSettings().m_OpenJobSets )
     {
@@ -1104,18 +1301,30 @@ void KICAD_MANAGER_FRAME::CreateNewProject( const wxFileName& aProjectFileName, 
             wxFileName destFileName( aProjectFileName );
             destFileName.SetExt( FILEEXT::ProjectFileExtension );
 
-            // Create a minimal project file if the template project file could not be copied
-            if( !wxFileName::FileExists( srcFileName )
-                || !wxCopyFile( srcFileName, destFileName.GetFullPath() ) )
+            const wxString dest = destFileName.GetFullPath();
+
+            // Without the template, the full write below creates the file from defaults
+            // wxCopyFile keeps the source mode, so a read-only install would give a read-only project
+            if( wxFileName::FileExists( srcFileName )
+                && ( !wxCopyFile( srcFileName, dest ) || !KIPLATFORM::IO::MakeWriteable( dest ) ) )
             {
-                wxFFile file( destFileName.GetFullPath(), "wb" );
-
-                if( file.IsOpened() )
-                    file.Write( wxT( "{\n}\n") );
-
-                // wxFFile dtor will close the file
+                wxRemoveFile( dest );
             }
         }
+    }
+
+    // Nothing else writes a project file until a real change, so a new one is written in full now.
+    // A slot already loaded holds another project's settings, which must not land in the new file
+    wxFileName projectFn( aProjectFileName );
+    projectFn.SetExt( FILEEXT::ProjectFileExtension );
+    projectFn.MakeAbsolute();
+
+    if( !GetSettingsManager()->GetProject( projectFn.GetFullPath() ) )
+    {
+        SCRATCH_PROJECT scratch( *GetSettingsManager(), projectFn.GetFullPath() );
+
+        if( scratch.IsValid() )
+            scratch.GetProject()->GetProjectFile().SaveToFile( projectFn.GetPath(), true );
     }
 
     // Create a "stub" for a schematic root sheet and a board if requested.
@@ -1188,9 +1397,8 @@ void KICAD_MANAGER_FRAME::CreateNewProject( const wxFileName& aProjectFileName, 
 
 void KICAD_MANAGER_FRAME::OnCompareProjectBranches( wxCommandEvent& event )
 {
-    git_repository* repo = ( m_projectTreePane && m_projectTreePane->m_TreeProject )
-                                   ? m_projectTreePane->m_TreeProject->GetGitRepo()
-                                   : nullptr;
+    std::shared_ptr<KIGIT_COMMON> gitCommon = Prj().GetGitCommon();
+    git_repository*               repo = gitCommon->GetRepo();
 
     if( !repo )
     {
@@ -1201,46 +1409,17 @@ void KICAD_MANAGER_FRAME::OnCompareProjectBranches( wxCommandEvent& event )
         return;
     }
 
-    // Seed the picker with the conventional "MR" pair: an integration branch
-    // (main/master) as the base, the current branch as the head. Resolve the
-    // current branch from HEAD so a checked-out feature branch lands at
-    // index 1 (where DIALOG_GIT_MR_REVIEW selects its head ref) instead of
-    // the literal "HEAD" string.
-    wxString currentBranch;
-    git_reference* head = nullptr;
-
-    if( git_repository_head( &head, repo ) == 0 )
-    {
-        const char* shorthand = git_reference_shorthand( head );
-
-        if( shorthand && *shorthand )
-            currentBranch = wxString::FromUTF8( shorthand );
-
-        git_reference_free( head );
-    }
-
     std::vector<wxString> refs;
 
-    auto pushUnique = [&]( const wxString& aRef )
-    {
-        if( aRef.IsEmpty() )
-            return;
+    // libgit2 is not safe for concurrent use of one repository, so read the refs under the git
+    // action lock. If a background operation holds it, fall back to HEAD.
+    if( KIGIT::ACTION_LOCK lock = gitCommon->TryLockActionLocal(); lock.owns_lock() )
+        refs = KIGIT::CompareBranchRefs( *gitCommon );
 
-        for( const wxString& existing : refs )
-        {
-            if( existing == aRef )
-                return;
-        }
+    if( refs.empty() )
+        refs.push_back( wxS( "HEAD" ) );
 
-        refs.push_back( aRef );
-    };
-
-    pushUnique( wxS( "main" ) );
-    pushUnique( wxS( "master" ) );
-    pushUnique( currentBranch );
-    pushUnique( wxS( "HEAD" ) );
-
-    DIALOG_GIT_MR_REVIEW dlg( this, repo, refs );
+    DIALOG_GIT_MR_REVIEW dlg( this, gitCommon, refs );
     dlg.ShowModal();
 }
 
@@ -1321,6 +1500,15 @@ void KICAD_MANAGER_FRAME::CommonSettingsChanged( int aFlags )
     }
 
     m_projectTreePane->ReCreateTreePrj();
+
+    // The tree rebuild above does not reach the panel.
+    if( m_gitCommitPane )
+    {
+        m_gitCommitPane->RefreshFileList();
+        m_gitCommitPane->ReloadAdvancedWindow();
+    }
+
+    UpdateWorkspacePill();
 }
 
 
@@ -1377,12 +1565,9 @@ void KICAD_MANAGER_FRAME::ProjectChanged()
 
     // Register project file saver. Ensures project file participates in
     // autosave history commits without affecting dirty state.
-    Kiway().LocalHistory().RegisterSaver( &Prj(),
-            [this]( const wxString& aProjectPath, std::vector<HISTORY_FILE_DATA>& aFileData )
-            {
-                Prj().SaveToHistory( aProjectPath, aFileData );
-            },
-            Prj().GetHistoryLifetimeToken() );
+    Kiway().LocalHistory().RegisterProjectSaver( &Prj() );
+
+    UpdateWorkspacePill();
 }
 
 
@@ -1396,6 +1581,7 @@ void KICAD_MANAGER_FRAME::LoadSettings( APP_SETTINGS_BASE* aCfg )
 
     m_leftWinWidth = settings->m_LeftWinWidth;
     m_showHistoryPanel = settings->m_ShowHistoryPanel;
+    m_showGitCommitPanel = settings->m_ShowGitCommitPanel;
 }
 
 
@@ -1409,6 +1595,7 @@ void KICAD_MANAGER_FRAME::SaveSettings( APP_SETTINGS_BASE* aCfg )
 
     settings->m_LeftWinWidth = m_projectTreePane->GetSize().x;
     settings->m_ShowHistoryPanel = m_historyPane && m_auimgr.GetPane( m_historyPane ).IsShown();
+    settings->m_ShowGitCommitPanel = GitCommitPaneShown();
 
     if( !m_isClosing )
         settings->m_OpenProjects = GetSettingsManager()->GetOpenProjects();
@@ -1538,6 +1725,14 @@ void KICAD_MANAGER_FRAME::ToggleLocalHistory()
 }
 
 
+void KICAD_MANAGER_FRAME::reloadProjectSettings()
+{
+    // Editors take the project settings from memory, which still hold what the restore replaced
+    Prj().GetProjectFile().LoadFromFile( Prj().GetProjectPath() );
+    Prj().GetLocalSettings().LoadFromFile( Prj().GetProjectPath() );
+}
+
+
 void KICAD_MANAGER_FRAME::RestoreCommitFromHistory( const wxString& aHash )
 {
     if( !Kiway().PlayersClose( true ) )
@@ -1546,6 +1741,7 @@ void KICAD_MANAGER_FRAME::RestoreCommitFromHistory( const wxString& aHash )
     if( Kiway().LocalHistory().RestoreCommit( Prj().GetProjectPath(), aHash, this ) )
     {
         m_restoredFromHistory = true;  // Mark editors dirty when they reopen
+        reloadProjectSettings();
     }
 
     m_projectTreePane->ReCreateTreePrj();
@@ -2009,4 +2205,266 @@ void KICAD_MANAGER_FRAME::checkQuitWithLastEditor()
         return;
 
     Close( false );
+}
+
+
+void KICAD_MANAGER_FRAME::ToggleGitCommitPane()
+{
+    wxAuiPaneInfo& pane = m_auimgr.GetPane( m_gitCommitPane );
+    bool           show = !pane.IsShown();
+
+    pane.Show( show );
+
+    if( show )
+        m_gitCommitPane->RefreshFileList();
+
+    m_auimgr.Update();
+}
+
+
+bool KICAD_MANAGER_FRAME::GitCommitPaneShown()
+{
+    return m_gitCommitPane && m_auimgr.GetPane( m_gitCommitPane ).IsShown();
+}
+
+
+void KICAD_MANAGER_FRAME::ShowWorkspaceItem( const wxString& aItemId )
+{
+    if( m_gitCommitPane )
+        m_gitCommitPane->ShowWorkspaceItem( aItemId );
+}
+
+
+bool KICAD_MANAGER_FRAME::OpenProjectTreeFile( const wxString& aPath )
+{
+    TREE_FILE_TYPE type = PROJECT_TREE_PANE::FileType( aPath );
+
+    if( type == TREE_FILE_TYPE::UNKNOWN )
+        return false;
+
+    // The tree's root is the open project, whose activation does nothing
+    if( type == TREE_FILE_TYPE::LEGACY_PROJECT || type == TREE_FILE_TYPE::JSON_PROJECT )
+    {
+        if( aPath != GetProjectFileName() )
+            LoadProject( aPath );
+
+        return true;
+    }
+
+    OpenProjectTreeFile( aPath, type );
+    return true;
+}
+
+
+bool KICAD_MANAGER_FRAME::OpenLibraryPart( FRAME_T aEditor, const LIB_ID& aId )
+{
+    std::string packet = aId.Format().c_str();
+
+    if( aEditor == FRAME_SCH_SYMBOL_EDITOR )
+    {
+        GetToolManager()->RunAction( KICAD_MANAGER_ACTIONS::editSymbols );
+        Kiway().ExpressMail( FRAME_SCH_SYMBOL_EDITOR, MAIL_SCH_EDIT_LIBID, packet );
+        return true;
+    }
+
+    if( aEditor == FRAME_FOOTPRINT_EDITOR )
+    {
+        GetToolManager()->RunAction( KICAD_MANAGER_ACTIONS::editFootprints );
+        Kiway().ExpressMail( FRAME_FOOTPRINT_EDITOR, MAIL_FP_EDIT_LIBID, packet );
+        return true;
+    }
+
+    return false;
+}
+
+
+/**
+ * Scan a schematic file hierarchy to collect all sheet file paths.
+ *
+ * This performs a lightweight text scan of schematic files to find sheet references
+ * without fully loading the schematic. Used to determine if a file is part of the
+ * project hierarchy before deciding how to open it.
+ *
+ * @param aRootSchematic Full path to the root schematic file
+ * @param aSheetFiles Set to populate with all schematic file paths in the hierarchy
+ */
+static void ScanSchematicHierarchy( const wxString& aRootSchematic,
+                                    std::set<wxString>& aSheetFiles )
+{
+    if( aSheetFiles.count( aRootSchematic ) )
+        return;
+
+    aSheetFiles.insert( aRootSchematic );
+
+    wxTextFile file;
+
+    if( !file.Open( aRootSchematic ) )
+        return;
+
+    wxFileName rootFn( aRootSchematic );
+    wxString   rootDir = rootFn.GetPath();
+
+    // Look for: (property "Sheetfile" "filename.kicad_sch"
+    wxRegEx sheetfileRe( "\\(property\\s+\"Sheetfile\"\\s+\"([^\"]+)\"" );
+
+    for( wxString line = file.GetFirstLine(); !file.Eof(); line = file.GetNextLine() )
+    {
+        if( sheetfileRe.Matches( line ) )
+        {
+            wxString sheetFile = sheetfileRe.GetMatch( line, 1 );
+
+            // Resolve relative path
+            wxFileName sheetFn( sheetFile );
+
+            if( !sheetFn.IsAbsolute() )
+                sheetFn.MakeAbsolute( rootDir );
+
+            wxString fullPath = sheetFn.GetFullPath();
+
+            if( wxFileExists( fullPath ) )
+                ScanSchematicHierarchy( fullPath, aSheetFiles );
+        }
+    }
+}
+
+
+void KICAD_MANAGER_FRAME::OpenProjectTreeFile( const wxString& aPath, TREE_FILE_TYPE aType )
+{
+    wxString      fullFileName = aPath;
+    std::string   packet;
+    TOOL_MANAGER* toolMgr = GetToolManager();
+    KIWAY&        kiway = Kiway();
+
+    switch( aType )
+    {
+    case TREE_FILE_TYPE::JOBSET_FILE:
+        OpenJobsFile( fullFileName );
+
+        break;
+
+    case TREE_FILE_TYPE::LEGACY_SCHEMATIC:
+    case TREE_FILE_TYPE::SEXPR_SCHEMATIC:
+    {
+        wxString rootSchematic = SchFileName();
+
+        if( rootSchematic.IsEmpty() )
+            rootSchematic = SchLegacyFileName();
+
+        if( fullFileName == rootSchematic )
+        {
+            toolMgr->RunAction( KICAD_MANAGER_ACTIONS::editSchematic );
+        }
+        else
+        {
+            // Check if this file is part of the project hierarchy by scanning the schematic files
+            std::set<wxString> hierarchyFiles;
+
+            if( !rootSchematic.IsEmpty() && wxFileExists( rootSchematic ) )
+                ScanSchematicHierarchy( rootSchematic, hierarchyFiles );
+
+            // Flat designs keep every page in its own top-level sheet file
+            for( const TOP_LEVEL_SHEET_INFO& info : Prj().GetProjectFile().GetTopLevelSheets() )
+            {
+                wxFileName topSheet( info.filename );
+                topSheet.MakeAbsolute( Prj().GetProjectPath() );
+
+                if( topSheet.FileExists() )
+                    ScanSchematicHierarchy( topSheet.GetFullPath(), hierarchyFiles );
+            }
+
+            bool isInHierarchy = hierarchyFiles.count( fullFileName ) > 0;
+
+            if( isInHierarchy )
+            {
+                // Open root schematic and navigate to the target sheet
+                KIWAY_PLAYER* schFrame = kiway.Player( FRAME_SCH, false );
+
+                if( !schFrame )
+                {
+                    // Launch eeschema with the root schematic
+                    toolMgr->RunAction( KICAD_MANAGER_ACTIONS::editSchematic );
+                    schFrame = kiway.Player( FRAME_SCH, false );
+                }
+
+                if( schFrame )
+                {
+                    packet = fullFileName.ToStdString();
+                    kiway.ExpressMail( FRAME_SCH, MAIL_SCH_NAVIGATE_TO_SHEET, packet );
+                }
+            }
+            else
+            {
+                // Not in hierarchy, open as standalone schematic
+                toolMgr->RunAction<wxString*>( KICAD_MANAGER_ACTIONS::editOtherSch, &fullFileName );
+            }
+        }
+
+        break;
+    }
+
+    case TREE_FILE_TYPE::LEGACY_PCB:
+    case TREE_FILE_TYPE::SEXPR_PCB:
+        // Boards not part of the project are opened in a separate process.
+        if( fullFileName == PcbFileName() || fullFileName == PcbLegacyFileName() )
+            toolMgr->RunAction( KICAD_MANAGER_ACTIONS::editPCB );
+        else
+            toolMgr->RunAction<wxString*>( KICAD_MANAGER_ACTIONS::editOtherPCB, &fullFileName );
+
+        break;
+
+    case TREE_FILE_TYPE::GERBER:
+    case TREE_FILE_TYPE::GERBER_JOB_FILE:
+    case TREE_FILE_TYPE::DRILL:
+    case TREE_FILE_TYPE::DRILL_NC:
+    case TREE_FILE_TYPE::DRILL_XNC:
+        toolMgr->RunAction<wxString*>( KICAD_MANAGER_ACTIONS::viewGerbers, &fullFileName );
+        break;
+
+    case TREE_FILE_TYPE::HTML:
+        wxLaunchDefaultBrowser( fullFileName );
+        break;
+
+    case TREE_FILE_TYPE::PDF:
+        OpenPDF( fullFileName );
+        break;
+
+    case TREE_FILE_TYPE::NET:
+    case TREE_FILE_TYPE::TXT:
+    case TREE_FILE_TYPE::MD:
+    case TREE_FILE_TYPE::REPORT:
+        toolMgr->RunAction<wxString*>( KICAD_MANAGER_ACTIONS::openTextEditor, &fullFileName );
+        break;
+
+    case TREE_FILE_TYPE::DRAWING_SHEET:
+        toolMgr->RunAction<wxString*>( KICAD_MANAGER_ACTIONS::editDrawingSheet, &fullFileName );
+        break;
+
+    case TREE_FILE_TYPE::FOOTPRINT_FILE:
+        toolMgr->RunAction( KICAD_MANAGER_ACTIONS::editFootprints );
+        packet = fullFileName.ToStdString();
+        kiway.ExpressMail( FRAME_FOOTPRINT_EDITOR, MAIL_FP_EDIT, packet );
+        break;
+
+    case TREE_FILE_TYPE::SCHEMATIC_LIBFILE:
+    case TREE_FILE_TYPE::SEXPR_SYMBOL_LIB_FILE:
+        toolMgr->RunAction( KICAD_MANAGER_ACTIONS::editSymbols );
+        packet = fullFileName.ToStdString();
+        kiway.ExpressMail( FRAME_SCH_SYMBOL_EDITOR, MAIL_LIB_EDIT, packet );
+        break;
+
+    default:
+        wxLaunchDefaultApplication( fullFileName );
+        break;
+    }
+}
+
+
+void KICAD_MANAGER_FRAME::ShowGitHistory()
+{
+    if( m_gitCommitPane )
+    {
+        // A hidden pane is not refreshed on project load, so it may still hold the previous session
+        m_gitCommitPane->RefreshFileList();
+        m_gitCommitPane->ShowHistory();
+    }
 }

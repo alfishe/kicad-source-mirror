@@ -25,6 +25,7 @@
 #include <sch_field.h>
 #include <sch_screen.h>
 #include <sch_sheet.h>
+#include <sch_sheet_path.h>
 #include <sch_symbol.h>
 #include <settings/settings_manager.h>
 
@@ -310,6 +311,132 @@ BOOST_AUTO_TEST_CASE( AddedFieldSurfacesAsDelta )
     BOOST_REQUIRE( rd );
     BOOST_CHECK( rd->before.GetType() == DIFF_VALUE::T::STRING );
     BOOST_CHECK( rd->after.GetType() == DIFF_VALUE::T::NONE );
+}
+
+
+static bool findSheetPath( const SCH_SHEET* aSheet, const SCHEMATIC& aSchematic, SCH_SHEET_PATH& aPath )
+{
+    for( const SCH_SHEET_PATH& candidate : aSchematic.Hierarchy() )
+    {
+        if( candidate.Last() == aSheet )
+        {
+            aPath = candidate;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+
+BOOST_AUTO_TEST_CASE( SheetCustomPropertyResolvesAsTextVariable )
+{
+    m_sheet->SetCustomProperty( wxS( "Vendor" ), wxS( "Acme" ) );
+
+    SCH_SHEET_PATH path;
+    BOOST_REQUIRE( findSheetPath( m_sheet, *m_schematic, path ) );
+
+    wxString token = wxS( "PROPERTY.Vendor" );
+    BOOST_REQUIRE( m_sheet->ResolveTextVar( &path, &token, 0 ) );
+    BOOST_CHECK_EQUAL( token, wxS( "Acme" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( SheetUserFieldResolvesAsPropertyTextVariable )
+{
+    m_sheet->AddField( SCH_FIELD( m_sheet, FIELD_T::SHEET_USER, wxS( "Owner" ) ) )->SetText( wxS( "Bob" ) );
+
+    SCH_SHEET_PATH path;
+    BOOST_REQUIRE( findSheetPath( m_sheet, *m_schematic, path ) );
+
+    wxString token = wxS( "PROPERTY.Owner" );
+    BOOST_REQUIRE( m_sheet->ResolveTextVar( &path, &token, 0 ) );
+    BOOST_CHECK_EQUAL( token, wxS( "Bob" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( SymbolPropertyTextVarPrefersLiteralUnderscoreName )
+{
+    SCH_SYMBOL* symbol = makeSymbol( std::nullopt );
+
+    SCH_SHEET_PATH path;
+    BOOST_REQUIRE( findSheetPath( m_sheet, *m_schematic, path ) );
+
+    symbol->SetCustomProperty( wxS( "My_Property" ), wxS( "literal" ) );
+    symbol->SetCustomProperty( wxS( "My Property" ), wxS( "spaced" ) );
+
+    wxString token = wxS( "PROPERTY.My_Property" );
+    BOOST_REQUIRE( symbol->ResolveTextVar( &path, &token, 0 ) );
+    BOOST_CHECK_EQUAL( token, wxS( "literal" ) );
+
+    symbol->ClearCustomProperties();
+    symbol->SetCustomProperty( wxS( "My_Property" ), wxS( "literal-only" ) );
+
+    token = wxS( "PROPERTY.My_Property" );
+    BOOST_REQUIRE( symbol->ResolveTextVar( &path, &token, 0 ) );
+    BOOST_CHECK_EQUAL( token, wxS( "literal-only" ) );
+
+    symbol->ClearCustomProperties();
+    symbol->SetCustomProperty( wxS( "My Property" ), wxS( "spaced-only" ) );
+
+    token = wxS( "PROPERTY.My_Property" );
+    BOOST_REQUIRE( symbol->ResolveTextVar( &path, &token, 0 ) );
+    BOOST_CHECK_EQUAL( token, wxS( "spaced-only" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( SheetPropertyTextVarPrefersLiteralUnderscoreName )
+{
+    SCH_SHEET_PATH path;
+    BOOST_REQUIRE( findSheetPath( m_sheet, *m_schematic, path ) );
+
+    m_sheet->SetCustomProperty( wxS( "My_Property" ), wxS( "literal" ) );
+    m_sheet->SetCustomProperty( wxS( "My Property" ), wxS( "spaced" ) );
+
+    wxString token = wxS( "PROPERTY.My_Property" );
+    BOOST_REQUIRE( m_sheet->ResolveTextVar( &path, &token, 0 ) );
+    BOOST_CHECK_EQUAL( token, wxS( "literal" ) );
+
+    m_sheet->ClearCustomProperties();
+    m_sheet->SetCustomProperty( wxS( "My_Property" ), wxS( "literal-only" ) );
+
+    token = wxS( "PROPERTY.My_Property" );
+    BOOST_REQUIRE( m_sheet->ResolveTextVar( &path, &token, 0 ) );
+    BOOST_CHECK_EQUAL( token, wxS( "literal-only" ) );
+
+    m_sheet->ClearCustomProperties();
+    m_sheet->SetCustomProperty( wxS( "My Property" ), wxS( "spaced-only" ) );
+
+    token = wxS( "PROPERTY.My_Property" );
+    BOOST_REQUIRE( m_sheet->ResolveTextVar( &path, &token, 0 ) );
+    BOOST_CHECK_EQUAL( token, wxS( "spaced-only" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( SymbolAutocompleteIncludesCustomProperties )
+{
+    SCH_SYMBOL symbol;
+    symbol.SetCustomProperty( wxS( "Vendor" ), wxS( "Acme" ) );
+    symbol.SetCustomProperty( wxS( "My Property" ), wxS( "value" ) );
+
+    wxArrayString vars;
+    symbol.GetContextualTextVars( &vars );
+
+    BOOST_CHECK( vars.Index( wxS( "PROPERTY.Vendor" ) ) != wxNOT_FOUND );
+    BOOST_CHECK( vars.Index( wxS( "PROPERTY.My_Property" ) ) != wxNOT_FOUND );
+}
+
+
+BOOST_AUTO_TEST_CASE( SheetAutocompleteIncludesCustomProperties )
+{
+    m_sheet->SetCustomProperty( wxS( "Vendor" ), wxS( "Acme" ) );
+    m_sheet->SetCustomProperty( wxS( "My Property" ), wxS( "value" ) );
+
+    wxArrayString vars;
+    m_sheet->GetContextualTextVars( &vars );
+
+    BOOST_CHECK( vars.Index( wxS( "PROPERTY.Vendor" ) ) != wxNOT_FOUND );
+    BOOST_CHECK( vars.Index( wxS( "PROPERTY.My_Property" ) ) != wxNOT_FOUND );
 }
 
 

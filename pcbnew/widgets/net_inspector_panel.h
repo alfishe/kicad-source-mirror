@@ -19,7 +19,6 @@
 
 #pragma once
 
-#include <bitmaps.h>
 #include <widgets/bitmap_button.h>
 #include <widgets/wx_dataviewctrl.h>
 
@@ -56,6 +55,11 @@ public:
     virtual void OnParentSetupChanged() {};
 
     /**
+     * Rebuild every net after a netlist update moved items between nets
+     */
+    virtual void OnNetlistUpdated() {}
+
+    /**
      * Save the net inspector settings - called from EDA_EDIT_FRAME when hiding the panel
      */
     virtual void SaveSettings() {};
@@ -67,8 +71,10 @@ public:
 
     /**
      * Notification from file loader when board changed and connectivity rebuilt
+     *
+     * @param aBoardLoaded false for the blank board left by a failed load, which owns no project settings
      */
-    virtual void OnBoardChanged() {}
+    virtual void OnBoardChanged( bool aBoardLoaded ) {}
 
 protected:
     // User-driven UI events (override in derrived classes as required)

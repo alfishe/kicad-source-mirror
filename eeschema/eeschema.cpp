@@ -31,6 +31,7 @@
 #include <api/headless_symbol_editor_context.h>
 #include <core/json_serializers.h>
 #include <pgm_base.h>
+#include <libraries/library_preload_gate.h>
 #include <kiface_base.h>
 #include <background_jobs_monitor.h>
 #include <cli_progress_reporter.h>
@@ -39,11 +40,13 @@
 #include "eeschema_jobs_handler.h"
 #include "eeschema_helpers.h"
 #include <diff_merge/diff_doc_kind.h>
+#include <diff_merge/sym_lib_differ.h>
 #include <reporter.h>
 #include "git/kigit_sch_merge.h"
 #include "git/kigit_sym_lib_merge.h"
 #include <git/kigit_driver_registry.h>
 #include <eeschema_settings.h>
+#include <footprint_filter.h>
 #include <sch_edit_frame.h>
 #include <libraries/symbol_library_adapter.h>
 #include <symbol_edit_frame.h>
@@ -64,7 +67,9 @@
 #include <string_utils.h>
 #include <trace_helpers.h>
 #include <thread_pool.h>
-#include <kiface_ids.h>
+#include <kiface_services.h>
+#include <mdw_placed_parts.h>
+#include <symbol_library_query.h>
 #include <widgets/kistatusbar.h>
 #include <netlist_exporters/netlist_exporter_kicad.h>
 #include <wx/ffile.h>
@@ -108,84 +113,16 @@ static int eeschemaMergeExport( int aKind, const wxString& aAncestor, const wxSt
 static int eeschemaOpenDiffDialogExport( int aKind, const wxString& aFileA, const wxString& aFileB,
                                          const wxString& aLabelA, const wxString& aLabelB,
                                          wxWindow* aParent, REPORTER* aReporter );
+static KICAD_DIFF::DIFF_CANVAS_CONTEXT*
+eeschemaAttachDiffCanvasesExport( int aKind, const wxString& aFileA, const wxString& aFileB,
+                                  WIDGET_DIFF_CANVAS* aBefore, WIDGET_DIFF_CANVAS* aAfter,
+                                  KICAD_DIFF::DOCUMENT_DIFF* aDiff, REPORTER* aReporter );
 
 
-
-// TODO: This should move out of this file
-static std::unique_ptr<SCHEMATIC> readSchematicFromFile( const std::string& aFilename )
-{
-    IO_RELEASER<SCH_IO> pi( SCH_IO_MGR::FindPlugin( SCH_IO_MGR::SCH_KICAD ) );
-    std::unique_ptr<SCHEMATIC> schematic = std::make_unique<SCHEMATIC>( nullptr );
-
-    SETTINGS_MANAGER& manager = Pgm().GetSettingsManager();
-
-    wxFileName pro( aFilename );
-    pro.SetExt( FILEEXT::ProjectFileExtension );
-    pro.MakeAbsolute();
-    wxString projectPath = pro.GetFullPath();
-
-    PROJECT* project = manager.GetProject( projectPath );
-
-    if( !project )
-    {
-        manager.LoadProject( projectPath, true );
-        project = manager.GetProject( projectPath );
-    }
-
-    schematic->Reset();
-    schematic->SetProject( project );
-    SCH_SHEET* rootSheet = pi->LoadSchematicFile( aFilename, schematic.get() );
-
-    if( !rootSheet )
-        return nullptr;
-
-    std::vector<SCH_SHEET*> topLevelSheets = schematic->GetTopLevelSheets();
-    bool rootIsTopLevel = std::find( topLevelSheets.begin(), topLevelSheets.end(), rootSheet )
-                          != topLevelSheets.end();
-    bool rootIsVirtualRoot = rootSheet == &schematic->Root() || rootSheet->IsVirtualRootSheet();
-
-    if( !rootIsTopLevel && !rootIsVirtualRoot )
-        schematic->SetTopLevelSheets( { rootSheet } );
-
-    SCH_SCREENS screens( schematic->Root() );
-
-    for( SCH_SCREEN* screen = screens.GetFirst(); screen; screen = screens.GetNext() )
-        screen->UpdateLocalLibSymbolLinks();
-
-    SCH_SHEET_LIST sheets = schematic->Hierarchy();
-
-    // Restore all of the loaded symbol instances from the root sheet screen.
-    sheets.UpdateSymbolInstanceData( schematic->RootScreen()->GetSymbolInstances() );
-
-    if( schematic->RootScreen()->GetFileFormatVersionAtLoad() < 20230221 )
-    {
-        for( SCH_SCREEN* screen = screens.GetFirst(); screen; screen = screens.GetNext() )
-            screen->FixLegacyPowerSymbolMismatches();
-    }
-
-    for( SCH_SCREEN* screen = screens.GetFirst(); screen; screen = screens.GetNext() )
-        screen->MigrateSimModels();
-
-    // NOTE: This is required for multi-unit symbols to be correct
-    for( SCH_SHEET_PATH& sheet : sheets )
-        sheet.UpdateAllScreenReferences();
-
-    // TODO: this must handle SchematicCleanup somehow.  The original version didn't because
-    // it knew that QA test cases were saved in a clean state.
-
-    // TODO: does this need to handle PruneOrphanedSymbolInstances() and
-    // PruneOrphanedSheetInstances()?
-
-    schematic->ConnectionGraph()->Recalculate( sheets, true );
-
-    return schematic;
-}
-
-
-// TODO: This should move out of this file
 bool generateSchematicNetlist( const wxString& aFilename, std::string& aNetlist, KIWAY* aKiway )
 {
-    std::unique_ptr<SCHEMATIC> schematic = readSchematicFromFile( aFilename.ToStdString() );
+    // Same loader as kicad-cli sch export netlist so both name nets identically
+    std::unique_ptr<SCHEMATIC> schematic( EESCHEMA_HELPERS::LoadSchematic( aFilename, false, false ) );
 
     if( !schematic )
         return false;
@@ -200,14 +137,316 @@ bool generateSchematicNetlist( const wxString& aFilename, std::string& aNetlist,
 }
 
 
+/**
+ * Return the project whose symbol libraries the kiface-level symbol services work with.
+ */
+static PROJECT* symbolLibraryProject()
+{
+    PROJECT* project = nullptr;
+
+    if( wxTheApp )
+    {
+        wxWindow* focus = wxWindow::FindFocus();
+        wxWindow* top = focus ? wxGetTopLevelParent( focus ) : wxTheApp->GetTopWindow();
+
+        if( top )
+        {
+            if( KIWAY_HOLDER* holder = dynamic_cast<KIWAY_HOLDER*>( top ) )
+                project = &holder->Prj();
+        }
+    }
+
+    if( !project )
+        project = &Pgm().GetSettingsManager().Prj();
+
+    return project;
+}
+
+
+/**
+ * Whether a footprint reference names @a aFootprint.
+ *
+ * The library item names must agree:
+ *
+ * If both sides have a nickname it must match.
+ * If the reference has no nickname it matches any footprint nickname.
+ *
+ * Matching is case-insensitive, like the rest of the library item name comparisons.
+ */
+static bool footprintReferenceMatches( const LIB_ID& aReference, const LIB_ID& aFootprint )
+{
+    if( !aReference.GetUniStringLibItemName().IsSameAs( aFootprint.GetUniStringLibItemName(), false ) )
+        return false;
+
+    if( !aReference.GetLibNickname().empty() && !aFootprint.GetLibNickname().empty()
+        && !aReference.GetUniStringLibNickname().IsSameAs( aFootprint.GetUniStringLibNickname(), false ) )
+    {
+        return false;
+    }
+
+    return true;
+}
+
+
+/**
+ * Whether any footprint filter of a symbol selects a given footprint.
+ *
+ * If it does, the matching filter is stored in @a aMatch.
+ */
+static bool symbolFilterMatchesFootprint( const LIB_SYMBOL& aSymbol, const LIB_ID& aFootprint,
+                                          FOOTPRINT_USER_MATCH& aMatch )
+{
+    for( const wxString& filter : aSymbol.GetFPFilters() )
+    {
+        if( filter.IsEmpty() )
+            continue;
+
+        EDA_PATTERN_MATCH_WILDCARD_ANCHORED matcher;
+        matcher.SetPattern( filter.Lower() );
+
+        if( FootprintFilterMatchesName( matcher, aFootprint.GetUniStringLibNickname(),
+                                        aFootprint.GetUniStringLibItemName() ) )
+        {
+            aMatch.m_MatchedFilter = filter;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+
+/**
+ * Return the footprint field text in effect for a symbol.
+ *
+ * As in LIB_SYMBOL::Flatten(), the nearest non-empty footprint field in the inheritance
+ * chain wins.
+ */
+static wxString effectiveFootprintText( const LIB_SYMBOL& aSymbol )
+{
+    if( const SCH_FIELD* field = aSymbol.GetField( FIELD_T::FOOTPRINT ) )
+    {
+        if( !field->GetText().IsEmpty() )
+            return field->GetText();
+    }
+
+    if( std::shared_ptr<LIB_SYMBOL> parent = aSymbol.GetParent().lock() )
+        return effectiveFootprintText( *parent );
+
+    return wxEmptyString;
+}
+
+
+/**
+ * Whether one of the pin maps of @a aSymbol is bound to @a aFootprint; collects the names of
+ * the bound maps in @a aMatch.
+ *
+ * The pin maps and the associated footprints are a coupled bundle: each association pairs a
+ * footprint with the named map that resolves the symbol's pins onto its pads.  A symbol that
+ * binds a map to the footprint uses that footprint even when its footprint field names
+ * something else, or nothing at all.
+ */
+static bool symbolPinMapsBindFootprint( const LIB_SYMBOL& aSymbol, const LIB_ID& aFootprint,
+                                        FOOTPRINT_USER_MATCH& aMatch )
+{
+    for( const ASSOCIATED_FOOTPRINT& associated : aSymbol.GetEffectiveAssociatedFootprints() )
+    {
+        // A symbol can bind several maps, to the same footprint or to different ones.
+        if( footprintReferenceMatches( associated.m_FootprintLibId, aFootprint ) )
+            aMatch.m_MatchedPinMaps.push_back( associated.m_MapName );
+    }
+
+    return !aMatch.m_MatchedPinMaps.empty();
+}
+
+
+/**
+ * Whether the footprint field of @a aSymbol names @a aFootprint; sets the footprint field flag
+ * in @a aMatch.
+ */
+static bool symbolFootprintFieldNamesFootprint( const LIB_SYMBOL& aSymbol, const LIB_ID& aFootprint,
+                                                FOOTPRINT_USER_MATCH& aMatch )
+{
+    LIB_ID fieldId;
+
+    if( fieldId.Parse( effectiveFootprintText( aSymbol ) ) == -1
+        && footprintReferenceMatches( fieldId, aFootprint ) )
+    {
+        aMatch.m_MatchesFootprintField = true;
+        return true;
+    }
+
+    return false;
+}
+
+
+/**
+ * Return how @a aSymbol uses @a aFootprint, or nothing when it doesn't.
+ *
+ * A symbol can use a footprint in three independent ways: a footprint filter selects it, its
+ * footprint field names it, or one of its pin maps is bound to it.  The match reports every
+ * way that applies, so that the caller can list a symbol for one of them and still say which
+ * others it has.
+ */
+static std::optional<FOOTPRINT_USER_MATCH> symbolUsesFootprint( const LIB_SYMBOL& aSymbol,
+                                                                const LIB_ID& aFootprint )
+{
+    FOOTPRINT_USER_MATCH match;
+    match.m_Symbol = aSymbol.GetLibId();
+
+    // Every predicate is evaluated: the match feeds the filter and the two flags alike.
+    const bool byFilter = symbolFilterMatchesFootprint( aSymbol, aFootprint, match );
+    const bool byField = symbolFootprintFieldNamesFootprint( aSymbol, aFootprint, match );
+    const bool byPinMap = symbolPinMapsBindFootprint( aSymbol, aFootprint, match );
+
+    if( !byFilter && !byField && !byPinMap )
+        return std::nullopt;
+
+    match.m_PinCount = aSymbol.GetPinCount();
+    match.m_IsDerived = aSymbol.IsDerived();
+
+    return match;
+}
+
+
+/**
+ * Find the symbols that select a given footprint somehow (but FP field,
+ * filters or pin maps)
+ *
+ * Input JSON format: the object written by FOOTPRINT_USERS_QUERY::ToJsonStr()
+ *
+ * Output JSON format: the object written by FOOTPRINT_USERS_RESULT::ToJsonStr()
+ *
+ * Refer to #FOOTPRINT_USERS_QUERY and #FOOTPRINT_USERS_RESULT for semantics of
+ * the query and result fields.
+ *
+ * @param aQueryJson JSON string with the query parameters
+ * @return JSON string describing the matching symbol LIB_IDs
+ */
+static wxString filterFootprintUsers( const wxString& aQueryJson )
+{
+    FOOTPRINT_USERS_RESULT result;
+    result.m_Success = false;
+
+    try
+    {
+        const FOOTPRINT_USERS_QUERY query = FOOTPRINT_USERS_QUERY::FromJsonStr( aQueryJson );
+
+        // A footprint with no item name cannot be referred to by a filter, field or
+        // association, so the query is a successful, empty one.
+        if( query.m_Footprint.GetLibItemName().empty() )
+        {
+            result.m_Success = true;
+            return result.ToJsonStr();
+        }
+
+        // No enabled way of using the footprint can match anything, so the query is a
+        // successful, empty one.
+        if( !query.m_MatchFilters && !query.m_MatchFootprintField && !query.m_MatchPinMaps )
+        {
+            result.m_Success = true;
+            return result.ToJsonStr();
+        }
+
+        SYMBOL_LIBRARY_ADAPTER* adapter = PROJECT_SCH::SymbolLibAdapter( symbolLibraryProject() );
+
+        if( !adapter )
+            return result.ToJsonStr();
+
+        adapter->AsyncLoad();
+        adapter->BlockUntilLoaded();
+
+        for( const wxString& nickname : adapter->GetLibraryNames() )
+        {
+            for( LIB_SYMBOL* symbol : adapter->GetSymbols( nickname ) )
+            {
+                if( !symbol )
+                    continue;
+
+                std::optional<FOOTPRINT_USER_MATCH> match = symbolUsesFootprint( *symbol, query.m_Footprint );
+
+                if( !match )
+                    continue;
+
+                const bool byFilter = query.m_MatchFilters && !match->m_MatchedFilter.IsEmpty();
+                const bool byField = query.m_MatchFootprintField && match->m_MatchesFootprintField;
+                const bool byPinMap = query.m_MatchPinMaps && !match->m_MatchedPinMaps.empty();
+
+                if( !byFilter && !byField && !byPinMap )
+                    continue;
+
+                if( query.m_MaxResults > 0 && static_cast<int>( result.m_Matches.size() ) >= query.m_MaxResults )
+                {
+                    result.m_IsLimited = true;
+                    break;
+                }
+
+                result.m_Matches.push_back( std::move( *match ) );
+            }
+
+            if( result.m_IsLimited )
+                break;
+        }
+
+        result.m_Success = true;
+
+        return result.ToJsonStr();
+    }
+    catch( const std::exception& )
+    {
+        // A failure carries no matches, even if the scan had already collected some.
+        result.m_Matches.clear();
+        result.m_Success = false;
+        return result.ToJsonStr();
+    }
+}
+
+
+/**
+ * Start loading the symbol libraries in the background. Never blocks.
+ */
+static bool startSymbolLibraryLoad()
+{
+    SYMBOL_LIBRARY_ADAPTER* adapter = PROJECT_SCH::SymbolLibAdapter( symbolLibraryProject() );
+
+    if( adapter )
+    {
+        adapter->AsyncLoad();
+        return true;
+    }
+
+    return false;
+}
+
+
+/**
+ * Return how far a background load has got.
+ *
+ * Never blocks: callers can poll this while showing a loading indication, and only run
+ * #filterFootprintUsers() (which does wait for the load) after it returns 1.0.
+ */
+static float symbolLibraryLoadProgress()
+{
+    SYMBOL_LIBRARY_ADAPTER* adapter = PROJECT_SCH::SymbolLibAdapter( symbolLibraryProject() );
+
+    if( !adapter )
+        return 1.0f;
+
+    // Nothing to report means there is nothing to wait for.
+    if( std::optional<float> progress = adapter->AsyncLoadProgress() )
+        return *progress;
+
+    return 1.0f;
+}
+
+
 static struct IFACE : public KIFACE_BASE, public UNITS_PROVIDER
 {
     // Of course all are virtual overloads, implementations of the KIFACE.
 
     IFACE( const char* aName, KIWAY::FACE_T aType ) :
             KIFACE_BASE( aName, aType ),
-            UNITS_PROVIDER( schIUScale, EDA_UNITS::MM ),
-            m_libraryPreloadInProgress( false )
+            UNITS_PROVIDER( schIUScale, EDA_UNITS::MM )
     {}
 
     bool OnKifaceStart( PGM_BASE* aProgram, int aCtlBits, KIWAY* aKiway ) override;
@@ -440,13 +679,39 @@ static struct IFACE : public KIFACE_BASE, public UNITS_PROVIDER
         switch( aDataId )
         {
             case KIFACE_NETLIST_SCHEMATIC:
-                return (void*) generateSchematicNetlist;
+            return KifaceServiceAddress<KIFACE_NETLIST_SCHEMATIC_SERVICE>( &generateSchematicNetlist );
 
-            case KIFACE_MERGE_DOCUMENT:
-                return reinterpret_cast<void*>( &eeschemaMergeExport );
+        case KIFACE_FILTER_FOOTPRINT_USERS:
+            return KifaceServiceAddress<KIFACE_FILTER_FOOTPRINT_USERS_SERVICE>( &filterFootprintUsers );
 
-            case KIFACE_OPEN_DIFF_DIALOG:
-                return reinterpret_cast<void*>( &eeschemaOpenDiffDialogExport );
+        case KIFACE_TRIGGER_SYMBOLS_LOAD:
+            return KifaceServiceAddress<KIFACE_TRIGGER_SYMBOLS_LOAD_SERVICE>( &startSymbolLibraryLoad );
+
+        case KIFACE_SYMBOLS_LOAD_PROGRESS:
+            return KifaceServiceAddress<KIFACE_SYMBOLS_LOAD_PROGRESS_SERVICE>( &symbolLibraryLoadProgress );
+
+        case KIFACE_MERGE_DOCUMENT: return KifaceServiceAddress<KIFACE_MERGE_DOCUMENT_SERVICE>( &eeschemaMergeExport );
+
+        case KIFACE_OPEN_DIFF_DIALOG:
+            return KifaceServiceAddress<KIFACE_OPEN_DIFF_DIALOG_SERVICE>( &eeschemaOpenDiffDialogExport );
+
+        case KIFACE_ATTACH_DIFF_CANVASES:
+            return KifaceServiceAddress<KIFACE_ATTACH_DIFF_CANVASES_SERVICE>( &eeschemaAttachDiffCanvasesExport );
+
+        case KIFACE_DIFF_SYMBOL_LIBRARY_TEXT:
+            return KifaceServiceAddress<KIFACE_DIFF_SYMBOL_LIBRARY_TEXT_SERVICE>(
+                    &KICAD_DIFF::SYM_LIB_DIFFER::DiffLibraryText );
+
+        case KIFACE_COLLECT_PLACED_PARTS:
+            return KifaceServiceAddress<KIFACE_COLLECT_PLACED_PARTS_SERVICE>( &SchCollectPlacedParts );
+
+        case KIFACE_CURRENT_SYMBOL_FORMAT:
+            return KifaceServiceAddress<KIFACE_CURRENT_SYMBOL_FORMAT_SERVICE>(
+                    &KICAD_DIFF::SYM_LIB_DIFFER::UpgradedWithMember );
+
+        case KIFACE_DIFF_SYMBOL_LIBRARY_FILES:
+            return KifaceServiceAddress<KIFACE_DIFF_SYMBOL_LIBRARY_FILES_SERVICE>(
+                    &KICAD_DIFF::SYM_LIB_DIFFER::DiffLibraryTexts );
         }
 
         return nullptr;
@@ -480,6 +745,8 @@ static struct IFACE : public KIFACE_BASE, public UNITS_PROVIDER
                                  KICAD_API_SERVER* aServer,
                                  wxString* aError ) override;
 
+    bool HandleApiRequest( const std::string& aRequest, std::string& aResponse ) override;
+
     void PreloadLibraries( KIWAY* aKiway ) override;
     void CancelPreload( bool aBlock = true ) override;
     void ProjectChanged() override;
@@ -491,7 +758,7 @@ private:
     std::unique_ptr<EESCHEMA_JOBS_HANDLER> m_jobHandler;
     std::shared_ptr<BACKGROUND_JOB>        m_libraryPreloadBackgroundJob;
     std::future<void>                      m_libraryPreloadReturn;
-    std::atomic_bool                       m_libraryPreloadInProgress;
+    LIBRARY_PRELOAD_GATE                   m_libraryPreloadGate;
     std::atomic_bool                       m_libraryPreloadAbort;
 
     void closeSchematic( KICAD_API_SERVER* aServer );
@@ -524,6 +791,17 @@ int eeschemaOpenDiffDialogExport( int aKind, const wxString& aFileA, const wxStr
 {
     return kiface.JobHandler()->OpenDiffDialog( static_cast<KICAD_DIFF::DOC_KIND>( aKind ), aFileA,
                                                 aFileB, aLabelA, aLabelB, aParent, aReporter );
+}
+
+
+KICAD_DIFF::DIFF_CANVAS_CONTEXT* eeschemaAttachDiffCanvasesExport( int aKind, const wxString& aFileA,
+                                                                   const wxString& aFileB, WIDGET_DIFF_CANVAS* aBefore,
+                                                                   WIDGET_DIFF_CANVAS*        aAfter,
+                                                                   KICAD_DIFF::DOCUMENT_DIFF* aDiff,
+                                                                   REPORTER*                  aReporter )
+{
+    return kiface.JobHandler()->AttachDiffCanvases( static_cast<KICAD_DIFF::DOC_KIND>( aKind ), aFileA, aFileB, aBefore,
+                                                    aAfter, *aDiff, aReporter );
 }
 
 } // namespace
@@ -601,17 +879,14 @@ void IFACE::PreloadLibraries( KIWAY* aKiway )
 {
     // alfishe: disabled — background preload races PROJECT lifetime (see PGM_BASE).
     return;
-    constexpr static int interval = 150;
-    constexpr static int timeLimit = 120000;
 
     wxCHECK( aKiway, /* void */ );
 
-    // Use compare_exchange to atomically check and set the flag to prevent race conditions
-    // when PreloadLibraries is called multiple times concurrently (e.g., from project manager
-    // and schematic editor both scheduling via CallAfter)
-    bool expected = false;
+    if( !aKiway->IsLibraryPreloadWanted( KIWAY::FACE_SCH ) )
+        return;
 
-    if( !m_libraryPreloadInProgress.compare_exchange_strong( expected, true ) )
+    // A request while a preload runs makes it load again, so rows added since it started still load
+    if( !m_libraryPreloadGate.Enter() )
         return;
 
     Pgm().ClearLibraryLoadMessages();
@@ -627,77 +902,47 @@ void IFACE::PreloadLibraries( KIWAY* aKiway )
 
             SYMBOL_LIBRARY_ADAPTER* adapter = PROJECT_SCH::SymbolLibAdapter( &aKiway->Prj() );
 
-            int  elapsed = 0;
             bool aborted = false;
 
-            reporter->Report( _( "Loading Symbol Libraries" ) );
-            adapter->AsyncLoad();
+            auto finish =
+                    [&]()
+                    {
+                        // If aborted, skip operations that use the adapter since the project may have changed
+                        // and the adapter's project reference could be stale. This prevents use-after-free
+                        // crashes when switching projects during library preload.
+                        if( !aborted )
+                        {
+                            // Collect library load errors for async reporting
+                            Pgm().AddLibraryLoadMessages( adapter->GetLibraryLoadErrors() );
+                        }
+                        else
+                        {
+                            wxLogTrace( traceLibraries,
+                                        "eeschema PreloadLibraries: aborted, skipping symbol processing" );
+                        }
 
-            while( true )
+                        Pgm().GetBackgroundJobMonitor().Remove( m_libraryPreloadBackgroundJob );
+                        m_libraryPreloadBackgroundJob.reset();
+
+                        // Only send reload notifications if we weren't aborted
+                        if( !aborted )
+                        {
+                            std::string payload = "";
+                            aKiway->ExpressMail( FRAME_SCH, MAIL_RELOAD_LIB, payload, nullptr, true );
+                            aKiway->ExpressMail( FRAME_SCH_SYMBOL_EDITOR, MAIL_RELOAD_LIB, payload, nullptr, true );
+                            aKiway->ExpressMail( FRAME_SCH_VIEWER, MAIL_RELOAD_LIB, payload, nullptr, true );
+                        }
+
+                        // A cancel that came after the loop left the flag set, and it would end the next preload
+                        // at once
+                        m_libraryPreloadAbort.store( false );
+                    };
+
+            do
             {
-                if( m_libraryPreloadAbort.load() )
-                {
-                    m_libraryPreloadAbort.store( false );
-                    aborted = true;
-                    break;
-                }
-
-                std::this_thread::sleep_for( std::chrono::milliseconds( interval ) );
-
-                if( std::optional<float> loadStatus = adapter->AsyncLoadProgress() )
-                {
-                    float progress = *loadStatus;
-                    reporter->SetCurrentProgress( progress );
-
-                    if( progress >= 1 )
-                        break;
-                }
-                else
-                {
-                    reporter->SetCurrentProgress( 1 );
-                    break;
-                }
-
-                elapsed += interval;
-
-                if( elapsed > timeLimit )
-                    break;
-            }
-
-            // AbortAsyncLoad() sets the adapter's worker abort flag and then blocks,
-            // so workers exit at their next checkpoint. BlockUntilLoaded() alone just
-            // waits for each future to complete naturally, which can hang indefinitely
-            // if a worker is stuck on a stalled network or filesystem operation.
-            if( aborted )
-                adapter->AbortAsyncLoad();
-            else
-                adapter->BlockUntilLoaded();
-
-            // If aborted, skip operations that use the adapter since the project may have changed
-            // and the adapter's project reference could be stale. This prevents use-after-free
-            // crashes when switching projects during library preload.
-            if( !aborted )
-            {
-                // Collect library load errors for async reporting
-                Pgm().AddLibraryLoadMessages( adapter->GetLibraryLoadErrors() );
-            }
-            else
-            {
-                wxLogTrace( traceLibraries, "eeschema PreloadLibraries: aborted, skipping symbol processing" );
-            }
-
-            Pgm().GetBackgroundJobMonitor().Remove( m_libraryPreloadBackgroundJob );
-            m_libraryPreloadBackgroundJob.reset();
-            m_libraryPreloadInProgress.store( false );
-
-            // Only send reload notifications if we weren't aborted
-            if( !aborted )
-            {
-                std::string payload = "";
-                aKiway->ExpressMail( FRAME_SCH, MAIL_RELOAD_LIB, payload, nullptr, true );
-                aKiway->ExpressMail( FRAME_SCH_SYMBOL_EDITOR, MAIL_RELOAD_LIB, payload, nullptr, true );
-                aKiway->ExpressMail( FRAME_SCH_VIEWER, MAIL_RELOAD_LIB, payload, nullptr, true );
-            }
+                reporter->Report( _( "Loading Symbol Libraries" ) );
+                aborted = !adapter->RunPreload( *reporter, m_libraryPreloadAbort );
+            } while( m_libraryPreloadGate.Again( aborted, finish ) );
         };
 
     std::future<void> preloadFuture = std::async( std::launch::async, preload );
@@ -707,25 +952,21 @@ void IFACE::PreloadLibraries( KIWAY* aKiway )
 
 void IFACE::CancelPreload( bool aBlock )
 {
-    if( m_libraryPreloadInProgress.load() )
-    {
-        m_libraryPreloadAbort.store( true );
-
-        if( aBlock )
-            m_libraryPreloadReturn.wait();
-    }
+    if( m_libraryPreloadGate.RequestCancel( m_libraryPreloadAbort ) && aBlock )
+        m_libraryPreloadReturn.wait();
 }
 
 
 void IFACE::ProjectChanged()
 {
-    if( m_libraryPreloadInProgress.load() )
-        m_libraryPreloadAbort.store( true );
+    CancelPreload( false );
 }
 
 
 void IFACE::OnKifaceEnd()
 {
+    CancelPreload( true );
+
     if( m_apiHandlerSchLibs )
     {
         if( Pgm().ApiServerOrNull() )
@@ -1182,6 +1423,21 @@ bool IFACE::handleOpenSymbol( const wxString& aProjectPath, const wxString& aLib
     aServer->RegisterHandler( m_openSymbolHandler.get() );
 
     return true;
+}
+
+
+bool IFACE::HandleApiRequest( const std::string& aRequest, std::string& aResponse )
+{
+    if( m_kiway )
+    {
+        if( SCH_EDIT_FRAME* frame = dynamic_cast<SCH_EDIT_FRAME*>( m_kiway->Player( FRAME_SCH, false ) ) )
+            return frame->HandleApiRequest( aRequest, aResponse );
+    }
+
+    if( m_openHandler )
+        return m_openHandler->HandleInternalApiRequest( aRequest, aResponse );
+
+    return false;
 }
 
 

@@ -18,6 +18,8 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <dialogs/dialog_export_older_version.h>
+#include <jobs/job_sch_downgrade.h>
 #include <advanced_config.h>
 #include <symbol_edit_frame.h>
 #include "tools/sch_editor_control.h"
@@ -40,6 +42,7 @@
 
 #include <api/api_plugin_manager.h>
 #include <core/base64.h>
+#include <name_validation.h>
 #include <clipboard.h>
 #include <confirm.h>
 #include <kicadopenapi_service.h>
@@ -54,6 +57,7 @@
 #include <dialogs/dialog_plot_schematic.h>
 #include <dialogs/dialog_symbol_remap.h>
 #include <dialogs/dialog_assign_netclass.h>
+#include <dialogs/dialog_create_bus_alias.h>
 #include <dialogs/dialog_update_from_pcb.h>
 #include <dialogs/hotkey_cycle_popup.h>
 #include <dialogs/dialog_increment_annotations_base.h>
@@ -72,6 +76,7 @@
 #include <project/net_settings.h>
 #include <project_sch.h>
 #include <settings/color_settings.h>
+#include <settings/settings_manager.h>
 #include <richio.h>
 #include <sch_design_block_pane.h>
 #include <sch_edit_frame.h>
@@ -82,12 +87,14 @@
 #include <sch_junction.h>
 #include <sch_bus_entry.h>
 #include <sch_shape.h>
+#include <sch_rule_area.h>
 #include <sch_painter.h>
 #include <sch_sheet_pin.h>
 #include <sch_table.h>
 #include <sch_tablecell.h>
 #include <sch_label.h>
 #include <sch_commit.h>
+#include <bus_alias.h>
 #include <sim/simulator_frame.h>
 #include <symbol_library_manager.h>
 #include <symbol_viewer_frame.h>
@@ -105,9 +112,13 @@
 #include <wildcards_and_files_ext.h>
 #include <io/kicad/kicad_io_utils.h>
 #include <libraries/symbol_library_adapter.h>
+#include <widgets/mdw_part_controller.h>
+#include <widgets/mdw_save_prompt.h>
+#include <mdw/client/mdw_client.h>
 #include <printing/dialog_print.h>
 #include <plotters/plotters_pslike.h>
 #include <view/view.h>
+#include <sch_view.h>
 #include <zoom_defines.h>
 #include <gal/graphics_abstraction_layer.h>
 #include <gal/gal_print.h>
@@ -253,6 +264,8 @@ wxImage renderSelectionToBitmap( SCH_EDIT_FRAME* aFrame, const SCH_SELECTION& aS
         std::unique_ptr<KIGFX::SCH_PAINTER> painter = std::make_unique<KIGFX::SCH_PAINTER>( gal.get() );
         std::unique_ptr<KIGFX::VIEW>        view = std::make_unique<KIGFX::VIEW>();
 
+        ApplySchLayerOrder( *view );
+
         painter->SetSchematic( &aFrame->Schematic() );
         view->SetGAL( gal.get() );
         view->SetPainter( painter.get() );
@@ -374,6 +387,16 @@ wxImage renderSelectionToImageForClipboard( SCH_EDIT_FRAME* aFrame, const SCH_SE
 } // namespace
 
 
+void SCH_EDITOR_CONTROL::Reset( RESET_REASON aReason )
+{
+    SCH_TOOL_BASE::Reset( aReason );
+
+    // The screens belong to the outgoing schematic, which frees them
+    if( aReason == SUPERMODEL_RELOAD )
+        m_supplementaryClipboard.clear();
+}
+
+
 int SCH_EDITOR_CONTROL::New( const TOOL_EVENT& aEvent )
 {
     m_frame->NewProject();
@@ -416,7 +439,16 @@ int SCH_EDITOR_CONTROL::SaveCurrSheetCopyAs( const TOOL_EVENT& aEvent )
 
     wxString newFilename = EnsureFileExtension( dlg.GetPath(), FILEEXT::KiCadSchematicFileExtension );
 
-    m_frame->saveSchematicFile( curr_sheet, newFilename, true );
+    if( !ConfirmAddedExtensionOverwrite( m_frame, dlg.GetPath(), newFilename ) )
+        return 0;
+
+    // A copy written over a checked-out file replaces that working copy just the same
+    if( !MdwConfirmSave( m_frame, m_frame->GetInfoBar(), m_frame->Prj(), newFilename ) )
+        return 0;
+
+    if( m_frame->saveSchematicFile( curr_sheet, newFilename, true ) )
+        MDW_CLIENT::Get().NoteSaved( m_frame->Prj(), newFilename );
+
     return 0;
 }
 
@@ -611,6 +643,62 @@ void SCH_EDITOR_CONTROL::doCrossProbeSchToPcb( const TOOL_EVENT& aEvent, bool aF
 }
 
 
+int SCH_EDITOR_CONTROL::ExportForOlderVersion( const TOOL_EVENT& aEvent )
+{
+    const wxString title = _( "Export for Older KiCad Version" );
+
+    if( KICAD_OPENAPI_SERVICE::NoModalUi() )
+    {
+        m_frame->ShowInfoBarError( _( "Exporting for an older version asks its questions in dialogs: not available "
+                                      "while working for an agent." ),
+                                   true );
+        return 0;
+    }
+
+    // The export reads the files on disk, so they have to match what is on screen.
+    if( m_frame->IsContentModified() )
+    {
+        int answer = wxMessageBox( _( "You have unsaved changes. Save them before exporting?" ), title,
+                                   wxYES_NO | wxCANCEL | wxICON_WARNING, m_frame );
+
+        if( answer == wxCANCEL )
+            return 0;
+
+        if( answer == wxYES && !m_frame->SaveProject() )
+        {
+            wxMessageBox( _( "The schematic was not saved. Nothing was exported." ), title, wxOK | wxICON_ERROR,
+                          m_frame );
+            return 0;
+        }
+    }
+
+    const wxString schematic = m_frame->Schematic().RootScreen()->GetFileName();
+
+    RunExportForOlderVersion( m_frame,
+                              [&]( const DOWNGRADE_EXPORT_PASS& aPass, DOWNGRADE_EXPORT_RESULT& aResult ) -> bool
+                              {
+                                  JOB_SCH_DOWNGRADE job;
+                                  job.m_filename = schematic;
+                                  job.m_variant = aPass.m_variant;
+
+                                  if( !aPass.m_dryRun )
+                                  {
+                                      wxFileName out( aPass.m_folder, wxEmptyString );
+                                      out.AppendDir( wxFileName( schematic ).GetName() );
+                                      job.m_outputDir = out.GetPath();
+                                  }
+
+                                  if( !RunDowngradeJob( m_frame->Kiway(), KIWAY::FACE_SCH, job, aPass, aResult ) )
+                                      return false;
+
+                                  aResult.m_variantsFound = job.m_foundVariants;
+                                  return true;
+                              } );
+
+    return 0;
+}
+
+
 int SCH_EDITOR_CONTROL::ExportSymbolsToLibrary( const TOOL_EVENT& aEvent )
 {
     bool                   savePowerSymbols = false;
@@ -624,8 +712,18 @@ int SCH_EDITOR_CONTROL::ExportSymbolsToLibrary( const TOOL_EVENT& aEvent )
                                           { _( "Update schematic symbols to link to exported symbols" ), &map }
                                         } );
 
-    if( targetLib.empty() )
+    if( targetLib.IsEmpty() )
+    {
+        m_frame->ShowInfoBarError( _( "A library must be specified." ), true );
         return 0;
+    }
+    else if( LIB_ID::FixIllegalLibNicknameChars( targetLib ) != UTF8( targetLib ) )
+    {
+        m_frame->ShowInfoBarError( wxString::Format( _( "Library name may not contain '%s'." ),
+                                                     GetLibNicknameForbiddenCharsForDisplay() ),
+                                   true );
+        return 0;
+    }
 
     SCH_SHEET_LIST     sheets = m_frame->Schematic().BuildSheetListSortedByPageNumbers();
     SCH_REFERENCE_LIST symbols;
@@ -667,15 +765,29 @@ int SCH_EDITOR_CONTROL::ExportSymbolsToLibrary( const TOOL_EVENT& aEvent )
     wxFileName dest = LIBRARY_MANAGER::GetFullURI( row );
     dest.Normalize( FN_NORMALIZE_FLAGS | wxPATH_NORM_ENV_VARS );
 
+    wxArrayString refused;
+    bool          anySaved = false;
+
     for( const std::pair<const LIB_ID, LIB_SYMBOL*>& it : libSymbols )
     {
         LIB_SYMBOL*                 origSym = it.second;
         std::unique_ptr<LIB_SYMBOL> newSym = origSym->Flatten();
         const wxString              newSymName = newSym->GetName();
 
+        // Exporting over a released library symbol would replace it without a Revise
+        std::optional<MDW_PART_TARGET> target =
+                MdwPartTarget( MDW_LIBRARY_TYPE::SYMBOL, *row, newSymName, wxEmptyString );
+
+        if( target && target->ListedState().IsReadOnly() )
+        {
+            refused.Add( UnescapeString( newSymName ) );
+            continue;
+        }
+
         try
         {
             pi->SaveSymbol( dest.GetFullPath(), std::move( newSym ) );
+            anySaved = true;
         }
         catch( const IO_ERROR& ioe )
         {
@@ -719,6 +831,17 @@ int SCH_EDITOR_CONTROL::ExportSymbolsToLibrary( const TOOL_EVENT& aEvent )
         }
 
         commit.Push( wxS( "Update Library Identifiers" ) );
+    }
+
+    if( anySaved )
+        MdwWarnLocalSave( m_frame, MDW_LIBRARY_TYPE::SYMBOL, *row );
+
+    if( !refused.empty() )
+    {
+        m_frame->ShowInfoBarWarning( wxString::Format( _( "These symbols are released in '%s' and were not "
+                                                          "replaced. Revise them to change them: %s" ),
+                                                       targetLib, wxJoin( refused, ',', '\0' ) ),
+                                     true );
     }
 
     return 0;
@@ -788,6 +911,9 @@ int SCH_EDITOR_CONTROL::SimProbe( const TOOL_EVENT& aEvent )
 
                         std::vector<EMBEDDED_FILES*> embeddedFilesStack;
                         embeddedFilesStack.push_back( m_frame->Schematic().GetEmbeddedFiles() );
+
+                        if( symbol->GetLibSymbolRef() )
+                            symbol->GetLibSymbolRef()->AppendParentEmbeddedFiles( embeddedFilesStack );
 
                         if( EMBEDDED_FILES* symbolEmbeddedFile = symbol->GetEmbeddedFiles() )
                             embeddedFilesStack.push_back( symbolEmbeddedFile );
@@ -1410,6 +1536,99 @@ int SCH_EDITOR_CONTROL::AssignNetclass( const TOOL_EVENT& aEvent )
 }
 
 
+int SCH_EDITOR_CONTROL::CreateBusAlias( const TOOL_EVENT& aEvent )
+{
+    SCH_SELECTION_TOOL* selectionTool = m_toolMgr->GetTool<SCH_SELECTION_TOOL>();
+
+    if( !selectionTool )
+        return 0;
+
+    const SCH_SHEET_PATH path = m_frame->GetCurrentSheet();
+    const bool           usePublished = ADVANCED_CFG::GetCfg().m_ConnectivityEngine;
+
+    if( usePublished && !m_frame->RecalculateConnections( nullptr, NO_CLEANUP ) )
+        return 0;
+
+    std::set<wxString>    memberSet;
+    std::vector<wxString> members;
+
+    const auto addMember =
+            [&]( const auto& aConn ) -> bool
+            {
+                if( !aConn.Driver()
+                    || CONNECTION_SUBGRAPH::GetDriverPriority( aConn.Driver() )
+                               < CONNECTION_SUBGRAPH::PRIORITY::SHEET_PIN )
+                {
+                    m_frame->ShowInfoBarError( _( "All selected nets must be labeled." ) );
+                    return false;
+                }
+
+                if( aConn.IsBus() )
+                {
+                    m_frame->ShowInfoBarError( _( "Select individual labeled nets, not a bus." ) );
+                    return false;
+                }
+
+                wxString name = UnescapeString( aConn.LocalName() ).Strip( wxString::both );
+
+                if( !name.IsEmpty() && memberSet.insert( name ).second )
+                    members.push_back( name );
+
+                return true;
+            };
+
+    for( EDA_ITEM* item : selectionTool->GetSelection() )
+    {
+        SCH_ITEM* schItem = static_cast<SCH_ITEM*>( item );
+
+        if( usePublished )
+        {
+            const auto connection = m_frame->Schematic().Connectivity().Connection( schItem->m_Uuid,
+                                                                                    path.PathRef() );
+
+            if( connection && !addMember( *connection ) )
+                return 0;
+        }
+        else if( const SCH_CONNECTION* connection = schItem->Connection( &path ) )
+        {
+            if( !addMember( *connection ) )
+                return 0;
+        }
+    }
+
+    if( members.size() < 2 )
+    {
+        m_frame->ShowInfoBarError( _( "Select at least two labeled nets." ) );
+        return 0;
+    }
+
+    DIALOG_CREATE_BUS_ALIAS dlg( m_frame, members );
+
+    if( dlg.ShowModal() != wxID_OK )
+        return 0;
+
+    std::shared_ptr<BUS_ALIAS> alias = std::make_shared<BUS_ALIAS>();
+    alias->SetName( dlg.GetAliasName() );
+    alias->SetMembers( members );
+
+    m_frame->Schematic().AddBusAlias( alias );
+    m_frame->OnModify();
+    Pgm().GetSettingsManager().SaveProject();
+    m_frame->RefreshProjectSettings( true );
+
+    if( dlg.GetPlaceLabel() )
+    {
+        wxString aliasName = EscapeString( alias->GetName(), CTX_NETNAME );
+        aliasName.Replace( wxT( " " ), wxT( "\\ " ) );
+
+        m_toolMgr->PostAction<wxString*>( SCH_ACTIONS::placeLabel,
+                                          new wxString( wxT( "{" ) + aliasName + wxT( "}" ) ) );
+    }
+
+    return 0;
+}
+
+
 int SCH_EDITOR_CONTROL::FindNetInInspector( const TOOL_EVENT& aEvent )
 {
     SCH_SELECTION_TOOL* selectionTool = m_toolMgr->GetTool<SCH_SELECTION_TOOL>();
@@ -1953,10 +2172,6 @@ bool SCH_EDITOR_CONTROL::doCopy( bool aUseDuplicateClipboard )
                         data->Add( htmlObj );
                     }
                 }
-                else
-                {
-                    wxLogDebug( wxS( "Failed to generate bitmap for clipboard" ) );
-                }
 
                 // Add SVG data
                 wxMemoryBuffer svgBuffer;
@@ -1966,10 +2181,6 @@ bool SCH_EDITOR_CONTROL::doCopy( bool aUseDuplicateClipboard )
                     wxCustomDataObject* svgObj = new wxCustomDataObject( wxDataFormat( "image/svg+xml" ) );
                     svgObj->SetData( svgBuffer.GetDataLen(), svgBuffer.GetData() );
                     data->Add( svgObj );
-                }
-                else
-                {
-                    wxLogDebug( wxS( "Failed to generate SVG for clipboard" ) );
                 }
             }
 
@@ -2176,6 +2387,11 @@ SCH_SHEET_PATH SCH_EDITOR_CONTROL::updatePastedSheet( SCH_SHEET* aSheet, const S
 
             updatePastedSymbol( symbol, sheetPath, aClipPath, aForceKeepAnnotations );
         }
+        else if( item->Type() == SCH_RULE_AREA_T )
+        {
+            SCH_RULE_AREA* ruleArea = static_cast<SCH_RULE_AREA*>( item );
+            updatePastedRuleArea( ruleArea, std::vector( ruleArea->GetInstances() ), sheetPath, aClipPath );
+        }
         else if( item->Type() == SCH_SHEET_T )
         {
             SCH_SHEET* subsheet = static_cast<SCH_SHEET*>( item );
@@ -2210,31 +2426,6 @@ SCH_SHEET_PATH SCH_EDITOR_CONTROL::updatePastedSheet( SCH_SHEET* aSheet, const S
 }
 
 
-void SCH_EDITOR_CONTROL::setPastedSymbolInstances( const SCH_SCREEN* aScreen )
-{
-    wxCHECK( aScreen, /* void */ );
-
-    for( const SCH_ITEM* item : aScreen->Items() )
-    {
-        if( item->Type() == SCH_SYMBOL_T )
-        {
-            const SCH_SYMBOL* symbol = static_cast<const SCH_SYMBOL*>( item );
-
-            wxCHECK2( symbol, continue );
-
-            for( const SCH_SYMBOL_INSTANCE& symbolInstance : symbol->GetInstances() )
-            {
-                KIID_PATH pathWithSymbol = symbolInstance.m_Path;
-
-                pathWithSymbol.push_back( symbol->m_Uuid );
-
-                m_clipboardSymbolInstances[pathWithSymbol] = symbolInstance;
-            }
-        }
-    }
-}
-
-
 void SCH_EDITOR_CONTROL::prunePastedSymbolInstances()
 {
     wxCHECK( m_frame, /* void */ );
@@ -2244,6 +2435,26 @@ void SCH_EDITOR_CONTROL::prunePastedSymbolInstances()
         wxCHECK2( symbol, continue );
 
         PrunePastedSymbolInstances( symbol, m_frame->Schematic() );
+    }
+}
+
+
+void SCH_EDITOR_CONTROL::updatePastedRuleArea( SCH_RULE_AREA* aRuleArea,
+                                               const std::vector<SCH_RULE_AREA_INSTANCE>& aClipInstances,
+                                               const SCH_SHEET_PATH& aPastePath, const KIID_PATH& aClipPath )
+{
+    wxCHECK( m_frame && aRuleArea, /* void */ );
+
+    for( const SCH_RULE_AREA_INSTANCE& tmp : aClipInstances )
+    {
+        if( ( tmp.m_Path.empty() && aClipPath.empty() ) || ( !aClipPath.empty() && tmp.m_Path.EndsWith( aClipPath ) ) )
+        {
+            SCH_RULE_AREA_INSTANCE newInstance = tmp;
+            newInstance.m_Path = aPastePath.Path();
+            newInstance.m_ProjectName = m_frame->Prj().GetProjectName();
+            aRuleArea->AddInstance( newInstance );
+            return;
+        }
     }
 }
 
@@ -2447,10 +2658,6 @@ int SCH_EDITOR_CONTROL::Paste( const TOOL_EVENT& aEvent )
     }
 
     m_pastedSymbols.clear();
-    m_clipboardSymbolInstances.clear();
-
-    // Save pasted symbol instances in case the user chooses to keep existing symbol annotation.
-    setPastedSymbolInstances( tempScreen );
 
     tempScreen->MigrateSimModels();
 
@@ -2503,6 +2710,24 @@ int SCH_EDITOR_CONTROL::Paste( const TOOL_EVENT& aEvent )
 
     // Get set of sheet names in the current schematic to prevent duplicate sheet names on paste.
     std::set<wxString> existingSheetNames = pasteRoot.LastScreen()->GetSheetNames();
+    std::set<wxString> existingSuffixes;
+    std::set<wxString> composedSuffixes;
+
+    for( const SCH_SHEET_PATH& path : hierarchy )
+    {
+        const SCH_SHEET* sheet = path.Last();
+
+        composedSuffixes.insert( m_frame->Schematic().GetRefSuffix( path ) );
+
+        if( const SCH_FIELD* suffixField = sheet->GetField( FIELD_T::SHEET_REF_SUFFIX ) )
+        {
+            SCH_SHEET_PATH parentPath = path;
+            parentPath.pop_back();
+
+            existingSuffixes.insert( suffixField->GetText() );
+            existingSuffixes.insert( sheet->GetRefSuffix( parentPath ) );
+        }
+    }
 
     // Build symbol list for reannotation of duplicates
     SCH_REFERENCE_LIST existingRefs;
@@ -2515,7 +2740,7 @@ int SCH_EDITOR_CONTROL::Paste( const TOOL_EVENT& aEvent )
         existingRefsSet.insert( ref.GetRef() );
 
     // Build UUID map for fetching last-resolved-properties
-    std::map<KIID, EDA_ITEM*> itemMap;
+    std::unordered_map<KIID, EDA_ITEM*> itemMap;
     hierarchy.FillItemMap( itemMap );
 
     // Keep track of pasted sheets and symbols for the different paths to the hierarchy.
@@ -2535,7 +2760,7 @@ int SCH_EDITOR_CONTROL::Paste( const TOOL_EVENT& aEvent )
           {
               SCH_SHEET* firstSheet = static_cast<SCH_SHEET*>( firstItem );
               SCH_SHEET* secondSheet = static_cast<SCH_SHEET*>( secondItem );
-              return StrNumCmp( firstSheet->GetName(), secondSheet->GetName(), false ) < 0;
+              return StrNumCmp( firstSheet->GetName(), secondSheet->GetName(), CMP_T::CASE_SENSITIVE ) < 0;
           } );
 
 
@@ -2595,6 +2820,16 @@ int SCH_EDITOR_CONTROL::Paste( const TOOL_EVENT& aEvent )
 
             if( source )
                 symbol->SetLibSymbol( new LIB_SYMBOL( *source ) );
+
+            for( const LIB_ID& alternate : symbol->GetVariantSymbolOverrides() )
+            {
+                wxString key = alternate.Format().wx_str();
+                auto     it = tempScreen->GetLibSymbols().find( key );
+
+                if( it != tempScreen->GetLibSymbols().end() && it->second
+                    && !currentScreen->GetLibSymbols().contains( key ) )
+                    currentScreen->AddLibSymbol( key, it->second->Flatten() );
+            }
 
             // If the symbol is already in the schematic we have to always keep the annotations. The exception
             // is if the user has chosen to remove them.
@@ -2706,10 +2941,69 @@ int SCH_EDITOR_CONTROL::Paste( const TOOL_EVENT& aEvent )
                     m_frame->InitSheet( sheet, sheet->GetFileName() );
             }
 
-            // Save the symbol instances in case the user chooses to keep the existing
-            // symbol annotation.
-            setPastedSymbolInstances( sheet->GetScreen() );
             sheetsPasted = true;
+
+            // The non-const GetField would add a suffix field to every pasted sheet
+            if( std::as_const( *sheet ).GetField( FIELD_T::SHEET_REF_SUFFIX ) )
+            {
+                SCH_FIELD*     suffixField = sheet->GetField( FIELD_T::SHEET_REF_SUFFIX );
+                wxString       pastedSuffix = suffixField->GetText();
+                SCH_SHEET_LIST subtree( sheet );
+
+                // Suffixes concatenate, so the sheet or any child below it can compose to one in use
+                auto composedBelowPaste =
+                        [&]()
+                        {
+                            std::vector<wxString> composed;
+
+                            for( const SCH_SHEET_PATH& parentPath : sheetPathsForScreen )
+                            {
+                                for( const SCH_SHEET_PATH& subPath : subtree )
+                                {
+                                    SCH_SHEET_PATH fullPath = parentPath;
+
+                                    for( size_t ii = 0; ii < subPath.size(); ++ii )
+                                        fullPath.push_back( subPath.at( ii ) );
+
+                                    composed.push_back( fullPath.ComposeRefSuffix() );
+                                }
+                            }
+
+                            return composed;
+                        };
+
+                auto resolvesTaken =
+                        [&]( const wxString& aCandidate )
+                        {
+                            suffixField->SetText( aCandidate );
+
+                            for( const SCH_SHEET_PATH& parentPath : sheetPathsForScreen )
+                            {
+                                if( existingSuffixes.contains( sheet->GetRefSuffix( parentPath ) ) )
+                                    return true;
+                            }
+
+                            for( const wxString& composed : composedBelowPaste() )
+                            {
+                                if( composedSuffixes.contains( composed ) )
+                                    return true;
+                            }
+
+                            return false;
+                        };
+
+                if( m_frame->Schematic().Settings().m_IncrementPastedSuffix )
+                    pastedSuffix = SCH_SHEET::NextRefSuffix( pastedSuffix, existingSuffixes, resolvesTaken );
+
+                suffixField->SetText( pastedSuffix );
+                existingSuffixes.insert( pastedSuffix );
+
+                for( const SCH_SHEET_PATH& parentPath : sheetPathsForScreen )
+                    existingSuffixes.insert( sheet->GetRefSuffix( parentPath ) );
+
+                for( const wxString& composed : composedBelowPaste() )
+                    composedSuffixes.insert( composed );
+            }
 
             // Push it to the clipboard path while it still has its old KIID
             clipPath.push_back( sheet->m_Uuid );
@@ -2745,6 +3039,26 @@ int SCH_EDITOR_CONTROL::Paste( const TOOL_EVENT& aEvent )
             {
                 destItem->SetConnectivityDirty( true );
                 destItem->SetLastResolvedState( srcItem );
+            }
+
+            if( item->Type() == SCH_RULE_AREA_T )
+            {
+                SCH_RULE_AREA*                      ruleArea = static_cast<SCH_RULE_AREA*>( item );
+                std::vector<SCH_RULE_AREA_INSTANCE> clipInstances = ruleArea->GetInstances();
+
+                // Keep only instances of the sheets pasted onto, letting the copied sheet's override any
+                ruleArea->ClearInstances();
+
+                for( SCH_SHEET_PATH& sheetPath : sheetPathsForScreen )
+                {
+                    if( auto it = std::ranges::find( clipInstances, sheetPath.Path(), &SCH_RULE_AREA_INSTANCE::m_Path );
+                        it != clipInstances.end() )
+                    {
+                        ruleArea->AddInstance( *it );
+                    }
+
+                    updatePastedRuleArea( ruleArea, clipInstances, sheetPath, clipPath );
+                }
             }
 
             // Pasted named groups need a unique name, the multichannel tool matches groups by name.
@@ -2934,6 +3248,31 @@ int SCH_EDITOR_CONTROL::Paste( const TOOL_EVENT& aEvent )
 
     allScreens.PruneOrphanedSymbolInstances( m_frame->Prj().GetProjectName(), sheets );
     allScreens.PruneOrphanedSheetInstances( m_frame->Prj().GetProjectName(), sheets );
+
+    // Unique paste needs the full annotator to share reused-sheet bases while keeping composed refs whole.
+    // Keep-existing paste must retain its references even when they duplicate existing symbols.
+    // Annotation resets the tools, so run it before the move setup.
+    if( schematicSettings.m_AnnotateReusedSheetSuffixes && pasteMode == PASTE_MODE::UNIQUE_ANNOTATIONS
+        && !loadedItems.empty() )
+    {
+        SCH_GROUP* enteredGroup = selTool->GetEnteredGroup();
+
+        m_toolMgr->RunAction( ACTIONS::selectionClear );
+        m_toolMgr->RunAction<EDA_ITEMS*>( ACTIONS::selectItems, &loadedItems );
+        m_frame->AnnotateSymbols( &commit, ANNOTATE_SELECTION,
+                                  static_cast<ANNOTATE_ORDER_T>( schematicSettings.m_AnnotateSortOrder ),
+                                  static_cast<ANNOTATE_ALGO_T>( schematicSettings.m_AnnotateMethod ), true,
+                                  schematicSettings.m_AnnotateStartNum, false, false, false,
+                                  NULL_REPORTER::GetInstance() );
+
+        // The reset also leaves the entered group, which the pasted items must join
+        if( enteredGroup && !selTool->GetEnteredGroup() )
+        {
+            selTool->ClearSelection();
+            selTool->AddItemToSel( enteredGroup );
+            selTool->EnterGroup();
+        }
+    }
 
     // Now clear the previous selection, select the pasted items, and fire up the "move" tool.
     m_toolMgr->RunAction( ACTIONS::selectionClear );
@@ -3216,7 +3555,7 @@ int SCH_EDITOR_CONTROL::IncrementAnnotations( const TOOL_EVENT& aEvent )
                     fullRef << num;
 
                     commit.Modify( ref.GetSymbol(), sheet.LastScreen(), RECURSE_MODE::NO_RECURSE );
-                    ref.GetSymbol()->SetRef( &sheet, From_UTF8( fullRef.c_str() ) );
+                    ref.GetSymbol()->SetUserRef( sheet, From_UTF8( fullRef.c_str() ) );
                 }
             }
         }
@@ -3410,6 +3749,13 @@ int SCH_EDITOR_CONTROL::ToggleProperties( const TOOL_EVENT& aEvent )
 }
 
 
+int SCH_EDITOR_CONTROL::ToggleGitCommitPane( const TOOL_EVENT& aEvent )
+{
+    getEditFrame<SCH_EDIT_FRAME>()->ToggleGitCommitPane();
+    return 0;
+}
+
+
 int SCH_EDITOR_CONTROL::ToggleLibraryTree( const TOOL_EVENT& aEvent )
 {
     getEditFrame<SCH_EDIT_FRAME>()->ToggleLibraryTree();
@@ -3429,7 +3775,7 @@ int SCH_EDITOR_CONTROL::ToggleHiddenPins( const TOOL_EVENT& aEvent )
     EESCHEMA_SETTINGS* cfg = m_frame->eeconfig();
     cfg->m_Appearance.show_hidden_pins = !cfg->m_Appearance.show_hidden_pins;
 
-    getView()->UpdateAllItems( KIGFX::REPAINT );
+    getView()->UpdateAllItems( KIGFX::LAYERS | KIGFX::GEOMETRY | KIGFX::REPAINT );
     m_frame->GetCanvas()->Refresh();
 
     return 0;
@@ -3443,7 +3789,7 @@ int SCH_EDITOR_CONTROL::ToggleHiddenFields( const TOOL_EVENT& aEvent )
 
     m_frame->GetRenderSettings()->m_ShowHiddenFields = cfg->m_Appearance.show_hidden_fields;
 
-    getView()->UpdateAllItems( KIGFX::REPAINT );
+    getView()->UpdateAllItems( KIGFX::LAYERS | KIGFX::GEOMETRY | KIGFX::REPAINT );
     m_frame->GetCanvas()->Refresh();
 
     return 0;
@@ -3455,7 +3801,7 @@ int SCH_EDITOR_CONTROL::ToggleDirectiveLabels( const TOOL_EVENT& aEvent )
     EESCHEMA_SETTINGS* cfg = m_frame->eeconfig();
     cfg->m_Appearance.show_directive_labels = !cfg->m_Appearance.show_directive_labels;
 
-    getView()->UpdateAllItems( KIGFX::REPAINT );
+    getView()->UpdateAllItems( KIGFX::LAYERS | KIGFX::GEOMETRY | KIGFX::REPAINT );
     m_frame->GetCanvas()->Refresh();
 
     return 0;
@@ -3579,7 +3925,7 @@ int SCH_EDITOR_CONTROL::TogglePinAltIcons( const TOOL_EVENT& aEvent )
 
     m_frame->GetRenderSettings()->m_ShowPinAltIcons = cfg->m_Appearance.show_pin_alt_icons;
 
-    getView()->UpdateAllItems( KIGFX::REPAINT );
+    getView()->UpdateAllItems( KIGFX::LAYERS | KIGFX::GEOMETRY | KIGFX::REPAINT );
     m_frame->GetCanvas()->Refresh();
 
     return 0;
@@ -3829,6 +4175,7 @@ void SCH_EDITOR_CONTROL::setTransitions()
     Go( &SCH_EDITOR_CONTROL::UpdateNetHighlighting,   SCH_ACTIONS::updateNetHighlighting.MakeEvent() );
 
     Go( &SCH_EDITOR_CONTROL::AssignNetclass,          SCH_ACTIONS::assignNetclass.MakeEvent() );
+    Go( &SCH_EDITOR_CONTROL::CreateBusAlias,          SCH_ACTIONS::createBusAlias.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::FindNetInInspector,      SCH_ACTIONS::findNetInInspector.MakeEvent() );
 
     Go( &SCH_EDITOR_CONTROL::Undo,                    ACTIONS::undo.MakeEvent() );
@@ -3863,6 +4210,7 @@ void SCH_EDITOR_CONTROL::setTransitions()
     Go( &SCH_EDITOR_CONTROL::ShowHierarchy,           SCH_ACTIONS::showHierarchy.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::ShowNetNavigator,        SCH_ACTIONS::showNetNavigator.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::ToggleProperties,        ACTIONS::showProperties.MakeEvent() );
+    Go( &SCH_EDITOR_CONTROL::ToggleGitCommitPane, ACTIONS::showGitCommitPane.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::ToggleLibraryTree,       SCH_ACTIONS::showDesignBlockPanel.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::ToggleLibraryTree,       SCH_ACTIONS::showDesignBlockPanel.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::ToggleRemoteSymbolPanel, SCH_ACTIONS::showRemoteSymbolPanel.MakeEvent() );
@@ -3885,6 +4233,7 @@ void SCH_EDITOR_CONTROL::setTransitions()
     Go( &SCH_EDITOR_CONTROL::ToggleAnnotateAuto,      SCH_ACTIONS::toggleAnnotateAuto.MakeEvent() );
 
     Go( &SCH_EDITOR_CONTROL::ExportSymbolsToLibrary,  SCH_ACTIONS::exportSymbolsToLibrary.MakeEvent() );
+    Go( &SCH_EDITOR_CONTROL::ExportForOlderVersion, ACTIONS::exportForOlderVersion.MakeEvent() );
 
     Go( &SCH_EDITOR_CONTROL::PlaceLinkedDesignBlock,  SCH_ACTIONS::placeLinkedDesignBlock.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::SaveToLinkedDesignBlock, SCH_ACTIONS::saveToLinkedDesignBlock.MakeEvent() );

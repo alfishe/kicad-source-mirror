@@ -111,13 +111,26 @@ void ALTIUM_COMPOUND_FILE::InitFromBuffer( const void* aBuffer, size_t aLen )
 }
 
 
+size_t ALTIUM_COMPOUND_FILE::GetValidatedStreamSize( const CFB::COMPOUND_FILE_ENTRY* aEntry ) const
+{
+    uint64_t size = m_reader->GetStreamSize( aEntry );
+
+    if( size > m_reader->GetBufferLen() )
+        throw CFB::FileCorrupted();
+
+    return static_cast<size_t>( size );
+}
+
+
 bool ALTIUM_COMPOUND_FILE::DecodeIntLibStream( const CFB::COMPOUND_FILE_ENTRY& cfe,
                                                ALTIUM_COMPOUND_FILE* aOutput )
 {
     wxCHECK( aOutput, false );
-    wxCHECK( cfe.size >= 1, false );
 
-    size_t         streamSize = cfe.size;
+    size_t         streamSize = GetValidatedStreamSize( &cfe );
+
+    wxCHECK( streamSize >= 1, false );
+
     wxMemoryBuffer buffer( streamSize );
     buffer.SetDataLen( streamSize );
 
@@ -196,37 +209,36 @@ ALTIUM_COMPOUND_FILE::GetLibSymbols( const CFB::COMPOUND_FILE_ENTRY* aStart ) co
 
     std::map<wxString, ALTIUM_SYMBOL_DATA> folders;
 
-    m_reader->EnumFiles( root, 1, [&]( const CFB::COMPOUND_FILE_ENTRY* tentry,
-                                       const CFB::utf16string&, int ) -> int
-    {
-        wxString dirName = UTF16ToWstring( tentry->name, tentry->nameLen / 2 - 1 );
+    m_reader->EnumFiles( root, 1,
+            [&]( const CFB::COMPOUND_FILE_ENTRY* tentry, const CFB::utf16string&, int ) -> int
+            {
+                wxString dirName = UTF16ToWstring( tentry->name, tentry->nameLen / 2 - 1 );
 
-        if( m_reader->IsStream( tentry ) )
-            return 0;
+                if( m_reader->IsStream( tentry ) )
+                    return 0;
 
-        m_reader->EnumFiles( tentry, 1,
-                    [&]( const CFB::COMPOUND_FILE_ENTRY* entry,
-                         const CFB::utf16string&, int ) -> int
-                    {
-                        std::wstring fileName = UTF16ToWstring( entry->name, entry->nameLen / 2 - 1 );
+                m_reader->EnumFiles( tentry, 1,
+                            [&]( const CFB::COMPOUND_FILE_ENTRY* entry, const CFB::utf16string&, int ) -> int
+                            {
+                                std::wstring fileName = UTF16ToWstring( entry->name, entry->nameLen / 2 - 1 );
 
-                        if( m_reader->IsStream( entry ) && fileName == L"Data" )
-                            folders[dirName].m_symbol = entry;
+                                if( m_reader->IsStream( entry ) && fileName == L"Data" )
+                                    folders[dirName].m_symbol = entry;
 
-                        if( m_reader->IsStream( entry ) && fileName == L"PinFrac" )
-                            folders[dirName].m_pinsFrac = entry;
+                                if( m_reader->IsStream( entry ) && fileName == L"PinFrac" )
+                                    folders[dirName].m_pinsFrac = entry;
 
-                        if( m_reader->IsStream( entry ) && fileName == L"PinWideText" )
-                            folders[dirName].m_pinsWideText = entry;
+                                if( m_reader->IsStream( entry ) && fileName == L"PinWideText" )
+                                    folders[dirName].m_pinsWideText = entry;
 
-                        if( m_reader->IsStream( entry ) && fileName == L"PinTextData" )
-                            folders[dirName].m_pinsTextData = entry;
+                                if( m_reader->IsStream( entry ) && fileName == L"PinTextData" )
+                                    folders[dirName].m_pinsTextData = entry;
 
-                        return 0;
-                    } );
+                                return 0;
+                            } );
 
-        return 0;
-    } );
+                return 0;
+            } );
 
     return folders;
 }
@@ -320,8 +332,9 @@ ALTIUM_BINARY_PARSER::ALTIUM_BINARY_PARSER( const ALTIUM_COMPOUND_FILE&     aFil
                               const CFB::COMPOUND_FILE_ENTRY* aEntry )
 {
     m_subrecord_end = nullptr;
-    m_size          = static_cast<size_t>( aEntry->size );
     m_error         = false;
+
+    m_size = aFile.GetValidatedStreamSize( aEntry );
     m_content.reset( new char[m_size] );
     m_pos = m_content.get();
 

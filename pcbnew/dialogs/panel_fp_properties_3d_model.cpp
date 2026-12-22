@@ -34,6 +34,7 @@
 #include <board.h>
 #include <footprint.h>
 #include <footprint_library_adapter.h>
+#include <pcb_3d_body.h>
 #include <footprint_edit_frame.h>
 #include <footprint_editor_settings.h>
 #include <dialog_footprint_properties_fp_editor.h>
@@ -126,7 +127,8 @@ PANEL_FP_PROPERTIES_3D_MODEL::PANEL_FP_PROPERTIES_3D_MODEL( PCB_BASE_EDIT_FRAME*
                                     set3DModelRow( aRow, model );
                                 } );
                     }
-                } ) );
+                },
+                BITMAPS::small_folder ) );
 
     m_modelsGrid->SetColAttr( COL_FILENAME, attr );
 
@@ -156,6 +158,7 @@ PANEL_FP_PROPERTIES_3D_MODEL::PANEL_FP_PROPERTIES_3D_MODEL( PCB_BASE_EDIT_FRAME*
     m_modelsGrid->Bind( wxEVT_GRID_CELL_CHANGING, &PANEL_FP_PROPERTIES_3D_MODEL::on3DModelCellChanging, this );
     Bind( wxEVT_SHOW, &PANEL_FP_PROPERTIES_3D_MODEL::onShowEvent, this );
     Bind( wxEVT_SIZE, &PANEL_FP_PROPERTIES_3D_MODEL::onSize, this );
+    m_splitter1->Bind( wxEVT_SPLITTER_SASH_POS_CHANGING, &PANEL_FP_PROPERTIES_3D_MODEL::onSashPositionChanging, this );
     aParent->Bind( wxEVT_NOTEBOOK_PAGE_CHANGED, &PANEL_FP_PROPERTIES_3D_MODEL::onNotebookPageChanged, this );
     m_parentDialog->Bind( wxEVT_ACTIVATE, &PANEL_FP_PROPERTIES_3D_MODEL::onDialogActivateEvent, this );
 
@@ -178,6 +181,7 @@ PANEL_FP_PROPERTIES_3D_MODEL::~PANEL_FP_PROPERTIES_3D_MODEL()
     // Unbind OnShowEvent to prevent unnecessary event handling.
     Unbind( wxEVT_SHOW, &PANEL_FP_PROPERTIES_3D_MODEL::onShowEvent, this );
     Unbind( wxEVT_SIZE, &PANEL_FP_PROPERTIES_3D_MODEL::onSize, this );
+    m_splitter1->Unbind( wxEVT_SPLITTER_SASH_POS_CHANGING, &PANEL_FP_PROPERTIES_3D_MODEL::onSashPositionChanging, this );
     GetParent()->Unbind( wxEVT_NOTEBOOK_PAGE_CHANGED, &PANEL_FP_PROPERTIES_3D_MODEL::onNotebookPageChanged, this );
 
     m_componentHeightCtrl->Unbind( wxEVT_TEXT, &PANEL_FP_PROPERTIES_3D_MODEL::onExtrusionControlChanged, this );
@@ -200,14 +204,14 @@ bool PANEL_FP_PROPERTIES_3D_MODEL::TransferDataToWindow()
 {
     ReloadModelsFromFootprint();
 
-    bool hasExtrusion = m_footprint->HasExtrudedBody();
+    bool hasExtrusion = m_footprint->HasBody();
     m_enableExtrusionCheckbox->SetValue( hasExtrusion );
 
-    const EXTRUDED_3D_BODY* body = m_footprint->GetExtrudedBody();
+    const EXTRUDED_3D_BODY* body = m_footprint->GetBody() ? m_footprint->GetBody()->GetExtruded() : nullptr;
     m_showExtrusionCheckbox->SetValue( body ? body->m_show : true );
-    m_componentHeightCtrl->SetValue(
+    m_componentHeightCtrl->ChangeValue(
             wxString::Format( wxT( "%.4f" ), body ? pcbIUScale.IUTomm( body->m_height ) : 0.0 ) );
-    m_standoffHeightCtrl->SetValue(
+    m_standoffHeightCtrl->ChangeValue(
             wxString::Format( wxT( "%.4f" ), body ? pcbIUScale.IUTomm( body->m_standoff ) : 0.0 ) );
 
     m_extrusionLayers = { UNDEFINED_LAYER, F_CrtYd, F_Fab, F_SilkS, UNSELECTED_LAYER };
@@ -221,6 +225,25 @@ bool PANEL_FP_PROPERTIES_3D_MODEL::TransferDataToWindow()
 
     PCB_LAYER_ID layer = body ? body->m_layer : UNDEFINED_LAYER;
     int          selection = 0; // Auto
+
+    // A numbered user layer can hold an outline of its own, so offer the ones this board has
+    // enabled. The body's own layer is offered too, in case the board no longer has it.
+    if( BOARD* board = m_frame->GetBoard() )
+    {
+        LSET candidates = board->GetEnabledLayers();
+
+        if( IsUserDefinedLayer( layer ) )
+            candidates.set( layer );
+
+        for( PCB_LAYER_ID candidate : candidates )
+        {
+            if( !IsUserDefinedLayer( candidate ) )
+                continue;
+
+            m_extrusionLayers.push_back( candidate );
+            m_extrusionLayerChoice->Append( board->GetLayerName( candidate ) );
+        }
+    }
 
     for( size_t i = 0; i < m_extrusionLayers.size(); i++ )
     {
@@ -241,16 +264,16 @@ bool PANEL_FP_PROPERTIES_3D_MODEL::TransferDataToWindow()
 
     m_extrusionColorSwatch->SetSwatchColor( color, false );
 
-    m_extrusionMaterialChoice->SetSelection(
-            static_cast<int>( body ? body->m_material : EXTRUSION_MATERIAL::PLASTIC ) );
+    m_extrusionMaterialChoice->SetSelection( static_cast<int>( body ? body->m_material
+                                                                    : EXTRUSION_MATERIAL::PLASTIC ) );
 
     updateExtrusionControls();
     updateExtrusionPreview();
 
-    Layout();
+    m_upperPanel->Layout();
 
-    if( GetSizer() )
-        GetSizer()->Fit( this );
+    Layout();
+    GetSizer()->Fit( this );
 
     return true;
 }
@@ -308,7 +331,7 @@ bool PANEL_FP_PROPERTIES_3D_MODEL::TransferDataFromWindow()
 
         int sel = m_extrusionLayerChoice->GetSelection();
 
-        EXTRUDED_3D_BODY& body = m_footprint->EnsureExtrudedBody();
+        EXTRUDED_3D_BODY& body = *m_footprint->EnsureBody().MutableExtruded();
         body.m_height = pcbIUScale.mmToIU( compHeight );
         body.m_standoff = pcbIUScale.mmToIU( standoff );
         body.m_layer = m_extrusionLayers[sel];
@@ -317,9 +340,9 @@ bool PANEL_FP_PROPERTIES_3D_MODEL::TransferDataFromWindow()
 
         FOOTPRINT* dummyFp = m_previewPane->GetDummyFootprint();
 
-        if( dummyFp && dummyFp->HasExtrudedBody() )
+        if( dummyFp && dummyFp->HasBody() )
         {
-            const EXTRUDED_3D_BODY* dummyBody = dummyFp->GetExtrudedBody();
+            const EXTRUDED_3D_BODY* dummyBody = dummyFp->GetBody()->GetExtruded();
             body.m_scale = dummyBody->m_scale;
             body.m_rotation = dummyBody->m_rotation;
             body.m_offset = dummyBody->m_offset;
@@ -329,10 +352,17 @@ bool PANEL_FP_PROPERTIES_3D_MODEL::TransferDataFromWindow()
     }
     else
     {
-        m_footprint->ClearExtrudedBody();
+        m_footprint->ClearBody();
     }
 
     return true;
+}
+
+
+void PANEL_FP_PROPERTIES_3D_MODEL::UpdateEmbeddedFiles()
+{
+    if( m_previewPane && m_filesPanel )
+        m_previewPane->SetEmbeddedFilesDelegate( m_filesPanel->GetLocalFiles() );
 }
 
 
@@ -853,17 +883,17 @@ MODEL_VALIDATE_ERRORS PANEL_FP_PROPERTIES_3D_MODEL::validateModelExists( const w
     if( !resolv->ValidateFileName( aFilename, hasAlias ) )
         return MODEL_VALIDATE_ERRORS::ILLEGAL_FILENAME;
 
-    wxString libraryName = m_footprint->GetFPID().GetLibNickname();
+    wxString fpLibrary = m_footprint->GetFPID().GetLibNickname();
     wxString footprintBasePath = wxEmptyString;
 
-    std::optional<LIBRARY_TABLE_ROW*> fpRow =
-                            PROJECT_PCB::FootprintLibAdapter( &m_frame->Prj() )->GetRow( libraryName );
+    std::optional<LIBRARY_TABLE_ROW*> fpRow = PROJECT_PCB::FootprintLibAdapter( &m_frame->Prj() )->GetRow( fpLibrary );
+
     if( fpRow )
         footprintBasePath = LIBRARY_MANAGER::GetFullURI( *fpRow, true );
 
     std::vector<const EMBEDDED_FILES*> embeddedFilesStack;
-    embeddedFilesStack.push_back( m_filesPanel->GetLocalFiles() );
     embeddedFilesStack.push_back( m_frame->GetBoard()->GetEmbeddedFiles() );
+    embeddedFilesStack.push_back( m_filesPanel->GetLocalFiles() );
 
     wxString fullPath = resolv->ResolvePath( aFilename, footprintBasePath, std::move( embeddedFilesStack ) );
 
@@ -906,6 +936,9 @@ void PANEL_FP_PROPERTIES_3D_MODEL::onShowEvent( wxShowEvent& aEvent )
 {
     postCustomPanelShownEventWithPredicate( static_cast<int>( aEvent.IsShown() ) );
     aEvent.Skip();
+
+    if( aEvent.IsShown() )
+        CallAfter( [this] { setDefaultSashPosition(); } );
 }
 
 
@@ -916,11 +949,21 @@ void PANEL_FP_PROPERTIES_3D_MODEL::onSize( wxSizeEvent& aEvent )
 }
 
 
+void PANEL_FP_PROPERTIES_3D_MODEL::onSashPositionChanging( wxSplitterEvent& aEvent )
+{
+    m_userSetSashPosition = true;
+    aEvent.Skip();
+}
+
+
 void PANEL_FP_PROPERTIES_3D_MODEL::setDefaultSashPosition()
 {
+    if( !m_splitter1->IsSplit() || m_userSetSashPosition )
+        return;
+
     const int page = GetSize().y;
 
-    if( m_sashPositioned || page <= 0 || !m_splitter1->IsSplit() )
+    if( page <= 0 )
         return;
 
     const int rowHeight = m_modelsGrid->GetDefaultRowSize();
@@ -929,17 +972,12 @@ void PANEL_FP_PROPERTIES_3D_MODEL::setDefaultSashPosition()
     const int maxGrid = std::max( minGrid, page / 3 );
     const int grid = std::clamp( m_modelsGrid->GetNumberRows() * rowHeight + chrome, minGrid, maxGrid );
 
-    // Everything else in the upper pane is fixed height, so the sash is that plus the grid.
-    m_modelsGrid->SetMinSize( wxSize( -1, minGrid ) );
-    const int sash = m_upperPanel->GetSizer()->GetMinSize().y - minGrid + grid;
+    m_modelsGrid->SetMinSize( wxSize( -1, grid ) );
+    const int content = m_upperPanel->GetSizer()->CalcMin().y;
+    const int minPane = m_splitter1->GetMinimumPaneSize();
 
-    // An early layout pass reports a page far shorter than the final one.  Wait for a size
-    // that leaves the preview a usable pane before locking the split in.
-    if( page - sash < m_splitter1->GetMinimumPaneSize() )
-        return;
-
-    m_splitter1->SetSashPosition( sash );
-    m_sashPositioned = true;
+    // Prevent collapsing part of the page when the window height is too small
+    m_splitter1->SetSashPosition( std::max( std::min( content, page - minPane ), minPane ) );
 }
 
 
@@ -958,8 +996,14 @@ void PANEL_FP_PROPERTIES_3D_MODEL::onNotebookPageChanged( wxBookCtrlEvent& aEven
     {
         // Native notebooks do not consistently emit show events when hiding their pages.
         const int selected = aEvent.GetSelection();
-        postCustomPanelShownEventWithPredicate( selected >= 0
-                && selected < (int) notebook->GetPageCount() && notebook->GetPage( selected ) == this );
+        bool      isSelected = selected >= 0
+                                    && selected < static_cast<int>( notebook->GetPageCount() )
+                                    && notebook->GetPage( selected ) == this;
+
+        postCustomPanelShownEventWithPredicate( isSelected );
+
+        if( isSelected )
+            CallAfter( [this] { setDefaultSashPosition(); } );
     }
 
     aEvent.Skip();
@@ -1003,20 +1047,22 @@ void PANEL_FP_PROPERTIES_3D_MODEL::onExtrusionColorChanged( wxCommandEvent& even
 void PANEL_FP_PROPERTIES_3D_MODEL::updateExtrusionControls()
 {
     bool enabled = m_enableExtrusionCheckbox->GetValue();
-    m_showExtrusionCheckbox->Enable( enabled );
-    m_componentHeightCtrl->Enable( enabled );
-    m_standoffHeightCtrl->Enable( enabled );
-    m_extrusionLayerChoice->Enable( enabled );
-    m_extrusionColorSwatch->Enable( enabled );
-    m_extrusionMaterialChoice->Enable( enabled );
-    m_buttonExportExtruded->Enable( enabled );
+
+    if( m_componentHeightCtrl->IsShown() != enabled )
+    {
+        // This will show all children, including m_componentHeightCtrl
+        m_sizerExtrusion->Show( m_enableExtrusionCheckbox->GetValue() );
+
+        m_upperPanel->Layout();
+        Layout();
+    }
 
     if( enabled )
     {
         FOOTPRINT* dummyFp = m_previewPane->GetDummyFootprint();
 
         if( dummyFp )
-            m_previewPane->SetExtrusionTransformMode( &dummyFp->EnsureExtrudedBody() );
+            m_previewPane->SetExtrusionTransformMode( &dummyFp->EnsureBody() );
     }
     else
     {
@@ -1064,7 +1110,7 @@ void PANEL_FP_PROPERTIES_3D_MODEL::updateExtrusionPreview()
 
     int sel = m_extrusionLayerChoice->GetSelection();
 
-    EXTRUDED_3D_BODY& body = dummyFp->EnsureExtrudedBody();
+    EXTRUDED_3D_BODY& body = *dummyFp->EnsureBody().MutableExtruded();
     body.m_height = pcbIUScale.mmToIU( compHeight );
     body.m_standoff = pcbIUScale.mmToIU( standoff );
     body.m_layer = m_extrusionLayers[sel];
@@ -1136,7 +1182,7 @@ void PANEL_FP_PROPERTIES_3D_MODEL::OnExportExtrudedModel( wxCommandEvent& event 
     VECTOR2D origin( m_footprint->GetPosition().x, m_footprint->GetPosition().y );
 
     FOOTPRINT*              dummyFp = m_previewPane->GetDummyFootprint();
-    const EXTRUDED_3D_BODY* body = dummyFp ? dummyFp->GetExtrudedBody() : nullptr;
+    const EXTRUDED_3D_BODY* body = dummyFp && dummyFp->HasBody() ? dummyFp->GetBody()->GetExtruded() : nullptr;
 
     double bodyStandoff = standoff;
 

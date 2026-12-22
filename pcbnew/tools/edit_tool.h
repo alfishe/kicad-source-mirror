@@ -95,6 +95,11 @@ public:
      */
     int Mirror( const TOOL_EVENT& aEvent );
 
+    /**
+     * Mirror the current selection interactively (around some user-defined axis)
+     */
+    int MirrorInteractive( const TOOL_EVENT& aEvent );
+
     static const std::vector<KICAD_T> MirrorableItems;
 
     /**
@@ -230,10 +235,10 @@ private:
     bool pickReferencePoint( const wxString& aTooltip, const wxString& aSuccessMessage,
                              const wxString& aCanceledMessage, VECTOR2I& aReferencePoint );
 
-    /// Runs interactive move drag when @p aConstraintShapes is non null previews constraint solve live
-    /// each tick and returns moved shapes for a final settle solve other callers pass null and skip it
+    /// Runs interactive move drag when @p aConstraintItems is non null previews constraint solve live
+    /// each tick and returns moved items for a final settle solve other callers pass null and skip it
     bool doMoveSelection( const TOOL_EVENT& aEvent, BOARD_COMMIT* aCommit, bool aAutoStart,
-                          std::vector<PCB_SHAPE*>* aConstraintShapes = nullptr );
+                          std::vector<BOARD_ITEM*>* aConstraintItems = nullptr );
 
     /// Rebuilds the ratsnest for operations that require it outside the commit rebuild
     void rebuildConnectivity();
@@ -242,13 +247,16 @@ private:
     void reSolveConstraintsAfterEdit( const PCB_SELECTION& aSelection );
 
 public:
-    /// Collect constrainable PCB_SHAPEs in @p aSelection recursing groups and footprints so
-    /// contained shapes seed clusters too shared with properties panel for drag like settle on edit
-    static void collectConstraintShapes( const SELECTION& aSelection, std::vector<PCB_SHAPE*>& aShapes );
+    /// Collect constrainable shapes and dimensions in @p aSelection recursing groups and footprints so
+    /// contained items seed clusters too shared with properties panel for drag like settle on edit
+    static void collectConstraintItems( const SELECTION& aSelection, std::vector<BOARD_ITEM*>& aItems );
 
 private:
     PCB_SELECTION_TOOL*   m_selectionTool;
     bool                  m_dragging;         // Indicates objects are currently being dragged
+    BOARD_COMMIT& anchorCommit( BOARD_COMMIT& aFallback );
+
+    BOARD_COMMIT*         m_moveCommit = nullptr; // Commit of the move in progress, valid while m_dragging
     bool                  m_inMoveWithReference; // True while doMoveSelection runs a Move with Reference
     VECTOR2I              m_cursor;           // Last cursor position (so getModificationPoint()
                                               // can avoid changes of edit reference point).

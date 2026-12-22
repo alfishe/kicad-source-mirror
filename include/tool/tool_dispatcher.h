@@ -75,9 +75,12 @@ public:
      */
     virtual void DispatchWxEvent( wxEvent& aEvent );
 
+    /// @return the wxGetLocalTimeMillis() time of the last mouse or keyboard event, or 0 before any.
+    wxLongLong GetLastInputTime() const { return m_lastInputTime; }
+
     /**
-     * Toolkit-independent pointer / keyboard input. The pointer position is not part of it: it
-     * is read through the view controls (KIPLATFORM::UI::GetMousePosition(), which reports an
+     * Toolkit-independent pointer / keyboard input. Without a screenPos the pointer position is
+     * read through the view controls (KIPLATFORM::UI::GetMousePosition(), which reports an
      * injected pointer while one is set).
      */
     struct INPUT
@@ -97,6 +100,8 @@ public:
         int  modifiers = 0;       ///< MD_SHIFT | MD_CTRL | MD_ALT
         int  wheelRotation = 0;   ///< POINTER: wheel turn
         int  keyCode = 0;         ///< KEY: KiCad key code (letters upper case, WXK_ codes)
+
+        std::optional<VECTOR2D> screenPos; ///< pointer position the event itself carries (canvas pixels)
     };
 
     /**
@@ -185,6 +190,8 @@ private:
     /// The time threshold for a mouse button press that distinguishes between a single mouse
     /// click and a beginning of drag event (expressed in milliseconds).
     static const int DragTimeThreshold = 300;
+
+    wxLongLong m_lastInputTime = 0;
 
     /// The distance threshold for mouse cursor that distinguishes between a single mouse click
     /// and a beginning of drag event (expressed in screen pixels).

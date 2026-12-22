@@ -52,6 +52,29 @@ static const char unit_text_inch[] = "## Unit = inches, Angle = deg.\n";
 static const double conv_unit_mm = 1.0 / pcbIUScale.IU_PER_MM;             // units = mm
 static const char unit_text_mm[] = "## Unit = mm, Angle = deg.\n";
 
+static wxString flattenToOneLine( const wxString& aText )
+{
+    wxString text = aText;
+
+    text.Replace( wxT( "\r\n" ), wxT( " " ) );
+    text.Replace( wxT( "\r" ), wxT( " " ) );
+    text.Replace( wxT( "\n" ), wxT( " " ) );
+    text.Replace( wxT( "\t" ), wxT( " " ) );
+
+    return text;
+}
+
+
+static wxString quoteCsvField( const wxString& aText )
+{
+    wxString text = aText;
+
+    text.Replace( wxT( "\"" ), wxT( "\"\"" ) );
+
+    return wxT( "\"" ) + text + wxT( "\"" );
+}
+
+
 // Sort function use by GenerefootprintsPosition()
 // sort is made by side (layer) top layer first
 // then by reference increasing order
@@ -155,9 +178,9 @@ std::string PLACE_FILE_EXPORTER::GenPositionData()
 
         LIST_MOD item;
         item.m_Footprint = footprint;
-        item.m_Reference = footprint->Reference().GetShownText( RESOLVED );
-        item.m_Value     = UnescapeString( footprint->GetFieldValueForVariant( m_variant,
-                                                               GetDefaultFieldName( FIELD_T::VALUE, UNTRANSLATED ) ) );
+        item.m_Reference = flattenToOneLine( footprint->Reference().GetShownText( RESOLVED ) );
+        item.m_Value = flattenToOneLine( UnescapeString( footprint->GetFieldValueForVariant(
+                m_variant, GetDefaultFieldName( FIELD_T::VALUE, UNTRANSLATED ) ) ) );
         item.m_Layer     = footprint->GetLayer();
 
         lenRefText = std::max( lenRefText, (int) item.m_Reference.length() );
@@ -189,18 +212,23 @@ std::string PLACE_FILE_EXPORTER::GenPositionData()
             footprint_pos  = list[ii].m_Footprint->GetPosition();
             footprint_pos -= m_place_Offset;
 
+            EDA_ANGLE footprint_rot = list[ii].m_Footprint->GetOrientation();
+
             int layer = list[ii].m_Footprint->GetLayer();
             wxASSERT( IsExternalCopperLayer( layer ) );
 
             if( layer == B_Cu && m_negateBottomX )
+            {
                 footprint_pos.x = - footprint_pos.x;
+                footprint_rot = footprint_rot.Reflect( ANGLE_90 ).Normalize180();
+            }
 
-            wxLine = wxT( "\"" ) + list[ii].m_Reference;
-            wxLine << wxT( "\"" ) << csv_sep;
-            wxLine << wxT( "\"" ) << list[ii].m_Value;
-            wxLine << wxT( "\"" ) << csv_sep;
-            wxLine << wxT( "\"" ) << list[ii].m_Footprint->GetFPID().GetLibItemName().wx_str();
-            wxLine << wxT( "\"" ) << csv_sep;
+            wxLine = quoteCsvField( list[ii].m_Reference );
+            wxLine << csv_sep;
+            wxLine << quoteCsvField( list[ii].m_Value );
+            wxLine << csv_sep;
+            wxLine << quoteCsvField( list[ii].m_Footprint->GetFPID().GetLibItemName().wx_str() );
+            wxLine << csv_sep;
 
             wxLine << wxString::Format( wxT( "%f%c%f%c%f" ),
                                         footprint_pos.x * conv_unit,
@@ -209,7 +237,7 @@ std::string PLACE_FILE_EXPORTER::GenPositionData()
                                         // ( change y coordinate sign )
                                         -footprint_pos.y * conv_unit,
                                         csv_sep,
-                                        list[ii].m_Footprint->GetOrientation().AsDegrees() );
+                                        footprint_rot.AsDegrees() );
             wxLine << csv_sep;
 
             wxLine << ( (layer == F_Cu ) ? PLACE_FILE_EXPORTER::GetFrontSideName()
@@ -258,11 +286,16 @@ std::string PLACE_FILE_EXPORTER::GenPositionData()
             footprint_pos  = list[ii].m_Footprint->GetPosition();
             footprint_pos -= m_place_Offset;
 
+            EDA_ANGLE footprint_rot = list[ii].m_Footprint->GetOrientation();
+
             int layer = list[ii].m_Footprint->GetLayer();
             wxASSERT( IsExternalCopperLayer( layer ) );
 
             if( layer == B_Cu && m_negateBottomX )
+            {
                 footprint_pos.x = - footprint_pos.x;
+                footprint_rot = footprint_rot.Reflect( ANGLE_90 ).Normalize180();
+            }
 
             wxString ref = list[ii].m_Reference;
             wxString val = list[ii].m_Value;
@@ -277,7 +310,7 @@ std::string PLACE_FILE_EXPORTER::GenPositionData()
                            footprint_pos.x * conv_unit,
                            // Keep the coordinates in the first quadrant, (i.e. change y sign)
                            -footprint_pos.y * conv_unit,
-                           list[ii].m_Footprint->GetOrientation().AsDegrees(),
+                           footprint_rot.AsDegrees(),
                            ( layer == F_Cu ) ? GetFrontSideName() : GetBackSideName() );
             buffer += TO_UTF8( wxLine );
         }
@@ -331,7 +364,7 @@ std::string PLACE_FILE_EXPORTER::GenReportData()
     std::sort( sortedFootprints.begin(), sortedFootprints.end(),
                []( FOOTPRINT* a, FOOTPRINT* b ) -> bool
                {
-                   return StrNumCmp( a->GetReference(), b->GetReference(), true ) < 0;
+                   return StrNumCmp( a->GetReference(), b->GetReference(), CMP_T::IGNORE_CASE ) < 0;
                });
 
     for( FOOTPRINT* footprint : sortedFootprints )
@@ -383,7 +416,7 @@ std::string PLACE_FILE_EXPORTER::GenReportData()
         std::sort( sortedPads.begin(), sortedPads.end(),
                    []( PAD* a, PAD* b ) -> bool
                    {
-                       return StrNumCmp( a->GetNumber(), b->GetNumber(), true ) < 0;
+                       return StrNumCmp( a->GetNumber(), b->GetNumber(), CMP_T::IGNORE_CASE ) < 0;
                    });
 
         for( PAD* pad : sortedPads )

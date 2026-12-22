@@ -49,6 +49,7 @@
 #include <pad.h>
 #include <fix_board_shape.h>
 #include <board_design_settings.h>
+#include <board_design_settings_defaults.h>
 #include <netclass.h>
 #include <project/net_settings.h>
 
@@ -325,7 +326,10 @@ std::unique_ptr<PAD> PCB_IO_EASYEDAPRO_V3_PARSER::createV3PAD( FOOTPRINT* aFootp
         pad->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::RECTANGLE );
     }
 
-    pad->SetThermalSpokeAngle( ANGLE_90 );
+    if( hasHole )
+        PCB_IO_EASYEDAPRO_PARSER::SizeHoleOnlyPad( *pad, aRow.inner.value( "plated", true ) );
+
+    pad->SetThermalSpokeAngle( PADSTACK::ALL_LAYERS, ANGLE_90 );
 
     return pad;
 }
@@ -907,22 +911,19 @@ void PCB_IO_EASYEDAPRO_V3_PARSER::ParseBoard( BOARD* aBoard, const nlohmann::jso
 
     std::multimap<wxString, EASYEDAPRO::POURED> boardPouredMap = aPouredMap;
     std::map<wxString, ZONE*>                   poursToFill;
+    BOARD_DESIGN_SETTINGS&                      bds = aBoard->GetDesignSettings();
 
-    BOARD_DESIGN_SETTINGS& bds = aBoard->GetDesignSettings();
     m_safeSpacing = nlohmann::json();
+
     for( const V3_ROW& row : aDoc.rows )
     {
         if( row.type != wxS( "RULE" ) || V3GetString( row.inner, "ruleState" ) != wxS( "DEFAULT" ) )
-        {
             continue;
-        }
 
         nlohmann::json idArr = V3ParseIdArray( row.id );
 
         if( !idArr.is_array() || idArr.size() < 3 || V3JsonToString( idArr[1] ) != wxS( "SAFE" ) )
-        {
             continue;
-        }
 
         nlohmann::json safeSpacing =
                 row.inner.value( "ruleContext", nlohmann::json() ).value( "safeSpacing", nlohmann::json::array() );
@@ -935,20 +936,21 @@ void PCB_IO_EASYEDAPRO_V3_PARSER::ParseBoard( BOARD* aBoard, const nlohmann::jso
         }
     }
 
+    auto zoneClearance =
+            [&]() -> int
+            {
+                if( m_safeSpacing.is_array() && m_safeSpacing.size() > 7 && m_safeSpacing.at( 7 ).is_array()
+                    && !m_safeSpacing.at( 7 ).empty() && m_safeSpacing.at( 7 ).at( 0 ).is_number() )
+                {
+                    const int clearance = PCB_IO_EASYEDAPRO_PARSER::ScaleSize( m_safeSpacing.at( 7 ).at( 0 ).get<double>() );
 
-    auto zoneClearance = [&]() -> int
-    {
-        if( m_safeSpacing.is_array() && m_safeSpacing.size() > 7 && m_safeSpacing.at( 7 ).is_array()
-            && !m_safeSpacing.at( 7 ).empty() && m_safeSpacing.at( 7 ).at( 0 ).is_number() )
-        {
-            const int clearance = PCB_IO_EASYEDAPRO_PARSER::ScaleSize( m_safeSpacing.at( 7 ).at( 0 ).get<double>() );
+                    if( clearance > 0 )
+                        return clearance;
+                }
 
-            if( clearance > 0 )
-                return clearance;
-        }
+                return bds.m_MinClearance;
+            };
 
-        return bds.m_MinClearance;
-    };
     const int zoneMinThickness = bds.GetDefaultZoneSettings().m_ZoneMinThickness;
 
 
@@ -1000,7 +1002,7 @@ void PCB_IO_EASYEDAPRO_V3_PARSER::ParseBoard( BOARD* aBoard, const nlohmann::jso
 
             if( !netname.IsEmpty() )
             {
-                aBoard->Add( new NETINFO_ITEM( aBoard, netname, aBoard->GetNetCount() + 1 ), ADD_MODE::APPEND );
+                aBoard->FindOrAddNet( netname, aBoard->GetNetCount() + 1, ADD_MODE::APPEND );
             }
         }
         else if( row.type == wxS( "RULE" ) )
@@ -1210,6 +1212,7 @@ void PCB_IO_EASYEDAPRO_V3_PARSER::ParseBoard( BOARD* aBoard, const nlohmann::jso
                 zoneFillPoly.AddOutline( contour );
 
             zoneFillPoly.RebuildHolesFromContours();
+            zoneFillPoly.ClearArcs();
             zoneFillPoly.Fracture();
 
             std::unique_ptr<ZONE> zone = std::make_unique<ZONE>( aBoard );
@@ -1274,7 +1277,9 @@ void PCB_IO_EASYEDAPRO_V3_PARSER::ParseBoard( BOARD* aBoard, const nlohmann::jso
             zone->SetNet( aBoard->FindNet( netname ) );
             zone->SetLayer( klayer );
             zone->Outline()->Append( contour );
-            zone->SetFilledPolysList( klayer, contour );
+            SHAPE_POLY_SET teardropFill( contour );
+            teardropFill.ClearArcs();
+            zone->SetFilledPolysList( klayer, teardropFill );
             zone->SetNeedRefill( false );
             zone->SetIsFilled( true );
             zone->SetAssignedPriority( 600 );

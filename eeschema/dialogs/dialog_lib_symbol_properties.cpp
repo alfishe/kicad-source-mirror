@@ -28,6 +28,8 @@
 #include <lib_symbol_library_manager.h>
 #include <math/util.h> // for KiROUND
 #include <sch_symbol.h>
+#include <name_validation.h>
+#include <pin_numbers.h>
 #include <kiplatform/ui.h>
 #include <widgets/grid_text_button_helpers.h>
 #include <widgets/wx_grid.h>
@@ -50,7 +52,25 @@
 
 #include <wx/msgdlg.h>
 
-#include "pin_numbers.h"
+
+/// Reports whether a symbol sets its own value for some inheritable property.
+using HAS_OWN_VALUE = bool ( * )( const LIB_SYMBOL& );
+
+
+/**
+ * Return the nearest ancestor of \a aSymbol that sets its own value, as reported by
+ * \a aHasOwn, or nullptr when the whole chain leaves it unset.
+ */
+static std::shared_ptr<LIB_SYMBOL> ancestorDefining( const LIB_SYMBOL* aSymbol, HAS_OWN_VALUE aHasOwn )
+{
+    std::shared_ptr<LIB_SYMBOL> source = aSymbol->GetParent().lock();
+    std::set<LIB_SYMBOL*>       visited;
+
+    while( source && !aHasOwn( *source ) && visited.insert( source.get() ).second )
+        source = source->GetParent().lock();
+
+    return source && aHasOwn( *source ) ? source : nullptr;
+}
 
 
 int DIALOG_LIB_SYMBOL_PROPERTIES::m_lastOpenedPage = 0;
@@ -69,25 +89,21 @@ DIALOG_LIB_SYMBOL_PROPERTIES::DIALOG_LIB_SYMBOL_PROPERTIES( SYMBOL_EDIT_FRAME* a
         m_delayedFocusColumn( -1 ),
         m_delayedFocusPage( -1 )
 {
-    std::vector<const EMBEDDED_FILES*> inheritedEmbeddedFiles;
+    std::vector<EMBEDDED_FILES*> embeddedFilesStack;
+    m_libEntry->AppendParentEmbeddedFiles( embeddedFilesStack );
 
-    if( std::shared_ptr<LIB_SYMBOL> parent = m_libEntry->GetParent().lock() )
-    {
-        while( parent )
-        {
-            inheritedEmbeddedFiles.push_back( parent->GetEmbeddedFiles() );
-            parent = parent->GetParent().lock();
-        }
-    }
-
-    m_embeddedFiles = new PANEL_EMBEDDED_FILES( m_NoteBook, m_libEntry, 0, std::move( inheritedEmbeddedFiles ) );
+    m_embeddedFiles = new PANEL_EMBEDDED_FILES( m_NoteBook, m_libEntry->GetEmbeddedFiles(), 0, embeddedFilesStack );
     m_NoteBook->AddPage( m_embeddedFiles, _( "Embedded Files" ) );
+    embeddedFilesStack.push_back( m_embeddedFiles->GetLocalFiles() );
 
     // The filters page is the third tab, between Units & Body Styles and Pin Connections.
     m_fpFiltersPanel = new PANEL_FOOTPRINT_FILTERS( m_NoteBook, aParent->Kiway() );
 
     // The Footprint field a match is assigned to lives on the General page.
-    m_fpFiltersPanel->SetFootprintFieldAccessors( [this]() { return canAssignFootprintToField(); },
+    m_fpFiltersPanel->SetFootprintFieldAccessors( [this]()
+                                                  {
+                                                      return canAssignFootprintToField();
+                                                  },
                                                   [this]( const wxString& aFootprintName )
                                                   {
                                                       assignFootprintToField( aFootprintName );
@@ -98,10 +114,10 @@ DIALOG_LIB_SYMBOL_PROPERTIES::DIALOG_LIB_SYMBOL_PROPERTIES( SYMBOL_EDIT_FRAME* a
     m_pinMapPanel = new PANEL_SYMBOL_PIN_MAP( m_pinMapPage );
     bPinMapPageSizer->Add( m_pinMapPanel, 1, wxEXPAND, 5 );
 
-    m_fields = new FIELDS_GRID_TABLE( this, aParent, m_grid, m_libEntry, { m_embeddedFiles->GetLocalFiles() } );
+    m_fields = new FIELDS_GRID_TABLE( this, aParent, m_grid, m_libEntry, embeddedFilesStack );
     m_grid->SetTable( m_fields );
     m_grid->OverrideMinSize( 1.0, 1.0 );
-    m_grid->PushEventHandler( new FIELDS_GRID_TRICKS( m_grid, this, { m_embeddedFiles->GetLocalFiles() },
+    m_grid->PushEventHandler( new FIELDS_GRID_TRICKS( m_grid, this, embeddedFilesStack,
                                                       [&]( wxCommandEvent& aEvent )
                                                       {
                                                           OnAddField( aEvent );
@@ -137,7 +153,7 @@ DIALOG_LIB_SYMBOL_PROPERTIES::DIALOG_LIB_SYMBOL_PROPERTIES( SYMBOL_EDIT_FRAME* a
 
     m_grid->ShowHideColumns( "0 1 2 3 4 5 6 7" );
 
-    m_SymbolNameCtrl->SetValidator( FIELD_VALIDATOR( FIELD_T::VALUE ) );
+    m_SymbolNameCtrl->SetValidator( LIB_ITEM_NAME_VALIDATOR() );
 
     m_unitNamesGrid->PushEventHandler( new GRID_TRICKS( m_unitNamesGrid ) );
     m_unitNamesGrid->SetSelectionMode( wxGrid::wxGridSelectRows );
@@ -325,13 +341,14 @@ bool DIALOG_LIB_SYMBOL_PROPERTIES::TransferDataToWindow()
     m_KeywordCtrl->ChangeValue( m_libEntry->GetRawKeyWords() );
 
     // Keywords are not a field, so the inherited value is shown as a hint
-    std::shared_ptr<LIB_SYMBOL> source = m_libEntry->GetParent().lock();
-    std::set<LIB_SYMBOL*>       visited;
+    auto hasOwnKeyWords = []( const LIB_SYMBOL& aSymbol )
+    {
+        return !aSymbol.GetRawKeyWords().IsEmpty();
+    };
 
-    while( source && source->GetRawKeyWords().IsEmpty() && visited.insert( source.get() ).second )
-        source = source->GetParent().lock();
+    std::shared_ptr<LIB_SYMBOL> source = ancestorDefining( m_libEntry, hasOwnKeyWords );
 
-    if( source && !source->GetRawKeyWords().IsEmpty() )
+    if( source )
     {
         m_keywordsSource = UnescapeString( source->GetName() );
         m_KeywordCtrl->SetHint( source->GetRawKeyWords() );
@@ -399,7 +416,25 @@ bool DIALOG_LIB_SYMBOL_PROPERTIES::TransferDataToWindow()
     m_PinsNameInsideButt->SetValue( m_libEntry->GetPinNameOffset() != 0 );
     m_pinNameOffset.ChangeValue( m_libEntry->GetPinNameOffset() );
 
-    m_fpFiltersPanel->SetFilters( m_libEntry->GetFPFilters() );
+    wxArrayString fpFilters = m_libEntry->GetFPFilters();
+    wxString      fpFiltersSource;
+
+    if( m_libEntry->GetRawFPFilters().IsEmpty() )
+    {
+        m_inheritedFpFilters = fpFilters;
+
+        auto hasOwnFilters = []( const LIB_SYMBOL& aSymbol )
+        {
+            return !aSymbol.GetRawFPFilters().IsEmpty();
+        };
+
+        std::shared_ptr<LIB_SYMBOL> fpSource = ancestorDefining( m_libEntry, hasOwnFilters );
+
+        if( fpSource )
+            fpFiltersSource = UnescapeString( fpSource->GetName() );
+    }
+
+    m_fpFiltersPanel->SetFilters( fpFilters, fpFiltersSource );
 
     m_cbDuplicatePinsAreJumpers->SetValue( m_libEntry->GetDuplicatePinNumbersAreJumpers() );
 
@@ -437,7 +472,7 @@ bool DIALOG_LIB_SYMBOL_PROPERTIES::TransferDataToWindow()
             // Sort the list of symbols for easier search
             symbolNames.Sort( []( const wxString& a, const wxString& b ) -> int
                               {
-                                  return StrNumCmp( a, b, true );
+                                  return StrNumCmp( a, b, CMP_T::IGNORE_CASE );
                               } );
 
             // Don't allow a symbol to be derived from itself
@@ -575,6 +610,11 @@ bool DIALOG_LIB_SYMBOL_PROPERTIES::Validate()
         if( subRef.IsEmpty() )
             subRef = LIB_SYMBOL::LetterSubReference( row + 1, 'A' );
 
+        // For empty names we only check letter reference for collsions, which means the user _could_
+        // end up with a collision if they name a unit with a digit, and then use the symbol in a
+        // schematic which uses .digit, -digit or _digit notation for units.  We'll leave that to ERC
+        // to catch.
+
         if( !seenSubRefs.insert( subRef.Upper() ).second )
         {
             m_delayedErrorMessage = wxString::Format( _( "The unit name '%s' is already in use." ), subRef );
@@ -646,12 +686,25 @@ bool DIALOG_LIB_SYMBOL_PROPERTIES::TransferDataFromWindow()
         return false;
     }
 
-    wxString   newName = EscapeString( m_SymbolNameCtrl->GetValue(), CTX_LIBID );
+    // A released symbol is refused before anything is applied, so nothing needs putting back
+    if( m_libEntry == m_Parent->GetCurSymbol() && m_Parent->IsContentReadOnly() )
+    {
+        m_editRefused = true;
+        return true;
+    }
+
+    wxString   newName = m_SymbolNameCtrl->GetValue();
     wxString   oldName = m_libEntry->GetName();
 
     if( newName.IsEmpty() )
     {
         wxMessageBox( _( "Symbol must have a name." ) );
+        return false;
+    }
+    else if( LIB_ID::FixIllegalLibItemChars( newName ) != UTF8( newName ) )
+    {
+        wxMessageBox( wxString::Format( _( "Symbol name may not contain '%s'." ),
+                                        GetLibFilenameForbiddenCharsForDisplay() ) );
         return false;
     }
 
@@ -664,7 +717,7 @@ bool DIALOG_LIB_SYMBOL_PROPERTIES::TransferDataFromWindow()
         if( !libName.empty() && m_Parent->GetLibManager().SymbolNameInUse( newName, libName ) )
         {
             DisplayErrorMessage( this, wxString::Format( _( "Symbol name '%s' already in use in library '%s'." ),
-                                                         UnescapeString( newName ),
+                                                         newName,
                                                          libName ) );
             return false;
         }
@@ -793,9 +846,6 @@ bool DIALOG_LIB_SYMBOL_PROPERTIES::TransferDataFromWindow()
             m_libEntry->SetLocalPower();
         else
             m_libEntry->SetGlobalPower();
-
-        // Power symbols must have value matching name for now
-        m_libEntry->GetValueField().SetText( newName );
     }
     else
     {
@@ -822,7 +872,9 @@ bool DIALOG_LIB_SYMBOL_PROPERTIES::TransferDataFromWindow()
         m_libEntry->SetPinNameOffset( 0 );   // pin text outside the body (name is on the pin)
     }
 
-    m_libEntry->SetFPFilters( m_fpFiltersPanel->GetFilters() );
+    wxArrayString fpFilters = m_fpFiltersPanel->GetFilters();
+
+    m_libEntry->SetFPFilters( fpFilters == m_inheritedFpFilters ? wxArrayString() : fpFilters );
 
     m_libEntry->SetDuplicatePinNumbersAreJumpers( m_cbDuplicatePinsAreJumpers->GetValue() );
 
@@ -960,31 +1012,7 @@ void DIALOG_LIB_SYMBOL_PROPERTIES::OnGridCellChanged( wxGridEvent& event )
 
 void DIALOG_LIB_SYMBOL_PROPERTIES::OnSymbolNameText( wxCommandEvent& event )
 {
-    if( m_OptionPower->IsChecked() )
-        m_grid->SetCellValue( m_fields->GetFieldRow( FIELD_T::VALUE ), FDC_VALUE, m_SymbolNameCtrl->GetValue() );
-
     OnModify();
-}
-
-
-void DIALOG_LIB_SYMBOL_PROPERTIES::OnSymbolNameKillFocus( wxFocusEvent& event )
-{
-    if( !m_delayedFocusCtrl )
-    {
-        // If the validation fails and we throw up a dialog then GTK will give us another
-        // KillFocus event and we end up in infinite recursion.  So we use m_delayedFocusCtrl
-        // as a re-entrancy block and then clear it again if validation passes.
-        m_delayedFocusCtrl = m_SymbolNameCtrl;
-        m_delayedFocusPage = 0;
-
-        if( m_SymbolNameCtrl->GetValidator()->Validate( m_SymbolNameCtrl ) )
-        {
-            m_delayedFocusCtrl = nullptr;
-            m_delayedFocusPage = -1;
-        }
-    }
-
-    event.Skip();
 }
 
 
@@ -1226,19 +1254,6 @@ void DIALOG_LIB_SYMBOL_PROPERTIES::OnUpdateUI( wxUpdateUIEvent& event )
 {
     m_OptionPartsInterchangeable->Enable( !m_libEntry->IsDerived() && m_unitSpinCtrl->GetValue() > 1 );
     m_pinNameOffset.Enable( m_PinsNameInsideButt->GetValue() );
-
-    if( m_grid->IsCellEditControlShown() )
-    {
-        int row = m_grid->GetGridCursorRow();
-        int col = m_grid->GetGridCursorCol();
-
-        if( row == m_fields->GetFieldRow( FIELD_T::VALUE ) && col == FDC_VALUE && m_OptionPower->IsChecked() )
-        {
-            wxGridCellEditor* editor = m_grid->GetCellEditor( row, col );
-            m_SymbolNameCtrl->ChangeValue( editor->GetValue() );
-            editor->DecRef();
-        }
-    }
 
     // Handle shown columns changes
     std::bitset<64> shownColumns = m_grid->GetShownColumns();

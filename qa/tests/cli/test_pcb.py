@@ -19,6 +19,7 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
+import csv
 import utils
 from pathlib import Path
 import pytest
@@ -47,6 +48,20 @@ def test_pcb_drc_rejects_unavailable_second_item(kitest: KiTestFixture, tmp_path
     assert exitcode == 3
     assert "Item 'B' is not available" in stdout + stderr
     assert not report.exists()
+
+
+def test_pcb_drc_refills_tied_legacy_zones(kitest: KiTestFixture, tmp_path: Path):
+    # Legacy (tstamp 0) zones share a UUID, so equal-priority zones tie both ways
+    source = kitest.get_data_file_path("cli/tied_legacy_zones/bb-tb6612fng.kicad_pcb")
+    board = tmp_path / source.name
+    board.write_bytes(source.read_bytes())
+    report = tmp_path / "drc.json"
+
+    _, _, exitcode = utils.run_and_capture([
+        utils.kicad_cli(), "pcb", "drc", "--refill-zones", "--format", "json", "-o", str(report), str(board)
+    ], timeout=60)
+
+    assert exitcode == 0
 
 
 def get_generated_path(kitest: KiTestFixture,
@@ -300,3 +315,105 @@ def test_pcb_export_drill( kitest: KiTestFixture,
 
     compare_filepath = kitest.get_data_file_path( "cli/basic_test/{}".format( golden_name ) )
     assert utils.textdiff_files( compare_filepath, output_drill_path, skip_line_count )
+
+
+def test_pcb_export_bom_test_points(kitest: KiTestFixture, tmp_path: Path):
+    """Export test pad locations for a fixture, including bare pads excluded per KLC F8.1."""
+    def export(board: str, *options: str):
+        out = tmp_path / "testpoints.csv"
+        out.unlink(missing_ok=True)
+        stdout, stderr, exitcode = utils.run_and_capture([
+            utils.kicad_cli(), "pcb", "export", "bom",
+            "--filter", "TP*", "--filter-scope", "reference", *options,
+            "--fields", "Reference,${NET_NAME(1)},${PROPERTY.Position_X},${PROPERTY.Position_Y},${PROPERTY.Layer}",
+            "--labels", "Reference,Net,X,Y,Layer",
+            "-o", str(out), str(kitest.get_data_file_path(board))
+        ])
+        assert exitcode == 0, stdout + stderr
+
+        with out.open(encoding="utf-8", newline="") as output:
+            return list(csv.reader(output))
+
+    board = "pcbnew/issue24951/issue24951.kicad_pcb"
+    header = ["Reference", "Net", "X", "Y", "Layer"]
+    points = [
+        ["TP1", "Net-(U4-U0TXD{slash}PROG{slash}GPIO43)", "93.66 mm", "87.56 mm", "F.Cu"],
+        ["TP2", "Net-(U4-U0RXD{slash}PROG{slash}GPIO44)", "93.16 mm", "84.65 mm", "F.Cu"],
+        ["TP3", "BTN3", "80.26 mm", "88.42 mm", "F.Cu"],
+        ["TP4", "+3V3", "93.92 mm", "105.82 mm", "F.Cu"],
+        ["TP5", "GND", "93.92 mm", "108.36 mm", "F.Cu"],
+        ["TP6", "SCL", "82.99 mm", "93.58 mm", "F.Cu"],
+        ["TP7", "SDA", "82.09 mm", "91.79 mm", "F.Cu"],
+    ]
+
+    assert export(board, "--exclude-dnp") == [header] + [p for p in points if p[0] not in ("TP4", "TP5")]
+    assert export(board, "--exclude-dnp", "--include-excluded-from-bom") == [header] + points
+
+    # Both pads on this board are DNP, and TP4 is also excluded from the BOM.
+    board = "pcbnew/issue26111.kicad_pcb"
+    assert export(board, "--include-excluded-from-bom") == [
+        header,
+        ["TP2", "/Debugger/SWD_TRG.~{RESET}", "165.36 mm", "102.48 mm", "B.Cu"],
+        ["TP4", "GND", "165.51 mm", "107.48 mm", "B.Cu"],
+    ]
+    assert export(board, "--exclude-dnp", "--include-excluded-from-bom") == [header]
+
+
+def test_pcb_export_pos_exclude_bom(kitest: KiTestFixture, tmp_path: Path):
+    source = kitest.get_data_file_path("pcbnew/issue5830.kicad_pcb")
+    board = tmp_path / source.name
+
+    # Flag D2 as excluded from BOM, the stock board has no such footprint
+    text = source.read_text(encoding="utf-8")
+    d2 = text.index('(property "Reference" "D2"')
+    attr = text.index("(attr smd)", d2)
+    board.write_text(text[:attr] + "(attr smd exclude_from_bom)" + text[attr + len("(attr smd)"):], encoding="utf-8")
+
+    def export(*options: str) -> str:
+        out = tmp_path / "pos.pos"
+        out.unlink(missing_ok=True)
+        stdout, stderr, exitcode = utils.run_and_capture(
+            [utils.kicad_cli(), "pcb", "export", "pos", *options, "-o", str(out), str(board)])
+        assert exitcode == 0, stdout + stderr
+        return out.read_text(encoding="utf-8")
+
+    plain = export()
+    assert re.search(r"^D1 ", plain, re.M) and re.search(r"^D2 ", plain, re.M)
+
+    excluded = export("--exclude-bom")
+    assert re.search(r"^D1 ", excluded, re.M) and not re.search(r"^D2 ", excluded, re.M)
+
+
+@pytest.mark.parametrize("mode", [[], ["--use-contours"]])
+def test_pcb_export_dxf_exclude_value(kitest: KiTestFixture, tmp_path: Path, mode: List[str]):
+    board = kitest.get_data_file_path("pcbnew/issue5830.kicad_pcb")
+
+    def export(name: str, *options: str) -> int:
+        out = tmp_path / name
+        stdout, stderr, exitcode = utils.run_and_capture(
+            [utils.kicad_cli(), "pcb", "export", "dxf", "--layers", "F.Fab", *mode, *options, "-o", str(out),
+             str(board)])
+        assert exitcode == 0, stdout + stderr
+        return (out / "issue5830-F_Fab.dxf").stat().st_size
+
+    # Value and reference text are plotted on F.Fab, so each exclusion shrinks the file
+    both = export("both")
+    no_value = export("no_value", "--exclude-value")
+    neither = export("neither", "--exclude-value", "--exclude-refdes")
+
+    assert both > no_value > neither
+
+
+def test_pcb_export_dxf_contours_hide_dnp(kitest: KiTestFixture, tmp_path: Path):
+    board = kitest.get_data_file_path("pcbnew/issue22475/issue22475.kicad_pcb")
+
+    def export(name: str, *options: str) -> int:
+        out = tmp_path / name
+        stdout, stderr, exitcode = utils.run_and_capture(
+            [utils.kicad_cli(), "pcb", "export", "dxf", "--layers", "F.Fab", "--use-contours", *options, "-o",
+             str(out), str(board)])
+        assert exitcode == 0, stdout + stderr
+        return (out / "issue22475-F_Fab.dxf").stat().st_size
+
+    # DNP footprints carry text on F.Fab, so hiding them shrinks the file
+    assert export("shown") > export("hidden", "--hide-DNP-footprints-on-fab-layers")

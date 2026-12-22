@@ -68,6 +68,15 @@ wxString SCH_DIFFER::itemTypeName( const SCH_ITEM* aItem )
 }
 
 
+wxString SCH_DIFFER::itemTypeLabel( const SCH_ITEM* aItem )
+{
+    if( !aItem )
+        return wxEmptyString;
+
+    return aItem->GetFriendlyName();
+}
+
+
 std::optional<wxString> SCH_DIFFER::itemRefdes( const SCH_ITEM*       aItem,
                                                 const SCH_SHEET_PATH* aPath )
 {
@@ -223,31 +232,38 @@ DOCUMENT_DIFF SCH_DIFFER::Diff()
         return d;
     };
 
+    PROGRESS_SPAN describing( m_options, 0.2, 0.45, beforeWalk.size() + afterWalk.size() );
+
     for( const WalkedItem& w : beforeWalk )
     {
+        describing.Step();
         beforeDesc.push_back( makeDescriptor( w, m_before ) );
         beforeMap[w.id] = &w;
     }
 
     for( const WalkedItem& w : afterWalk )
     {
+        describing.Step();
         afterDesc.push_back( makeDescriptor( w, m_after ) );
         afterMap[w.id] = &w;
     }
 
     IDENTITY_RECONCILER reconciler( m_options.identity );
-    RECONCILIATION      recon = reconciler.Reconcile( beforeDesc, afterDesc );
+    RECONCILIATION      recon = reconciler.Reconcile( beforeDesc, afterDesc, describing.Ticker() );
 
     if( m_options.progress )
         m_options.progress( 0.5 );
+
+    PROGRESS_SPAN comparing( m_options, 0.5, 1.0, recon.aToB.size() + recon.aOnly.size() + recon.bOnly.size() );
 
     // Duplicate KIID_PATH entries inside either schematic.
     for( const KIID_PATH& dup : recon.duplicatesA )
     {
         ITEM_CHANGE c;
-        c.id       = dup;
-        c.typeName = wxS( "SCH_ITEM" );
-        c.kind     = CHANGE_KIND::DUPLICATE_UUID;
+        c.id        = dup;
+        c.typeName  = wxS( "SCH_ITEM" );
+        c.typeLabel = _( "Item" );
+        c.kind      = CHANGE_KIND::DUPLICATE_UUID;
         result.changes.push_back( std::move( c ) );
     }
 
@@ -262,15 +278,18 @@ DOCUMENT_DIFF SCH_DIFFER::Diff()
         }
 
         ITEM_CHANGE c;
-        c.id       = dup;
-        c.typeName = wxS( "SCH_ITEM" );
-        c.kind     = CHANGE_KIND::DUPLICATE_UUID;
+        c.id        = dup;
+        c.typeName  = wxS( "SCH_ITEM" );
+        c.typeLabel = _( "Item" );
+        c.kind      = CHANGE_KIND::DUPLICATE_UUID;
         result.changes.push_back( std::move( c ) );
     }
 
     // Matched pairs: emit MODIFIED records when any delta surfaces.
     for( const auto& [idA, idB] : recon.aToB )
     {
+        comparing.Step();
+
         auto itA = beforeMap.find( idA );
         auto itB = afterMap.find( idB );
         const WalkedItem* a = itA == beforeMap.end() ? nullptr : itA->second;
@@ -293,6 +312,7 @@ DOCUMENT_DIFF SCH_DIFFER::Diff()
         ITEM_CHANGE c;
         c.id         = idA;
         c.typeName   = itemTypeName( a->item );
+        c.typeLabel  = itemTypeLabel( a->item );
         c.kind       = CHANGE_KIND::MODIFIED;
         c.bbox       = bboxOnSheet( m_after, b->item, b->sheetPath );
         c.refdes     = itemRefdes( b->item, b->sheetPath );
@@ -302,6 +322,8 @@ DOCUMENT_DIFF SCH_DIFFER::Diff()
 
     for( const KIID_PATH& idA : recon.aOnly )
     {
+        comparing.Step();
+
         auto it = beforeMap.find( idA );
 
         if( it == beforeMap.end() || !it->second )
@@ -309,11 +331,12 @@ DOCUMENT_DIFF SCH_DIFFER::Diff()
 
         const WalkedItem* a = it->second;
         ITEM_CHANGE c;
-        c.id       = idA;
-        c.typeName = itemTypeName( a->item );
-        c.kind     = CHANGE_KIND::REMOVED;
-        c.bbox     = bboxOnSheet( m_before, a->item, a->sheetPath );
-        c.refdes   = itemRefdes( a->item, a->sheetPath );
+        c.id        = idA;
+        c.typeName  = itemTypeName( a->item );
+        c.typeLabel = itemTypeLabel( a->item );
+        c.kind      = CHANGE_KIND::REMOVED;
+        c.bbox      = bboxOnSheet( m_before, a->item, a->sheetPath );
+        c.refdes    = itemRefdes( a->item, a->sheetPath );
 
         {
             SHEET_SCOPE scope( m_before, a->sheetPath );
@@ -325,6 +348,8 @@ DOCUMENT_DIFF SCH_DIFFER::Diff()
 
     for( const KIID_PATH& idB : recon.bOnly )
     {
+        comparing.Step();
+
         auto it = afterMap.find( idB );
 
         if( it == afterMap.end() || !it->second )
@@ -333,11 +358,12 @@ DOCUMENT_DIFF SCH_DIFFER::Diff()
         const WalkedItem* b = it->second;
 
         ITEM_CHANGE c;
-        c.id       = idB;
-        c.typeName = itemTypeName( b->item );
-        c.kind     = CHANGE_KIND::ADDED;
-        c.bbox     = bboxOnSheet( m_after, b->item, b->sheetPath );
-        c.refdes   = itemRefdes( b->item, b->sheetPath );
+        c.id        = idB;
+        c.typeName  = itemTypeName( b->item );
+        c.typeLabel = itemTypeLabel( b->item );
+        c.kind      = CHANGE_KIND::ADDED;
+        c.bbox      = bboxOnSheet( m_after, b->item, b->sheetPath );
+        c.refdes    = itemRefdes( b->item, b->sheetPath );
 
         {
             SHEET_SCOPE scope( m_after, b->sheetPath );
@@ -356,8 +382,11 @@ DOCUMENT_DIFF SCH_DIFFER::Diff()
     const SCH_SCREEN* afterRoot  = m_after  ? m_after->RootScreen()  : nullptr;
 
     if( beforeRoot && afterRoot )
+    {
         AppendPaperDeltas( docDeltas, beforeRoot->GetPageSettings(),
                            afterRoot->GetPageSettings() );
+        AppendTitleBlockDeltas( docDeltas, beforeRoot->GetTitleBlock(), afterRoot->GetTitleBlock() );
+    }
 
     // ERC severity overrides live in the project file. Diff only fires when
     // sibling .kicad_pro files were loaded — for plain .kicad_sch temp blobs
@@ -414,6 +443,7 @@ DOCUMENT_DIFF SCH_DIFFER::Diff()
         ITEM_CHANGE c;
         c.id         = KIID_PATH();
         c.typeName   = wxS( "SCHEMATIC" );
+        c.typeLabel  = _( "Schematic" );
         c.kind       = CHANGE_KIND::MODIFIED;
         c.bbox       = BOX2I();
         c.properties = std::move( docDeltas );
@@ -483,6 +513,7 @@ DOCUMENT_DIFF SCH_DIFFER::Diff()
         std::vector<PROPERTY_DELTA> sheetDeltas;
         AppendPaperDeltas( sheetDeltas, beforePaper,
                            afterIt->second->GetPageSettings() );
+        AppendTitleBlockDeltas( sheetDeltas, beforeScreen->GetTitleBlock(), afterIt->second->GetTitleBlock() );
 
         if( !sheetDeltas.empty() )
         {
@@ -493,6 +524,7 @@ DOCUMENT_DIFF SCH_DIFFER::Diff()
             // applier checks the last KIID to route to the screen branch.
             c.id.push_back( SchScreenSentinelKiid() );
             c.typeName   = wxS( "SCH_SCREEN" );
+            c.typeLabel  = _( "Page Settings" );
             c.kind       = CHANGE_KIND::MODIFIED;
             c.bbox       = BOX2I();
             c.properties = std::move( sheetDeltas );

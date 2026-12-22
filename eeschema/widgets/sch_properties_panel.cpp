@@ -42,12 +42,14 @@
 #include <sch_line.h>
 #include <sch_junction.h>
 #include <sch_field.h>
+#include <validators.h>
 #include <pin_map.h>
 #include <template_fieldnames.h>
 #include <settings/color_settings.h>
 #include <string_utils.h>
 #include <tool/tool_manager.h>
 #include <tools/sch_actions.h>
+#include <tools/sch_mdw_part_tool.h>
 #include <tools/sch_selection_tool.h>
 #include <wildcards_and_files_ext.h>
 #include <wx_filename.h>
@@ -209,6 +211,7 @@ SCH_PROPERTIES_PANEL::SCH_PROPERTIES_PANEL( wxWindow* aParent, SCH_BASE_FRAME* a
     Bind( wxEVT_MENU, &SCH_PROPERTIES_PANEL::onContextMenu, this, ID_CTX_ADD_CUSTOM_PROPERTY );
     Bind( wxEVT_MENU, &SCH_PROPERTIES_PANEL::onContextMenu, this, ID_CTX_REMOVE_FIELD );
     Bind( wxEVT_MENU, &SCH_PROPERTIES_PANEL::onContextMenu, this, ID_CTX_REMOVE_CUSTOM_PROPERTY );
+    Bind( wxEVT_MENU, &SCH_PROPERTIES_PANEL::onContextMenu, this, ID_CTX_ASSIGN_PART );
 }
 
 
@@ -402,26 +405,52 @@ void SCH_PROPERTIES_PANEL::valueChanging( wxPropertyGridEvent& aEvent )
     if( m_SuppressGridChangeEvents )
         return;
 
-    EDA_ITEM* frontItem = getFrontItem();
-
-    if( !frontItem )
+    if( !getFrontItem() || !getPropertyFromEvent( aEvent ) )
         return;
 
-    if( PROPERTY_BASE* property = getPropertyFromEvent( aEvent ) )
-    {
-        wxVariant newValue = aEvent.GetPropertyValue();
+    SELECTION        fallbackSelection;
+    const SELECTION& selection = getSelection( fallbackSelection );
+    wxVariant        newValue = aEvent.GetPropertyValue();
 
-        if( VALIDATOR_RESULT validationFailure = property->Validate( newValue.GetAny(), frontItem ) )
+    // valueChanged() writes every selected item, so a mixed selection must be valid for each of them
+    for( EDA_ITEM* item : selection )
+    {
+        PROPERTY_BASE* property = m_propMgr.GetProperty( item, aEvent.GetPropertyName() );
+
+        if( !property )
+            continue;
+
+        wxString errorMsg;
+
+        if( VALIDATOR_RESULT validationFailure = property->Validate( newValue.GetAny(), item ) )
         {
-            wxString errorMsg = wxString::Format( wxS( "%s: %s" ), wxGetTranslation( property->Name() ),
-                                                  validationFailure->get()->Format( m_frame ) );
-            m_frame->ShowInfoBarError( errorMsg );
-            aEvent.Veto();
-            return;
+            errorMsg = wxString::Format( wxS( "%s: %s" ), wxGetTranslation( property->Name() ),
+                                         validationFailure->get()->Format( m_frame ) );
+        }
+        else if( SCH_FIELD* field = dynamic_cast<SCH_FIELD*>( item );
+                 field && field->GetId() == FIELD_T::SHEET_REF_SUFFIX && property->Name() == wxS( "Text" ) )
+        {
+            // The suffix field's own Text property is generic and carries no field rules
+            errorMsg = GetFieldValidationErrorMessage( FIELD_T::SHEET_REF_SUFFIX, newValue.GetString() );
+        }
+        else if( SCH_SYMBOL* symbol = field ? dynamic_cast<SCH_SYMBOL*>( field->GetParentSymbol() ) : nullptr;
+                 symbol && symbol->Schematic() && field->GetId() == FIELD_T::REFERENCE
+                 && property->Name() == wxS( "Text" ) )
+        {
+            wxString base;
+            errorMsg = symbol->BaseRefFromUser( symbol->Schematic()->CurrentSheet(), newValue.GetString(), base );
         }
 
-        aEvent.Skip();
+        if( !errorMsg.IsEmpty() )
+        {
+            m_frame->ShowInfoBarError( errorMsg );
+            aEvent.Veto();
+            m_ValueChangeVetoed = true;
+            return;
+        }
     }
+
+    aEvent.Skip();
 }
 
 
@@ -616,6 +645,30 @@ void SCH_PROPERTIES_PANEL::onKeyRenamed( const wxString& aOldName, const wxStrin
     SELECTION fallbackSelection;
     const SELECTION& selection = getSelection( fallbackSelection );
 
+    // Renaming to the suffix name retypes the field, so its existing text must already be a valid suffix
+    if( aNewName == GetDefaultFieldName( FIELD_T::SHEET_REF_SUFFIX, UNTRANSLATED ) )
+    {
+        for( EDA_ITEM* edaItem : selection )
+        {
+            if( edaItem->Type() != SCH_SHEET_T )
+                continue;
+
+            const SCH_FIELD* field = std::as_const( *static_cast<SCH_SHEET*>( edaItem ) ).GetField( aOldName );
+
+            if( !field )
+                continue;
+
+            wxString msg = GetFieldValidationErrorMessage( FIELD_T::SHEET_REF_SUFFIX, field->GetText() );
+
+            if( !msg.IsEmpty() )
+            {
+                m_frame->ShowInfoBarError( msg );
+                UpdateData();
+                return;
+            }
+        }
+    }
+
     SCH_COMMIT  changes( m_frame );
     SCH_SCREEN* screen = m_frame->GetScreen();
     PROPERTY_COMMIT_HANDLER handler( &changes );
@@ -672,6 +725,17 @@ void SCH_PROPERTIES_PANEL::onKeyRenamed( const wxString& aOldName, const wxStrin
 
 bool SCH_PROPERTIES_PANEL::buildContextMenu( wxMenu& aMenu, wxPGProperty* aPGProp )
 {
+    SELECTION          fallbackSelection;
+    const SELECTION&   selection = getSelection( fallbackSelection );
+    SCH_MDW_PART_TOOL* partTool = m_frame->GetToolManager()->GetTool<SCH_MDW_PART_TOOL>();
+
+    if( partTool && m_frame->IsType( FRAME_SCH ) && selection.Size() == 1
+        && selection.Front()->Type() == SCH_SYMBOL_T
+        && partTool->CanAssignPart( *static_cast<const SCH_SYMBOL*>( selection.Front() ) ) )
+    {
+        aMenu.Append( ID_CTX_ASSIGN_PART, _( "Assign Part..." ) );
+    }
+
     if( aPGProp->IsCategory() )
     {
         if( aPGProp->GetLabel() == wxGetTranslation( _HKI( "Fields" ) ) )
@@ -712,6 +776,7 @@ void SCH_PROPERTIES_PANEL::onContextMenu( wxCommandEvent& aEvent )
     case ID_CTX_ADD_CUSTOM_PROPERTY:   addBlankCustomProperty();                 break;
     case ID_CTX_REMOVE_FIELD:          removeField( m_contextMenuPropertyName ); break;
     case ID_CTX_REMOVE_CUSTOM_PROPERTY: removeCustomProperty( m_contextMenuPropertyName ); break;
+    case ID_CTX_ASSIGN_PART:           m_frame->GetToolManager()->RunAction( SCH_ACTIONS::mdwAssignPart ); break;
     default:                                                                     break;
     }
 }
@@ -759,19 +824,17 @@ void SCH_PROPERTIES_PANEL::addBlankField()
 
         if( item->Type() == SCH_SYMBOL_T )
         {
-            SCH_SYMBOL* symbol   = static_cast<SCH_SYMBOL*>( item );
-            SCH_FIELD*  newField = symbol->AddField( SCH_FIELD( symbol, FIELD_T::USER, name ) );
+            SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
 
-            newField->SetVisible( false );
             changes.Modify( symbol, screen, RECURSE_MODE::NO_RECURSE );
+            symbol->AddField( SCH_FIELD( symbol, FIELD_T::USER, name ) )->SetVisible( false );
         }
         else if( item->Type() == SCH_SHEET_T )
         {
-            SCH_SHEET* sheet    = static_cast<SCH_SHEET*>( item );
-            SCH_FIELD* newField = sheet->AddField( SCH_FIELD( sheet, FIELD_T::SHEET_USER, name ) );
+            SCH_SHEET* sheet = static_cast<SCH_SHEET*>( item );
 
-            newField->SetVisible( false );
             changes.Modify( sheet, screen, RECURSE_MODE::NO_RECURSE );
+            sheet->AddField( SCH_FIELD( sheet, FIELD_T::SHEET_USER, name ) )->SetVisible( false );
         }
     }
 

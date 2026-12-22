@@ -20,10 +20,8 @@
  */
 
 #include <eda_base_frame.h>
-#include <kiplatform/app.h>
 #include <project.h>
 #include <common.h>
-#include <confirm.h>
 #include <env_vars.h>
 #include <advanced_config.h>
 #include <reporter.h>
@@ -32,10 +30,10 @@
 #include <text_eval/text_eval_environment.h>
 #include <text_eval/text_eval_wrapper.h>
 #include <text_var_dependency.h>
+#include <algorithm>
 #include <mutex>
 #include <wx/config.h>
 #include <wx/log.h>
-#include <wx/msgdlg.h>
 #include <wx/stdpaths.h>
 #include <wx/url.h>
 #include <wx/utils.h>
@@ -62,7 +60,7 @@ wxString ExpandTextVars( const wxString& aSource, const PROJECT* aProject, RESOL
     std::function<bool( wxString* )> projectResolver =
             [&]( wxString* token ) -> bool
             {
-                return aProject->TextVarResolver( token );
+                return aProject && aProject->TextVarResolver( token );
             };
 
     return ExpandTextVars( aSource, &projectResolver, aContext );
@@ -164,7 +162,7 @@ wxString ExpandTextVars( const wxString& aSource, const std::function<bool( wxSt
         // Handle escaped variable references: \${...} or \@{...}
         // Replace with escape markers that won't be expanded by multi-pass loops
         // The markers will be converted back to ${...} or @{...} only at the final display stage
-        if( aSource[i] == '\\' && i + 1 < sourceLen )
+        if( aSource[i] == '\\' && i + 1 < sourceLen && aContext != FOR_URI )
         {
             if( ( aSource[i + 1] == '$' || aSource[i + 1] == '@' ) && i + 2 < sourceLen && aSource[i + 2] == '{' )
             {
@@ -245,6 +243,18 @@ wxString ExpandTextVars( const wxString& aSource, const std::function<bool( wxSt
 
                     i--; // Adjust for outer loop increment
                     continue;
+                }
+
+                if( isMathExpr )
+                {
+                    const size_t literalLen = ExpressionStringLiteralLength( aSource, i );
+
+                    if( literalLen > 0 )
+                    {
+                        token.append( aSource.Mid( i, literalLen ) );
+                        i += literalLen - 1;
+                        continue;
+                    }
                 }
 
                 if( aSource[i] == '{' )
@@ -493,8 +503,9 @@ wxString GetGeneratedFieldDisplayName( const wxString& aSource )
 
 bool IsGeneratedField( const wxString& aFieldName )
 {
+    // A variable can take a pin or pad number, e.g. ${NET_NAME(1)} or ${PIN_NAME(A1)}.
     // Per-thread regex.  Callers include parallel ERC/connection-graph workers.
-    thread_local wxRegEx expr( wxS( "^(\\$\\{[\\w.]*\\}|@\\{.*\\})$" ) );
+    thread_local wxRegEx expr( wxS( R"(^(\$\{[\w.]+(\([^(){}]+\))?\}|@\{.*\})$)" ) );
     return expr.Matches( aFieldName );
 }
 
@@ -517,19 +528,18 @@ wxString DescribeRef( const wxString& aRef )
 //
 // Stolen from wxExpandEnvVars and then heavily optimized
 //
-wxString KIwxExpandEnvVars( const wxString& str, const PROJECT* aProject, std::set<wxString>* aSet = nullptr )
+wxString KIwxExpandEnvVars( const wxString& str, const PROJECT* aProject, bool aAllowEscapes,
+                            std::vector<std::set<wxString>>& aLineages, std::vector<size_t>& aCharLineage,
+                            bool& aExpanded )
 {
-    // If the same string is inserted twice, we have a loop
-    if( aSet )
-    {
-        if( auto [_, result] = aSet->insert( str ); !result )
-            return str;
-    }
-
     size_t strlen = str.length();
 
     wxString strResult;
     strResult.Alloc( strlen ); // best guess (improves performance)
+
+    std::vector<size_t> resultLineage;
+    resultLineage.reserve( strlen );
+    aExpanded = false;
 
     auto readEnvironment = []( const wxString& aName, wxString* aValue ) -> bool
     {
@@ -553,7 +563,7 @@ wxString KIwxExpandEnvVars( const wxString& str, const PROJECT* aProject, std::s
                         if( !readEnvironment( var, &value ) )
                             continue;
 
-                        aResult += value;
+                        aResult = value;
                         return true;
                     }
                 }
@@ -561,9 +571,63 @@ wxString KIwxExpandEnvVars( const wxString& str, const PROJECT* aProject, std::s
                 return false;
             };
 
+    auto lookupVar =
+            [&]( const wxString& aName, wxString& aValue ) -> bool
+            {
+                aValue = aName;
+
+                if( aProject && aProject->TextVarResolver( &aValue ) )
+                    return true;
+
+                // NB: use wxGetEnv instead of wxGetenv as otherwise variables
+                //     set through wxSetEnv may not be read correctly!
+                if( readEnvironment( aName, &aValue ) )
+                    return true;
+
+                // Replace unmatched older variables with current locations
+                // If the user has the older location defined, that will be matched
+                // first above.  But if they do not, this will ensure that their board still
+                // displays correctly
+                if( aName.Contains( "KISYS3DMOD" ) || ENV_VAR::IsVersionedEnvVar( aName, "3DMODEL_DIR" ) )
+                    return getVersionedEnvVar( "KICAD*_3DMODEL_DIR", aValue );
+
+                if( aName == "KICAD_SYMBOL_DIR" || ENV_VAR::IsVersionedEnvVar( aName, "SYMBOL_DIR" ) )
+                    return getVersionedEnvVar( "KICAD*_SYMBOL_DIR", aValue );
+
+                if( ENV_VAR::IsVersionedEnvVar( aName, "FOOTPRINT_DIR" ) )
+                    return getVersionedEnvVar( "KICAD*_FOOTPRINT_DIR", aValue );
+
+                if( ENV_VAR::IsVersionedEnvVar( aName, "3RD_PARTY" ) )
+                    return getVersionedEnvVar( "KICAD*_3RD_PARTY", aValue );
+
+                return false;
+            };
+
+    auto spanLineage =
+            [&]( size_t aFirst, size_t aEnd ) -> size_t
+            {
+                const size_t first = aCharLineage[aFirst];
+
+                if( std::all_of( aCharLineage.begin() + aFirst, aCharLineage.begin() + aEnd,
+                                 [&]( size_t aLineage ) { return aLineage == first; } ) )
+                {
+                    return first;
+                }
+
+                std::set<wxString> names;
+
+                for( size_t i = aFirst; i < aEnd; ++i )
+                    names.insert( aLineages[aCharLineage[i]].begin(), aLineages[aCharLineage[i]].end() );
+
+                aLineages.push_back( std::move( names ) );
+                return aLineages.size() - 1;
+            };
+
     for( size_t n = 0; n < strlen; n++ )
     {
         wxUniChar str_n = str[n];
+        size_t    lineage = aCharLineage[n];
+        size_t    tokenStart = n;
 
         switch( str_n.GetValue() )
         {
@@ -608,7 +672,10 @@ wxString KIwxExpandEnvVars( const wxString& str, const PROJECT* aProject, std::s
             size_t m = n + 1;
 
             if( m >= strlen )
+            {
+                strResult << str.Mid( tokenStart );
                 break;
+            }
 
             wxUniChar str_m = str[m];
 
@@ -625,57 +692,36 @@ wxString KIwxExpandEnvVars( const wxString& str, const PROJECT* aProject, std::s
 
             wxString strVarName( str.c_str() + n + 1, m - n - 1 );
 
+            // Only a consumed closing bracket belongs to the token, not the terminator after a bare name
+            bool closed = m < strlen && bracket != Bracket_None && str_m == (wxChar) bracket;
+
+            lineage = spanLineage( tokenStart, m + closed );
+
             if( controlChar == '$' && bracket == Bracket_Curly && (   strVarName == wxT( "DRC_WARNING" )
                                                                    || strVarName == wxT( "DRC_ERROR" )
                                                                    || strVarName == wxT( "ERC_WARNING" )
                                                                    || strVarName == wxT( "ERC_ERROR" ) ) )
             {
                 // These aren't environment variables; pass them through unchanged
-                strResult << controlChar << bracket << strVarName << str_m;
+                strResult << str.Mid( tokenStart, m + 1 - tokenStart );
                 n = m;
                 break;
             }
 
-            // NB: use wxGetEnv instead of wxGetenv as otherwise variables
-            //     set through wxSetEnv may not be read correctly!
-            bool     expanded = false;
-            wxString tmp = strVarName;
+            wxString value;
 
-            if( aProject && aProject->TextVarResolver( &tmp ) )
+            // A name already in the lineage of its own token refers to itself, so it stays literal
+            bool expanded = !aLineages[lineage].count( strVarName ) && lookupVar( strVarName, value );
+
+            if( expanded )
             {
-                strResult += tmp;
-                expanded = true;
-            }
-            else if( readEnvironment( strVarName, &tmp ) )
-            {
-                strResult += tmp;
-                expanded = true;
-            }
-            // Replace unmatched older variables with current locations
-            // If the user has the older location defined, that will be matched
-            // first above.  But if they do not, this will ensure that their board still
-            // displays correctly
-            else if( strVarName.Contains( "KISYS3DMOD" )
-                     || ENV_VAR::IsVersionedEnvVar( strVarName, "3DMODEL_DIR" ) )
-            {
-                if( getVersionedEnvVar( "KICAD*_3DMODEL_DIR", strResult ) )
-                    expanded = true;
-            }
-            else if( strVarName == "KICAD_SYMBOL_DIR"
-                     || ENV_VAR::IsVersionedEnvVar( strVarName, "SYMBOL_DIR" ) )
-            {
-                if( getVersionedEnvVar( "KICAD*_SYMBOL_DIR", strResult ) )
-                    expanded = true;
-            }
-            else if( ENV_VAR::IsVersionedEnvVar( strVarName, "FOOTPRINT_DIR" ) )
-            {
-                if( getVersionedEnvVar( "KICAD*_FOOTPRINT_DIR", strResult ) )
-                    expanded = true;
-            }
-            else if( ENV_VAR::IsVersionedEnvVar( strVarName, "3RD_PARTY" ) )
-            {
-                if( getVersionedEnvVar( "KICAD*_3RD_PARTY", strResult ) )
-                    expanded = true;
+                std::set<wxString> names = aLineages[lineage];
+                names.insert( strVarName );
+                aLineages.push_back( std::move( names ) );
+                lineage = aLineages.size() - 1;
+
+                strResult += value;
+                aExpanded = true;
             }
             else
             {
@@ -687,31 +733,6 @@ wxString KIwxExpandEnvVars( const wxString& str, const PROJECT* aProject, std::s
                         strResult << str[n - 1];
 
                 strResult << str_n << strVarName;
-            }
-
-            // When a versioned-wildcard branch matched but no env var was found, emit
-            // the original ${VARNAME} text so the closing-bracket handler can append the
-            // closing bracket.  Without this, the handler emits only '}', producing a
-            // garbage path like "}/Device.kicad_sym" instead of the full unexpanded var.
-            if( !expanded && bracket != Bracket_None )
-            {
-                auto isVersionedWildcard =
-                        strVarName.Contains( wxT( "KISYS3DMOD" ) )
-                        || strVarName == wxT( "KICAD_SYMBOL_DIR" )
-                        || ENV_VAR::IsVersionedEnvVar( strVarName, wxT( "3DMODEL_DIR" ) )
-                        || ENV_VAR::IsVersionedEnvVar( strVarName, wxT( "SYMBOL_DIR" ) )
-                        || ENV_VAR::IsVersionedEnvVar( strVarName, wxT( "FOOTPRINT_DIR" ) )
-                        || ENV_VAR::IsVersionedEnvVar( strVarName, wxT( "3RD_PARTY" ) );
-
-                if( isVersionedWildcard )
-                {
-#ifdef __WINDOWS__
-                    if( bracket != Bracket_Windows )
-#endif
-                        strResult << str[n - 1];
-
-                    strResult << str_n << strVarName;
-                }
             }
 
             // check the closing bracket
@@ -747,7 +768,7 @@ wxString KIwxExpandEnvVars( const wxString& str, const PROJECT* aProject, std::s
 
         case wxT( '\\' ):
             // backslash can be used to suppress special meaning of % and $
-            if( n < strlen - 1 && ( str[n + 1] == wxT( '%' ) || str[n + 1] == wxT( '$' ) ) )
+            if( aAllowEscapes && n < strlen - 1 && ( str[n + 1] == wxT( '%' ) || str[n + 1] == wxT( '$' ) ) )
             {
                 strResult += str_n;
                 str_n = str[++n];
@@ -760,20 +781,16 @@ wxString KIwxExpandEnvVars( const wxString& str, const PROJECT* aProject, std::s
         default:
             strResult += str_n;
         }
+
+        resultLineage.resize( strResult.length(), lineage );
     }
 
-    std::set<wxString> loop_check;
-    size_t             first_pos = strResult.find_first_of( wxS( "{(%" ) );
-    size_t             last_pos = strResult.find_last_of( wxS( "})%" ) );
-
-    if( first_pos != strResult.npos && last_pos != strResult.npos && first_pos != last_pos )
-        strResult = KIwxExpandEnvVars( strResult, aProject, aSet ? aSet : &loop_check );
-
+    aCharLineage = std::move( resultLineage );
     return strResult;
 }
 
 
-const wxString ExpandEnvVarSubstitutions( const wxString& aString, const PROJECT* aProject )
+const wxString ExpandEnvVarSubstitutions( const wxString& aString, const PROJECT* aProject, bool aAllowEscapes )
 {
     // wxGetenv( wchar_t* ) is not re-entrant on linux.
     // Put a lock on multithreaded use of wxGetenv( wchar_t* ), called from wxEpandEnvVars(),
@@ -781,16 +798,67 @@ const wxString ExpandEnvVarSubstitutions( const wxString& aString, const PROJECT
 
     std::lock_guard<std::mutex> lock( getenv_mutex );
 
+    auto mayHoldReference =
+            []( const wxString& aText ) -> bool
+            {
+                size_t first_pos = aText.find_first_of( wxS( "{(%" ) );
+                size_t last_pos = aText.find_last_of( wxS( "})%" ) );
+
+                return first_pos != aText.npos && last_pos != aText.npos && first_pos != last_pos;
+            };
+
+    // Each character records the names expanded to produce it, so a cycle stops at its first repeat
+    std::vector<std::set<wxString>> lineages( 1 );
+    std::vector<size_t>             charLineage( aString.length(), 0 );
+    wxString                        result = aString;
+    bool                            expanded = false;
+
     // We reserve the right to do this another way, by providing our own member function.
-    return KIwxExpandEnvVars( aString, aProject );
+    do
+    {
+        result = KIwxExpandEnvVars( result, aProject, aAllowEscapes, lineages, charLineage, expanded );
+    } while( expanded && mayHoldReference( result ) );
+
+    return result;
 }
 
 
 const wxString ResolveUriByEnvVars( const wxString& aUri, const PROJECT* aProject )
 {
-    wxString uri = ExpandTextVars( aUri, aProject, INTERNAL );
+    wxString uri = ExpandTextVars( aUri, aProject, FOR_URI );
 
-    return ExpandEnvVarSubstitutions( uri, aProject );
+    return ExpandEnvVarSubstitutions( uri, aProject, false );
+}
+
+
+wxString ExpandPathVariables( const wxString& aPath, const PROJECT* aProject,
+                              const std::function<bool( wxString* )>* aTextResolver )
+{
+    wxString path = NormalizeFilePathForTextVars( aPath );
+
+    if( aTextResolver )
+        path = ExpandTextVars( path, aTextResolver, INTERNAL );
+    else if( aProject )
+        path = ExpandTextVars( path, aProject, INTERNAL );
+
+    path = ExpandEnvVarSubstitutions( path, aProject );
+
+    if( path == wxS( "~" ) || path.StartsWith( wxS( "~/" ) ) || path.StartsWith( wxS( "~\\" ) ) )
+        path = wxGetHomeDir() + path.Mid( 1 );
+
+    return path;
+}
+
+
+wxString ResolveProjectPath( const wxString& aPath, const PROJECT* aProject,
+                             const std::function<bool( wxString* )>* aTextResolver )
+{
+    wxString path = ExpandPathVariables( aPath, aProject, aTextResolver );
+
+    if( path.IsEmpty() || !aProject || aProject->GetProjectFullName().IsEmpty() )
+        return path;
+
+    return aProject->AbsolutePath( path );
 }
 
 
@@ -861,6 +929,12 @@ wxString EnsureFileExtension( const wxString& aFilename, const wxString& aExtens
     }
 
     return newFilename;
+}
+
+
+bool AddedExtensionOverwritesFile( const wxString& aDialogPath, const wxString& aSavePath )
+{
+    return aDialogPath != aSavePath && wxFileExists( aSavePath );
 }
 
 
@@ -995,26 +1069,4 @@ bool matchWild( const char* pat, const char* text, bool dot_special )
             }
         }
     }
-}
-
-
-bool WarnUserIfOperatingSystemUnsupported()
-{
-    if( !KIPLATFORM::APP::IsOperatingSystemUnsupported() )
-        return false;
-
-    // wxLogGui shows queued messages when a modal opens
-    // A second modal inside this dialog makes GTK fail
-    wxLog::FlushActive();
-
-    KICAD_MESSAGE_DIALOG dialog( nullptr,
-                                 _( "This operating system is not supported "
-                                    "by KiCad and its dependencies." ),
-                                 _( "Unsupported Operating System" ), wxOK | wxICON_EXCLAMATION );
-
-    dialog.SetExtendedMessage( _( "Any issues with KiCad on this system cannot "
-                                  "be reported to the official bugtracker." ) );
-    dialog.ShowModal();
-
-    return true;
 }

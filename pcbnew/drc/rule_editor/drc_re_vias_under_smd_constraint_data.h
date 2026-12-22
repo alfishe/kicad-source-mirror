@@ -34,15 +34,13 @@ public:
     {
     }
 
-    explicit DRC_RE_VIAS_UNDER_SMD_CONSTRAINT_DATA( int aId, int aParentId, const wxString& aRuleName,
+    explicit DRC_RE_VIAS_UNDER_SMD_CONSTRAINT_DATA( int aId, const wxString& aRuleName,
                                                     bool aDisallowThroughVias = false, bool aDisallowMicroVias = false,
-                                                    bool aDisallowBlindVias = false,
-                                                    bool aDisallowBuriedVias = false ) :
-            DRC_RE_BASE_CONSTRAINT_DATA( aId, aParentId, aRuleName ),
+                                                    bool aDisallowBlindVias = false ) :
+            DRC_RE_BASE_CONSTRAINT_DATA( aId, aRuleName ),
             m_disallowThroughVias( aDisallowThroughVias ),
             m_disallowMicroVias( aDisallowMicroVias ),
-            m_disallowBlindVias( aDisallowBlindVias ),
-            m_disallowBuriedVias( aDisallowBuriedVias )
+            m_disallowBlindVias( aDisallowBlindVias )
     {
     }
 
@@ -53,14 +51,12 @@ public:
     std::vector<DRC_RE_FIELD_POSITION> GetFieldPositions() const override
     {
         return {
-            { 400, 615, 52, wxS( "Disallow Through Via" ), LABEL_POSITION::RIGHT,
+            { 400, 615, 52, _( "Disallow through vias" ), LABEL_POSITION::RIGHT,
               _( "Forbid through vias under surface mount pads" ) },
-            { 400, 615, 92, wxS( "Disallow Micro Via" ), LABEL_POSITION::RIGHT,
-              _( "Forbid micro vias under surface mount pads" ) },
-            { 400, 615, 132, wxS( "Disallow Blind Via" ), LABEL_POSITION::RIGHT,
+            { 400, 615, 92, _( "Disallow microvias" ), LABEL_POSITION::RIGHT,
+              _( "Forbid microvias under surface mount pads" ) },
+            { 400, 615, 132, _( "Disallow blind vias" ), LABEL_POSITION::RIGHT,
               _( "Forbid blind vias under surface mount pads" ) },
-            { 400, 615, 172, wxS( "Disallow Buried Via" ), LABEL_POSITION::RIGHT,
-              _( "Forbid buried vias under surface mount pads" ) },
         };
     }
 
@@ -68,7 +64,7 @@ public:
     {
         VALIDATION_RESULT result;
 
-        if( !m_disallowThroughVias && !m_disallowMicroVias && !m_disallowBlindVias && !m_disallowBuriedVias )
+        if( !m_disallowThroughVias && !m_disallowMicroVias && !m_disallowBlindVias )
         {
             result.AddError( _( "At least one via type must be selected" ) );
         }
@@ -78,39 +74,33 @@ public:
 
     std::vector<wxString> GetConstraintClauses( const RULE_GENERATION_CONTEXT& aContext ) const override
     {
-        if( !m_disallowThroughVias && !m_disallowMicroVias && !m_disallowBlindVias && !m_disallowBuriedVias )
+        if( !m_disallowThroughVias && !m_disallowMicroVias && !m_disallowBlindVias )
             return {};
 
-        if( m_disallowThroughVias && m_disallowMicroVias && m_disallowBlindVias && m_disallowBuriedVias )
-        {
-            return { wxS( "(constraint disallow via)" ) };
-        }
+        // A hole inside the pad reports no distance at all, which a zero minimum would accept
+        return { wxS( "(constraint physical_hole_clearance (min 0.01mm))" ) };
+    }
 
-        wxString items;
+    wxString GetConditionPredicate() const override
+    {
+        wxString viaTypes = viaTypeExpression();
 
-        if( m_disallowThroughVias )
-            items += wxS( " through_via" );
-        if( m_disallowMicroVias )
-            items += wxS( " micro_via" );
-        if( m_disallowBlindVias )
-            items += wxS( " blind_via" );
-        if( m_disallowBuriedVias )
-            items += wxS( " buried_via" );
+        if( viaTypes.IsEmpty() )
+            return wxEmptyString;
 
-        items.Trim( false );
-        return { wxString::Format( wxS( "(constraint disallow %s)" ), items ) };
+        return viaTypes + wxS( " && B.Pad_Type == 'SMD'" );
     }
 
     wxString GenerateRule( const RULE_GENERATION_CONTEXT& aContext ) override
     {
         RULE_GENERATION_CONTEXT ctx = aContext;
 
-        wxString padTypeCondition = wxS( "A.Pad_Type == 'SMD'" );
+        wxString predicate = GetConditionPredicate();
 
         if( ctx.conditionExpression.IsEmpty() )
-            ctx.conditionExpression = padTypeCondition;
+            ctx.conditionExpression = predicate;
         else
-            ctx.conditionExpression = padTypeCondition + wxS( " && " ) + ctx.conditionExpression;
+            ctx.conditionExpression = predicate + wxS( " && " ) + ctx.conditionExpression;
 
         return buildRule( ctx, GetConstraintClauses( ctx ) );
     }
@@ -124,9 +114,6 @@ public:
     bool GetDisallowBlindVias() const { return m_disallowBlindVias; }
     void SetDisallowBlindVias( bool aValue ) { m_disallowBlindVias = aValue; }
 
-    bool GetDisallowBuriedVias() const { return m_disallowBuriedVias; }
-    void SetDisallowBuriedVias( bool aValue ) { m_disallowBuriedVias = aValue; }
-
     void CopyFrom( const ICopyable& aSource ) override
     {
         const auto& source = dynamic_cast<const DRC_RE_VIAS_UNDER_SMD_CONSTRAINT_DATA&>( aSource );
@@ -136,14 +123,40 @@ public:
         m_disallowThroughVias = source.m_disallowThroughVias;
         m_disallowMicroVias = source.m_disallowMicroVias;
         m_disallowBlindVias = source.m_disallowBlindVias;
-        m_disallowBuriedVias = source.m_disallowBuriedVias;
     }
 
 private:
+    // A choice is parenthesised because && binds looser than || here, so a bare alternation
+    // would swallow whatever the rule's own condition adds after it
+    wxString viaTypeExpression() const
+    {
+        if( m_disallowThroughVias && m_disallowMicroVias && m_disallowBlindVias )
+            return wxS( "A.Type == 'Via'" );
+
+        wxArrayString terms;
+
+        if( m_disallowThroughVias )
+            terms.Add( wxS( "A.Via_Type == 'Through'" ) );
+        if( m_disallowMicroVias )
+            terms.Add( wxS( "A.Via_Type == 'Micro'" ) );
+        if( m_disallowBlindVias )
+            terms.Add( wxS( "A.Via_Type == 'Blind'" ) );
+
+        if( terms.IsEmpty() )
+            return wxEmptyString;
+
+        if( terms.GetCount() == 1 )
+            return terms[0];
+
+        wxString expr = wxJoin( terms, '|' );
+        expr.Replace( wxS( "|" ), wxS( " || " ) );
+
+        return wxS( "( " ) + expr + wxS( " )" );
+    }
+
     bool m_disallowThroughVias{ true };
     bool m_disallowMicroVias{ true };
     bool m_disallowBlindVias{ true };
-    bool m_disallowBuriedVias{ true };
 };
 
 #endif // DRC_RE_VIAS_UNDER_SMD_CONSTRAINT_DATA_H_

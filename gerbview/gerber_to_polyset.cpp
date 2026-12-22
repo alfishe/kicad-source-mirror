@@ -36,8 +36,13 @@ SHAPE_POLY_SET ConvertGerberToPolySet( GERBER_FILE_IMAGE* aImage, int aTolerance
     SHAPE_POLY_SET positivePolygons;
     SHAPE_POLY_SET negativePolygons;
 
-    for( GERBER_DRAW_ITEM* item : aImage->GetItems() )
+    int maxError = static_cast<int>( gerbIUScale.IU_PER_MM * ARC_LOW_DEF_MM );
+
+    GERBER_DRAW_ITEMS& items_list = aImage->GetItems();
+
+    for( int ii = 0; ii < aImage->GetItemsCount(); ii++  )
     {
+        GERBER_DRAW_ITEM* item = items_list[ii];
         SHAPE_POLY_SET itemPoly;
         bool           needsFlashOffset = false;
 
@@ -50,19 +55,32 @@ SHAPE_POLY_SET ConvertGerberToPolySet( GERBER_FILE_IMAGE* aImage, int aTolerance
             D_CODE* dcode = item->GetDcodeDescr();
 
             if( dcode && dcode->m_ApertType != APT_RECT )
-            {
-                int arcError = static_cast<int>( gerbIUScale.IU_PER_MM * ARC_LOW_DEF_MM );
-                TransformOvalToPolygon( itemPoly, item->m_Start, item->m_End,
-                                        item->m_Size.x, arcError, ERROR_INSIDE );
-            }
+                TransformOvalToPolygon( itemPoly, item->m_Start, item->m_End, item->m_Size.x, maxError, ERROR_INSIDE );
             else
-            {
                 item->ConvertSegmentToPolygon( &itemPoly );
-            }
         }
         else if( item->m_ShapeType == GBR_ARC )
         {
-            item->ConvertSegmentToPolygon( &itemPoly );
+            VECTOR2I centre = item->m_ArcCentre;
+
+            if( item->m_Start == item->m_End )
+            {
+                TransformRingToPolygon( itemPoly, centre, KiROUND( item->m_Start.Distance( centre ) ), item->m_Size.x,
+                                        maxError, ERROR_INSIDE );
+            }
+            else
+            {
+                double a = atan2( (double) ( item->m_Start - centre ).y, (double) ( item->m_Start - centre ).x );
+                double b = atan2( (double) ( item->m_End - centre ).y, (double) ( item->m_End - centre ).x );
+
+                if( a > b )
+                    b += 2 * M_PI;
+
+                VECTOR2I mid = GetRotated( item->m_Start, centre, -EDA_ANGLE( ( b - a ) / 2, RADIANS_T ) );
+
+                TransformArcToPolygon( itemPoly, item->m_Start, mid, item->m_End, item->m_Size.x, maxError,
+                                       ERROR_INSIDE );
+            }
         }
         else if( item->m_Flashed )
         {
@@ -104,10 +122,29 @@ SHAPE_POLY_SET ConvertGerberToPolySet( GERBER_FILE_IMAGE* aImage, int aTolerance
         }
 
         // Handle negative polygons: they are subtracted to previous polygons
+        // subtracting to previous polygons can be time consumming, so subtracting only if
+        // - the current item is the last item
+        // or
+        // - the next item is a positive item
+        // So consecutive negative items are grouped before substracting
         if( negativePolygons.OutlineCount() > 0 )
         {
-            positivePolygons.BooleanSubtract( negativePolygons );
-            negativePolygons.RemoveAllContours();
+            bool subtract_neg = ii >= aImage->GetItemsCount() - 1;
+
+            if( !subtract_neg )
+            {
+                GERBER_DRAW_ITEM* next_item = items_list[ii +1];
+
+                // If next item is a positive item, negative items must be handled **now**
+                if( !next_item->GetLayerPolarity() )
+                    subtract_neg = true;
+            }
+
+            if( subtract_neg )
+            {
+                positivePolygons.BooleanSubtract( negativePolygons );
+                negativePolygons.RemoveAllContours();
+            }
         }
     }
 

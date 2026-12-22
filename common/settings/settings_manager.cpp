@@ -33,6 +33,7 @@
 #include <kiplatform/environment.h>
 #include <kiplatform/io.h>
 #include <kiway.h>
+#include <mail_type.h>
 #include <lockfile.h>
 #include <macros.h>
 #include <pgm_base.h>
@@ -52,6 +53,7 @@
 #include <text_eval/text_eval_vcs.h>
 #include <wildcards_and_files_ext.h>
 #include <env_vars.h>
+#include <common.h>
 #include <libraries/library_manager.h>
 
 
@@ -90,6 +92,9 @@ SETTINGS_MANAGER::SETTINGS_MANAGER() :
 
 SETTINGS_MANAGER::~SETTINGS_MANAGER()
 {
+    // The projects go away without passing through UnloadProject, which is what would drop this.
+    TEXT_EVAL_VCS::SetContextPath( wxString() );
+
     for( std::unique_ptr<PROJECT>& project : m_projects_list )
         project.reset();
 
@@ -265,8 +270,11 @@ void SETTINGS_MANAGER::FlushAndRelease( JSON_SETTINGS* aSettings, bool aSave )
 }
 
 
-COLOR_SETTINGS* SETTINGS_MANAGER::GetColorSettings( const wxString& aName )
+COLOR_SETTINGS* SETTINGS_MANAGER::GetColorSettings( const wxString& aName, bool* aFound )
 {
+    if( aFound )
+        *aFound = true;
+
     // Find settings the fast way
     if( m_color_settings.count( aName ) )
         return m_color_settings.at( aName );
@@ -283,6 +291,15 @@ COLOR_SETTINGS* SETTINGS_MANAGER::GetColorSettings( const wxString& aName )
         return it->second;
     }
 
+    // Serve repeat misses from memory since redraws look the theme up per layer
+    if( m_knownMissingColorThemes.count( aName ) )
+    {
+        if( aFound )
+            *aFound = false;
+
+        return m_missingColorSettings.at( aName ).get();
+    }
+
     // No match? See if we can load it
     if( !aName.empty() )
     {
@@ -290,6 +307,27 @@ COLOR_SETTINGS* SETTINGS_MANAGER::GetColorSettings( const wxString& aName )
 
         if( !ret )
         {
+            if( aFound )
+                *aFound = false;
+
+            // Create only the user theme on demand so a missing name never joins the theme list
+            // Others get a private copy so in-session color tweaks cannot reach the shared built-in
+            if( aName != DEFAULT_THEME )
+            {
+                auto missing = m_missingColorSettings.find( aName );
+
+                if( missing == m_missingColorSettings.end() )
+                {
+                    auto fallback = std::make_unique<COLOR_SETTINGS>(
+                            *m_color_settings.at( COLOR_SETTINGS::COLOR_BUILTIN_DEFAULT ) );
+                    fallback->SetReadOnly( true );
+                    missing = m_missingColorSettings.emplace( aName, std::move( fallback ) ).first;
+                }
+
+                m_knownMissingColorThemes.insert( aName );
+                return missing->second.get();
+            }
+
             ret = registerColorSettings( aName );
             *ret = *m_color_settings.at( COLOR_SETTINGS::COLOR_BUILTIN_DEFAULT );
             ret->SetFilename( DEFAULT_THEME );
@@ -298,6 +336,9 @@ COLOR_SETTINGS* SETTINGS_MANAGER::GetColorSettings( const wxString& aName )
 
         return ret;
     }
+
+    if( aFound )
+        *aFound = false;
 
     // This had better work
     return m_color_settings.at( COLOR_SETTINGS::COLOR_BUILTIN_DEFAULT );
@@ -373,13 +414,15 @@ public:
 };
 
 
-COLOR_SETTINGS* SETTINGS_MANAGER::registerColorSettings( const wxString& aName, bool aAbsolutePath )
+COLOR_SETTINGS* SETTINGS_MANAGER::registerColorSettings( const wxString& aName, bool aAbsolutePath, bool aReadOnly )
 {
     if( !m_color_settings.count( aName ) )
     {
-        COLOR_SETTINGS* colorSettings = RegisterSettings( new COLOR_SETTINGS( aName,
-                                                                              aAbsolutePath ) );
-        m_color_settings[aName] = colorSettings;
+        COLOR_SETTINGS* colorSettings = new COLOR_SETTINGS( aName, aAbsolutePath );
+
+        // Set before loading, or migration writes the upgraded theme over the read-only original
+        colorSettings->SetReadOnly( aReadOnly );
+        m_color_settings[aName] = RegisterSettings( colorSettings );
     }
 
     return m_color_settings.at( aName );
@@ -425,7 +468,7 @@ void SETTINGS_MANAGER::loadAllColorSettings()
     auto               it = env.find( ENV_VAR::GetVersionedEnvVarName( wxS( "3RD_PARTY" ) ) );
 
     if( it != env.end() && !it->second.GetValue().IsEmpty() )
-        third_party_path.SetPath( it->second.GetValue() );
+        third_party_path.SetPath( ExpandEnvVarSubstitutions( it->second.GetValue(), nullptr ) );
     else
         third_party_path.SetPath( PATHS::GetDefault3rdPartyPath() );
 
@@ -449,8 +492,7 @@ void SETTINGS_MANAGER::loadAllColorSettings()
     JSON_DIR_TRAVERSER readOnlyLoader(
             [&]( const wxFileName& aFilename )
             {
-                COLOR_SETTINGS* settings = registerColorSettings( aFilename.GetFullPath(), true );
-                settings->SetReadOnly( true );
+                registerColorSettings( aFilename.GetFullPath(), true, true );
             } );
 
     if( system_colors_dir.IsOpened() )
@@ -495,6 +537,13 @@ void SETTINGS_MANAGER::ReloadColorSettings()
 {
     m_color_settings.clear();
     loadAllColorSettings();
+
+    // Missing themes may exist now, so probe them again
+    m_knownMissingColorThemes.clear();
+
+    // Frames keep pointers to the copies, so refresh them in place
+    for( auto& entry : m_missingColorSettings )
+        *entry.second = *m_color_settings.at( COLOR_SETTINGS::COLOR_BUILTIN_DEFAULT );
 }
 
 
@@ -540,7 +589,7 @@ void SETTINGS_MANAGER::SaveColorSettings( COLOR_SETTINGS* aSettings, const std::
 
 wxString SETTINGS_MANAGER::GetPathForSettingsFile( JSON_SETTINGS* aSettings )
 {
-    wxASSERT( aSettings );
+    wxCHECK( aSettings, wxEmptyString );
 
     switch( aSettings->GetLocation() )
     {
@@ -728,7 +777,7 @@ bool SETTINGS_MANAGER::MigrateFromPreviousVersion( const wxString& aSourcePath )
 
 bool SETTINGS_MANAGER::GetPreviousVersionPaths( std::vector<wxString>* aPaths )
 {
-    wxASSERT( aPaths );
+    wxCHECK( aPaths, false );
 
     aPaths->clear();
 
@@ -1014,7 +1063,7 @@ static wxString projectKey( const wxString& aFullPath )
 }
 
 
-bool SETTINGS_MANAGER::LoadProject( const wxString& aFullPath, bool aSetActive )
+bool SETTINGS_MANAGER::LoadProject( const wxString& aFullPath, bool aSetActive, bool aOverrideLock )
 {
     wxString   fullPath = projectKey( aFullPath );
     wxFileName path( fullPath );
@@ -1028,25 +1077,18 @@ bool SETTINGS_MANAGER::LoadProject( const wxString& aFullPath, bool aSetActive )
     // A passive load only inspects the lock rather than taking it
     LOCKFILE lockFile = aSetActive ? LOCKFILE( fullPath ) : LOCKFILE::Inspect( fullPath );
 
+    if( !lockFile.Valid() && aSetActive && aOverrideLock )
+        lockFile.OverrideLock();
+
     if( !lockFile.Valid() )
         wxLogTrace( traceSettings, wxT( "Project %s is locked; opening read-only" ), fullPath );
 
-    // No MDI yet
-    if( aSetActive && !m_projects_list.empty() )
-    {
-        // Cancel any in-progress library preloads and wait for them to finish before
-        // modifying m_projects_list. Background preload threads access Prj() which becomes
-        // invalid when the project list is modified.
-        if( m_kiway )
-        {
-            if( KIFACE* pcbFace = m_kiway->KiFACE( KIWAY::FACE_PCB, false ) )
-                pcbFace->CancelPreload( true );
-        }
+    const bool switching = aSetActive && !m_projects_list.empty();
 
-        // Abort any async library loads before modifying m_projects_list to prevent race
-        // conditions where background threads try to access Prj() while the list is empty.
-        if( PgmOrNull() )
-            Pgm().GetLibraryManager().AbortAsyncLoads();
+    // No MDI yet
+    if( switching )
+    {
+        stopLibraryLoads();
 
         // The map is ordered by path, so its first entry may be a passive project
         PROJECT* oldProject = m_projects_list.front().get();
@@ -1074,8 +1116,15 @@ bool SETTINGS_MANAGER::LoadProject( const wxString& aFullPath, bool aSetActive )
         wxSetEnv( PROJECT_VAR_NAME, projectPath.GetPath() );
 
         // set the cwd but don't impact kicad-cli
-        if( !projectPath.GetPath().IsEmpty() && wxTheApp && wxTheApp->IsGUI() )
-            wxSetWorkingDirectory( projectPath.GetPath() );
+        if( wxTheApp && wxTheApp->IsGUI() )
+        {
+            // The null project has no directory, and the one being replaced may be deleted. At
+            // startup there is none, and the launch directory resolves relative command-line paths
+            if( !projectPath.GetPath().IsEmpty() )
+                wxSetWorkingDirectory( projectPath.GetPath() );
+            else if( switching )
+                wxSetWorkingDirectory( PATHS::GetUserSettingsPath() );
+        }
 
         // Anchor text_eval VCS lookups to the project directory. The GUI relies on cwd,
         // which is deliberately left untouched for kicad-cli; an explicit context is
@@ -1113,7 +1162,12 @@ bool SETTINGS_MANAGER::LoadProject( const wxString& aFullPath, bool aSetActive )
 
     wxString fn( path.GetName() );
 
-    PROJECT_LOCAL_SETTINGS* settings = new PROJECT_LOCAL_SETTINGS( m_projects[fullPath], fn );
+    BOARD_OPACITY_DEFAULTS opacityDefaults;
+
+    if( m_common_settings )
+        opacityDefaults = m_common_settings->m_BoardOpacityDefaults;
+
+    PROJECT_LOCAL_SETTINGS* settings = new PROJECT_LOCAL_SETTINGS( m_projects[fullPath], fn, opacityDefaults );
 
     if( aSetActive )
         settings = RegisterSettings( settings );
@@ -1129,6 +1183,10 @@ bool SETTINGS_MANAGER::LoadProject( const wxString& aFullPath, bool aSetActive )
 
     if( aSetActive && m_kiway )
         m_kiway->ProjectChanged();
+
+    // The global libraries survive the switch, and a new project open does not always preload them
+    if( switching && PgmOrNull() )
+        Pgm().GetLibraryManager().RestartAsyncLoads();
 
     return success;
 }
@@ -1157,6 +1215,34 @@ void SETTINGS_MANAGER::UnloadAllProjects()
 }
 
 
+void SETTINGS_MANAGER::stopLibraryLoads()
+{
+    // Cancel any in-progress library preloads and wait for them to finish before
+    // modifying m_projects_list. Background preload threads access Prj() which becomes
+    // invalid when the project list is modified.
+    if( m_kiway )
+    {
+        // Joined too, so a stale symbol preload cannot cancel the restart that follows
+        if( KIFACE* schFace = m_kiway->KiFACE( KIWAY::FACE_SCH, false ) )
+            schFace->CancelPreload( true );
+
+        if( KIFACE* pcbFace = m_kiway->KiFACE( KIWAY::FACE_PCB, false ) )
+            pcbFace->CancelPreload( true );
+    }
+
+    if( !PgmOrNull() )
+        return;
+
+    // Wait after the abort frees the pool threads needed by a queued design block preload
+    Pgm().CancelDesignBlockPreload();
+
+    // Abort any async library loads before modifying m_projects_list to prevent race
+    // conditions where background threads try to access Prj() while the list is empty.
+    Pgm().GetLibraryManager().AbortAsyncLoads( true );
+    Pgm().WaitForDesignBlockPreload();
+}
+
+
 bool SETTINGS_MANAGER::UnloadProject( PROJECT* aProject, bool aSave )
 {
     if( !aProject || !m_projects.count( aProject->GetProjectFullName() ) )
@@ -1166,24 +1252,19 @@ bool SETTINGS_MANAGER::UnloadProject( PROJECT* aProject, bool aSave )
     wxLogTrace( traceSettings, wxT( "Unload project %s" ), projectPath );
 
     PROJECT* toRemove = m_projects.at( projectPath );
-    bool wasActiveProject = m_projects_list.begin()->get() == toRemove;
+    bool     wasActiveProject = m_projects_list.begin()->get() == toRemove;
 
-    // Cancel any in-progress library preloads and wait for them to finish before
-    // modifying m_projects_list. Background preload threads access Prj() which becomes
-    // invalid when the project list is modified.
-    if( wasActiveProject && m_kiway )
-    {
-        if( KIFACE* pcbFace = m_kiway->KiFACE( KIWAY::FACE_PCB, false ) )
-            pcbFace->CancelPreload( true );
-    }
+    if( wasActiveProject )
+        stopLibraryLoads();
 
-    // Abort any async library loads before modifying m_projects_list to prevent race
-    // conditions where background threads try to access Prj() while the list is empty.
-    if( wasActiveProject && PgmOrNull() )
-        Pgm().GetLibraryManager().AbortAsyncLoads();
-
+    // The project stays loaded, so the loads this abort or the preloads cancelled are queued again
     if( !unloadProjectFile( aProject, aSave ) )
+    {
+        if( wasActiveProject && PgmOrNull() )
+            Pgm().GetLibraryManager().RestartAsyncLoads();
+
         return false;
+    }
 
     auto it = std::find_if( m_projects_list.begin(), m_projects_list.end(),
                             [&]( const std::unique_ptr<PROJECT>& ptr )
@@ -1209,13 +1290,12 @@ bool SETTINGS_MANAGER::UnloadProject( PROJECT* aProject, bool aSave )
         // Drop the VCS context so lingering text_eval queries don't probe a stale project dir.
         TEXT_EVAL_VCS::SetContextPath( wxString() );
 
-#ifdef _WIN32
         // On Windows, processes hold a handle to their current working directory, preventing
         // it from being deleted. Reset to the user settings path to release the project
-        // directory. This mirrors the wxSetWorkingDirectory call in LoadProject.
+        // directory. This mirrors the wxSetWorkingDirectory call in LoadProject. Elsewhere a
+        // deleted project directory would leave every later relative path unresolvable.
         if( wxTheApp && wxTheApp->IsGUI() )
             wxSetWorkingDirectory( PATHS::GetUserSettingsPath() );
-#endif
 
         if( m_kiway )
             m_kiway->ProjectChanged();
@@ -1237,6 +1317,13 @@ PROJECT& SETTINGS_MANAGER::Prj() const
     }
 
     return *m_projects_list.begin()->get();
+}
+
+
+void SETTINGS_MANAGER::ReleaseProjectLocks()
+{
+    for( const std::unique_ptr<PROJECT>& project : m_projects_list )
+        project->SetProjectLock( nullptr );
 }
 
 
@@ -1296,6 +1383,28 @@ std::vector<wxString> SETTINGS_MANAGER::GetOpenProjects() const
 }
 
 
+bool SETTINGS_MANAGER::ProjectFileReplaced( PROJECT& aProject )
+{
+    bool loaded = aProject.GetProjectFile().LoadFromFile( aProject.GetProjectPath() );
+
+    if( !m_kiway || &aProject != &Prj() )
+        return loaded;
+
+    // Editors cache what they resolved from the settings, such as each net's netclass
+    for( auto [frame, mail] : { std::pair( FRAME_SCH, MAIL_SCH_PROJECT_SETTINGS_CHANGED ),
+                                std::pair( FRAME_PCB_EDITOR, MAIL_PCB_PROJECT_SETTINGS_CHANGED ) } )
+    {
+        if( m_kiway->Player( frame, false ) )
+        {
+            std::string payload;
+            m_kiway->ExpressMail( frame, mail, payload );
+        }
+    }
+
+    return loaded;
+}
+
+
 bool SETTINGS_MANAGER::SaveProject( const wxString& aFullPath, PROJECT* aProject )
 {
     if( !aProject )
@@ -1320,7 +1429,13 @@ bool SETTINGS_MANAGER::SaveProject( const wxString& aFullPath, PROJECT* aProject
     aProject->GetLocalSettings().SaveToFile( projectPath );
 
     // Project file is "real" data; report all save errors
-    return project->SaveToFile( projectPath );
+    project->SaveToFile( projectPath );
+
+    if( project->LastSaveFailed() )
+        return false;
+
+    aProject->NotifyGitRefresh();
+    return true;
 }
 
 
@@ -1351,7 +1466,7 @@ void SETTINGS_MANAGER::SaveProjectAs( const wxString& aFullPath, PROJECT* aProje
     aProject->GetLocalSettings().SetReadOnly( aProject->IsReadOnly() );
 
     project->SetFilename( fn.GetName() );
-    project->SaveToFile( fn.GetPath() );
+    project->SaveToFile( fn.GetPath(), true );
 
     aProject->GetLocalSettings().SetFilename( fn.GetName() );
     aProject->GetLocalSettings().SaveToFile( fn.GetPath() );
@@ -1377,7 +1492,7 @@ bool SETTINGS_MANAGER::SaveProjectCopy( const wxString& aFullPath, PROJECT* aPro
     project->SetReadOnly( false );
 
     project->SetFilename( fn.GetName() );
-    const bool projectOk = project->SaveToFile( fn.GetPath(), true );   // a copy is always written
+    const bool projectOk = project->SaveToFile( fn.GetPath(), true );
     project->SetFilename( oldName );
 
     // PROJECT_LOCAL_SETTINGS save is best-effort: SaveToFile returns false for
@@ -1443,16 +1558,21 @@ bool SETTINGS_MANAGER::unloadProjectFile( PROJECT* aProject, bool aSave )
         // Resolve from aProject directly; during a switch Prj() is no longer aProject.
         wxString projectPath = aProject->GetProjectPath();
 
+        // The project stays loaded when its file cannot be saved, so this has to be settled before
+        // the local settings it still points at are released
+        if( aSave )
+        {
+            ( *it )->SaveToFile( projectPath );
+
+            // An unmodified project file is skipped rather than saved and must still unload
+            if( ( *it )->LastSaveFailed() )
+                return false;
+        }
+
         bool saveLocalSettings = aSave && aProject->GetLocalSettings().ShouldAutoSave();
 
         // Local settings are best-efforts.  No error is returned here.
         FlushAndRelease( &aProject->GetLocalSettings(), saveLocalSettings );
-
-        if( aSave )
-        {
-            if( !( *it )->SaveToFile( projectPath ) )
-                return false;
-        }
 
         m_settings.erase( it );
     }

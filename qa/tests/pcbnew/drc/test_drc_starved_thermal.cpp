@@ -28,9 +28,12 @@
 #include <footprint.h>
 #include <drc/drc_engine.h>
 #include <drc/drc_item.h>
+#include <drc/drc_rule.h>
 #include <settings/settings_manager.h>
 
 
+namespace
+{
 struct DRC_REGRESSION_TEST_FIXTURE
 {
     // clang-format off : suggestions look worse.
@@ -40,6 +43,7 @@ struct DRC_REGRESSION_TEST_FIXTURE
     SETTINGS_MANAGER       m_settingsManager;
     std::unique_ptr<BOARD> m_board;
 };
+} // namespace
 
 
 BOOST_FIXTURE_TEST_CASE( DRCStarvedThermal, DRC_REGRESSION_TEST_FIXTURE )
@@ -72,7 +76,7 @@ BOOST_FIXTURE_TEST_CASE( DRCStarvedThermal, DRC_REGRESSION_TEST_FIXTURE )
                         violations.push_back( *aItem );
                 } );
 
-        bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+        bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
 
         if( violations.size() == test.second )
         {
@@ -84,11 +88,10 @@ BOOST_FIXTURE_TEST_CASE( DRCStarvedThermal, DRC_REGRESSION_TEST_FIXTURE )
             UNITS_PROVIDER unitsProvider( pcbIUScale, EDA_UNITS::INCH );
 
             wxString report;
-            std::map<KIID, EDA_ITEM*> itemMap;
-            m_board->FillItemMap( itemMap );
+            BOARD_RC_ITEM_RESOLVER resolver( *m_board );
 
             for( const DRC_ITEM& item : violations )
-                report += item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, itemMap );
+                report += item.ShowReport( &unitsProvider, RPT_SEVERITY_ERROR, resolver );
 
             BOOST_ERROR( wxString::Format( "DRC starved thermal: %s\n"
                                            "%d violations found (expected %d)\n"
@@ -98,5 +101,33 @@ BOOST_FIXTURE_TEST_CASE( DRCStarvedThermal, DRC_REGRESSION_TEST_FIXTURE )
                                            test.second,
                                            report ) );
         }
+    }
+}
+
+
+BOOST_FIXTURE_TEST_CASE( DRCStarvedThermalRuleAttribution, DRC_REGRESSION_TEST_FIXTURE )
+{
+    KI_TEST::LoadBoard( m_settingsManager, "test_starved_thermal", m_board );
+    KI_TEST::FillZones( m_board.get() );
+
+    BOARD_DESIGN_SETTINGS& bds = m_board->GetDesignSettings();
+    std::vector<DRC_RULE*> rules;
+
+    bds.m_DRCEngine->SetViolationHandler(
+            [&]( const std::shared_ptr<DRC_ITEM>& aItem, const VECTOR2I&, int,
+                 const std::function<void( PCB_MARKER* )>& )
+            {
+                if( aItem->GetErrorCode() == DRCE_STARVED_THERMAL )
+                    rules.push_back( aItem->GetViolatingRule() );
+            } );
+
+    bds.m_DRCEngine->RunTests( EDA_UNITS::MM, REPORT_ALL_TRACK_ERRORS, !CHECK_PARITY, nullptr );
+
+    BOOST_REQUIRE_EQUAL( rules.size(), 2 );
+
+    for( DRC_RULE* rule : rules )
+    {
+        BOOST_REQUIRE_MESSAGE( rule, "starved thermal violation carries no violating rule" );
+        BOOST_CHECK_EQUAL( rule->m_Name, "board setup constraints zone fill strategy" );
     }
 }

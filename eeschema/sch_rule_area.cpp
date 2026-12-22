@@ -26,10 +26,11 @@
 #include <erc/erc_item.h>
 #include <erc/erc_settings.h>
 #include <geometry/shape_segment.h>
-#include <geometry/shape_simple.h>
 #include <sch_line.h>
 #include <sch_marker.h>
 #include <sch_rtree.h>
+#include <project.h>
+#include <schematic.h>
 #include <sch_rule_area.h>
 #include <sch_screen.h>
 #include <sch_sheet_path.h>
@@ -45,11 +46,7 @@ SCH_RULE_AREA::~SCH_RULE_AREA()
 {
     // Break bidirectional references so that items destroyed after this rule area
     // don't try to call RemoveItem() on freed memory.
-    for( SCH_ITEM* item : m_items )
-        item->RemoveRuleAreaFromCache( this );
-
-    for( SCH_DIRECTIVE_LABEL* label : m_directives )
-        label->RemoveConnectedRuleArea( this );
+    removeReciprocalLinks();
 }
 
 
@@ -90,7 +87,9 @@ void SCH_RULE_AREA::Serialize( google::protobuf::Any& aContainer ) const
     EDA_SHAPE::Serialize( *ruleArea.mutable_shape(), schIUScale );
 
     kiapi::common::PackCustomProperties( ruleArea.mutable_custom_properties(), *this );
-    aContainer.PackFrom( ruleArea );
+
+    if( !aContainer.PackFrom( ruleArea ) )
+        wxFAIL_MSG( wxT( "Failed to pack SCH_RULE_AREA" ) );
 }
 
 
@@ -122,43 +121,6 @@ bool SCH_RULE_AREA::Deserialize( const google::protobuf::Any& aContainer )
 std::vector<int> SCH_RULE_AREA::ViewGetLayers() const
 {
     return { LAYER_RULE_AREAS, LAYER_NOTES_BACKGROUND, LAYER_SELECTION_SHADOWS };
-}
-
-
-std::vector<SHAPE*> SCH_RULE_AREA::MakeEffectiveShapes( bool aEdgeOnly ) const
-{
-    std::vector<SHAPE*> effectiveShapes;
-    int                 width = GetEffectiveWidth();
-
-    switch( m_shape )
-    {
-    case SHAPE_T::POLY:
-        if( GetPolyShape().OutlineCount() == 0 ) // malformed/empty polygon
-            break;
-
-        for( int ii = 0; ii < GetPolyShape().OutlineCount(); ++ii )
-        {
-            const SHAPE_LINE_CHAIN& l = GetPolyShape().COutline( ii );
-
-            if( IsSolidFill() && !aEdgeOnly )
-                effectiveShapes.emplace_back( new SHAPE_SIMPLE( l ) );
-
-            if( width > 0 || !IsSolidFill() || aEdgeOnly )
-            {
-                int segCount = l.SegmentCount();
-
-                for( int jj = 0; jj < segCount; jj++ )
-                    effectiveShapes.emplace_back( new SHAPE_SEGMENT( l.CSegment( jj ), width ) );
-            }
-        }
-
-        break;
-
-    default:
-        return SCH_SHAPE::MakeEffectiveShapes( aEdgeOnly );
-    }
-
-    return effectiveShapes;
 }
 
 
@@ -262,6 +224,252 @@ wxString SCH_RULE_AREA::GetItemDescription( UNITS_PROVIDER* aUnitsProvider, bool
 }
 
 
+bool SCH_RULE_AREA::HasConnectivityChanges( const SCH_ITEM* aItem, const SCH_SHEET_PATH* aInstance ) const
+{
+    if( aItem == this )
+        return false;
+
+    const SCH_RULE_AREA* ruleArea = dynamic_cast<const SCH_RULE_AREA*>( aItem );
+
+    wxCHECK( ruleArea, false );
+
+    const SHAPE_POLY_SET& poly = GetPolyShape();
+    const SHAPE_POLY_SET& otherPoly = ruleArea->GetPolyShape();
+
+    if( poly.OutlineCount() != otherPoly.OutlineCount() )
+        return true;
+
+    for( int ii = 0; ii < poly.OutlineCount(); ++ii )
+    {
+        if( poly.COutline( ii ) != otherPoly.COutline( ii ) )
+            return true;
+    }
+
+    return false;
+}
+
+
+void SCH_RULE_AREA_VARIANT::InitializeAttributes( const SCH_RULE_AREA& aRuleArea )
+{
+    m_DNP = aRuleArea.GetDNP();
+    m_ExcludedFromBOM = aRuleArea.GetExcludedFromBOM();
+    m_ExcludedFromSim = aRuleArea.GetExcludedFromSim();
+}
+
+
+bool SCH_RULE_AREA_VARIANT::HasDifferentials( const SCH_RULE_AREA& aRuleArea ) const
+{
+    return m_DNP != aRuleArea.GetDNP() || m_ExcludedFromBOM != aRuleArea.GetExcludedFromBOM()
+           || m_ExcludedFromSim != aRuleArea.GetExcludedFromSim();
+}
+
+
+void SCH_RULE_AREA::swapData( SCH_ITEM* aItem )
+{
+    wxCHECK_RET( aItem->Type() == SCH_RULE_AREA_T,
+                 wxString::Format( wxT( "SCH_RULE_AREA object cannot swap data with %s object." ),
+                                   aItem->GetClass() ) );
+
+    SCH_SHAPE::swapData( aItem );
+
+    SCH_RULE_AREA* ruleArea = static_cast<SCH_RULE_AREA*>( aItem );
+
+    std::swap( m_excludedFromSim, ruleArea->m_excludedFromSim );
+    std::swap( m_excludedFromBOM, ruleArea->m_excludedFromBOM );
+    std::swap( m_excludedFromBoard, ruleArea->m_excludedFromBoard );
+    std::swap( m_DNP, ruleArea->m_DNP );
+    std::swap( m_instances, ruleArea->m_instances );
+}
+
+
+SCH_RULE_AREA_INSTANCE* SCH_RULE_AREA::getInstance( const KIID_PATH& aPath )
+{
+    for( SCH_RULE_AREA_INSTANCE& instance : m_instances )
+    {
+        if( instance.m_Path == aPath )
+            return &instance;
+    }
+
+    return nullptr;
+}
+
+
+const SCH_RULE_AREA_INSTANCE* SCH_RULE_AREA::getInstance( const KIID_PATH& aPath ) const
+{
+    return const_cast<SCH_RULE_AREA*>( this )->getInstance( aPath );
+}
+
+
+bool SCH_RULE_AREA::getVariantAttribute( const SCH_SHEET_PATH* aInstance, const wxString& aVariantName,
+                                         bool SCH_RULE_AREA::*aBase, bool SCH_RULE_AREA_VARIANT::*aOverride ) const
+{
+    if( aInstance && !aVariantName.IsEmpty() )
+    {
+        if( const SCH_RULE_AREA_INSTANCE* instance = getInstance( aInstance->Path() ) )
+        {
+            if( auto it = instance->m_Variants.find( aVariantName ); it != instance->m_Variants.end() )
+                return it->second.*aOverride;
+        }
+    }
+
+    return this->*aBase;
+}
+
+
+void SCH_RULE_AREA::setVariantAttribute( bool aValue, const SCH_SHEET_PATH* aInstance, const wxString& aVariantName,
+                                         bool SCH_RULE_AREA::*aBase, bool SCH_RULE_AREA_VARIANT::*aOverride )
+{
+    if( !aInstance || aVariantName.IsEmpty() )
+    {
+        this->*aBase = aValue;
+        return;
+    }
+
+    SCH_RULE_AREA_INSTANCE* instance = getInstance( aInstance->Path() );
+
+    if( instance )
+    {
+        if( auto it = instance->m_Variants.find( aVariantName ); it != instance->m_Variants.end() )
+        {
+            it->second.*aOverride = aValue;
+            return;
+        }
+    }
+
+    // A variant matching the base resolves the same as none, so it needs no instance data
+    if( aValue == this->*aBase )
+        return;
+
+    // Unlike symbols and sheets, rule areas get instance data only once a variant needs it
+    if( !instance )
+    {
+        instance = &m_instances.emplace_back();
+        instance->m_Path = aInstance->Path();
+
+        if( const SCHEMATIC* schematic = Schematic(); schematic && schematic->IsValid() )
+            instance->m_ProjectName = schematic->Project().GetProjectName();
+    }
+
+    SCH_RULE_AREA_VARIANT& variant = instance->m_Variants[aVariantName];
+    variant.m_Name = aVariantName;
+    variant.InitializeAttributes( *this );
+    variant.*aOverride = aValue;
+}
+
+
+void SCH_RULE_AREA::SetExcludedFromSim( bool aExcludeFromSim, const SCH_SHEET_PATH* aInstance,
+                                        const wxString& aVariantName )
+{
+    setVariantAttribute( aExcludeFromSim, aInstance, aVariantName, &SCH_RULE_AREA::m_excludedFromSim,
+                         &SCH_RULE_AREA_VARIANT::m_ExcludedFromSim );
+}
+
+
+bool SCH_RULE_AREA::GetExcludedFromSim( const SCH_SHEET_PATH* aInstance, const wxString& aVariantName ) const
+{
+    return getVariantAttribute( aInstance, aVariantName, &SCH_RULE_AREA::m_excludedFromSim,
+                                &SCH_RULE_AREA_VARIANT::m_ExcludedFromSim );
+}
+
+
+void SCH_RULE_AREA::SetExcludedFromBOM( bool aExcludeFromBOM, const SCH_SHEET_PATH* aInstance,
+                                        const wxString& aVariantName )
+{
+    setVariantAttribute( aExcludeFromBOM, aInstance, aVariantName, &SCH_RULE_AREA::m_excludedFromBOM,
+                         &SCH_RULE_AREA_VARIANT::m_ExcludedFromBOM );
+}
+
+
+bool SCH_RULE_AREA::GetExcludedFromBOM( const SCH_SHEET_PATH* aInstance, const wxString& aVariantName ) const
+{
+    return getVariantAttribute( aInstance, aVariantName, &SCH_RULE_AREA::m_excludedFromBOM,
+                                &SCH_RULE_AREA_VARIANT::m_ExcludedFromBOM );
+}
+
+
+void SCH_RULE_AREA::SetDNP( bool aDNP, const SCH_SHEET_PATH* aInstance, const wxString& aVariantName )
+{
+    setVariantAttribute( aDNP, aInstance, aVariantName, &SCH_RULE_AREA::m_DNP, &SCH_RULE_AREA_VARIANT::m_DNP );
+}
+
+
+bool SCH_RULE_AREA::GetDNP( const SCH_SHEET_PATH* aInstance, const wxString& aVariantName ) const
+{
+    return getVariantAttribute( aInstance, aVariantName, &SCH_RULE_AREA::m_DNP, &SCH_RULE_AREA_VARIANT::m_DNP );
+}
+
+
+void SCH_RULE_AREA::AddInstance( const SCH_RULE_AREA_INSTANCE& aInstance )
+{
+    if( SCH_RULE_AREA_INSTANCE* existing = getInstance( aInstance.m_Path ) )
+        *existing = aInstance;
+    else
+        m_instances.push_back( aInstance );
+}
+
+
+// By value, so a name taken from one instance's variants survives its erase
+void SCH_RULE_AREA::DeleteVariant( wxString aVariantName )
+{
+    for( SCH_RULE_AREA_INSTANCE& instance : m_instances )
+        instance.m_Variants.erase( aVariantName );
+}
+
+
+// By value, so names taken from a variant survive the rekey and a colliding insert
+void SCH_RULE_AREA::RenameVariant( wxString aOldName, wxString aNewName )
+{
+    for( SCH_RULE_AREA_INSTANCE& instance : m_instances )
+    {
+        if( auto node = instance.m_Variants.extract( aOldName ) )
+        {
+            node.key() = aNewName;
+            node.mapped().m_Name = aNewName;
+            instance.m_Variants.insert( std::move( node ) );
+        }
+    }
+}
+
+
+void SCH_RULE_AREA::CopyVariant( const wxString& aSourceVariant, const wxString& aNewVariant )
+{
+    for( SCH_RULE_AREA_INSTANCE& instance : m_instances )
+    {
+        if( auto it = instance.m_Variants.find( aSourceVariant ); it != instance.m_Variants.end() )
+        {
+            SCH_RULE_AREA_VARIANT variant = it->second;
+            variant.m_Name = aNewVariant;
+            instance.m_Variants.emplace( aNewVariant, variant );
+        }
+    }
+}
+
+
+bool SCH_RULE_AREA::HasVariant( const wxString& aVariantName ) const
+{
+    return std::ranges::any_of( m_instances,
+                                [&]( const SCH_RULE_AREA_INSTANCE& aInstance )
+                                {
+                                    return aInstance.m_Variants.contains( aVariantName );
+                                } );
+}
+
+
+bool SCH_RULE_AREA::HasVariantDifferentials() const
+{
+    for( const SCH_RULE_AREA_INSTANCE& instance : m_instances )
+    {
+        for( const auto& [name, variant] : instance.m_Variants )
+        {
+            if( variant.HasDifferentials( *this ) )
+                return true;
+        }
+    }
+
+    return false;
+}
+
+
 void SCH_RULE_AREA::resetCaches()
 {
     // Save the current state
@@ -274,6 +482,16 @@ void SCH_RULE_AREA::resetCaches()
     m_itemIDs.clear();
     m_directives.clear();
     m_directiveIDs.clear();
+}
+
+
+void SCH_RULE_AREA::removeReciprocalLinks()
+{
+    for( SCH_ITEM* item : m_items )
+        item->RemoveRuleAreaFromCache( this );
+
+    for( SCH_DIRECTIVE_LABEL* label : m_directives )
+        label->RemoveConnectedRuleArea( this );
 }
 
 
@@ -293,7 +511,10 @@ void SCH_RULE_AREA::RefreshContainedItemsAndDirectives( SCH_SCREEN* screen )
         assert( labelConnectionPoints.size() == 1 );
 
         if( GetPolyShape().CollideEdge( labelConnectionPoints[0], nullptr, 5 ) )
-            addDirective( label );
+        {
+            AddDirective( label );
+            m_directiveIDs.insert( label->m_Uuid );
+        }
     }
 
     // Next find any connectable items which lie within the rule area
@@ -355,19 +576,47 @@ SCH_RULE_AREA::UpdateRuleAreasInScreens( std::unordered_set<SCH_SCREEN*>& screen
 {
     std::vector<std::pair<SCH_RULE_AREA*, SCH_SCREEN*>> forceUpdateRuleAreas;
 
+    auto clearItem = []( SCH_ITEM* item )
+    {
+        // Any remaining area is outside the screen being refreshed. Preserve the item's
+        // ID so incremental connectivity can still find former members of a removed area.
+        for( SCH_RULE_AREA* area : item->GetRuleAreaCache() )
+        {
+            area->m_items.erase( item );
+            area->m_prev_items.insert( item->m_Uuid );
+        }
+
+        item->ClearRuleAreasCache();
+    };
+
     for( SCH_SCREEN* screen : screens )
     {
         // First reset all item caches - must be done first to ensure two rule areas
-        // on the same item don't overwrite each other's caches
+        // on the same item don't overwrite each other's caches.  Pins are owned by
+        // symbols and are not in the screen's item tree, so clear them through their parent.
+        for( SCH_ITEM* item : screen->Items().OfType( SCH_RULE_AREA_T ) )
+        {
+            SCH_RULE_AREA* area = static_cast<SCH_RULE_AREA*>( item );
+
+            // An area can still have members held by undo history, outside the screen's item tree.
+            area->removeReciprocalLinks();
+            area->resetCaches();
+        }
+
         for( SCH_ITEM* item : screen->Items() )
         {
-            if( item->Type() == SCH_RULE_AREA_T )
-                static_cast<SCH_RULE_AREA*>( item )->resetCaches();
+            if( item->Type() == SCH_DIRECTIVE_LABEL_T )
+            {
+                static_cast<SCH_DIRECTIVE_LABEL*>( item )->ClearConnectedRuleAreas();
 
-            if( item->Type() == SCH_DIRECTIVE_LABEL_T && view )
-                view->Update( item, KIGFX::REPAINT );
+                if( view )
+                    view->Update( item, KIGFX::REPAINT );
+            }
 
-            item->ClearRuleAreasCache();
+            clearItem( item );
+
+            if( item->Type() == SCH_SYMBOL_T )
+                item->RunOnChildren( clearItem, RECURSE_MODE::NO_RECURSE );
         }
 
         // Secondly refresh the contained items
@@ -456,11 +705,10 @@ void SCH_RULE_AREA::GetMsgPanelInfo( EDA_DRAW_FRAME* aFrame, std::vector<MSG_PAN
 }
 
 
-void SCH_RULE_AREA::addDirective( SCH_DIRECTIVE_LABEL* label )
+void SCH_RULE_AREA::AddDirective( SCH_DIRECTIVE_LABEL* aLabel )
 {
-    label->AddConnectedRuleArea( this );
-    m_directives.insert( label );
-    m_directiveIDs.insert( label->m_Uuid );
+    aLabel->AddConnectedRuleArea( this );
+    m_directives.insert( aLabel );
 }
 
 

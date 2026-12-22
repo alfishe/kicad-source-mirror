@@ -17,10 +17,9 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <drc/rule_editor/drc_rule_document.h>
 #include <bitmaps.h>
 #include <common.h>
-#include <confirm.h>
-#include <kiplatform/io.h>
 #include <widgets/std_bitmap_button.h>
 #include <widgets/paged_dialog.h>
 #include <pcb_edit_frame.h>
@@ -42,18 +41,22 @@
 #include <drc/drc_rule_parser.h>
 #include <tools/drc_tool.h>
 #include <pgm_base.h>
-#include <wildcards_and_files_ext.h>
 #include <regex>
 #include <unordered_map>
 #include <properties/property.h>
 #include <properties/property_mgr.h>
 
-PANEL_SETUP_RULES::PANEL_SETUP_RULES( wxWindow* aParentWindow, PCB_EDIT_FRAME* aFrame ) :
+PANEL_SETUP_RULES::PANEL_SETUP_RULES( wxWindow* aParentWindow, PCB_EDIT_FRAME* aFrame, DRC_RULE_DOCUMENT* aDocument ) :
         PANEL_SETUP_RULES_BASE( aParentWindow ),
         m_frame( aFrame ),
+        m_document( aDocument ),
         m_scintillaTricks( nullptr ),
         m_helpWindow( nullptr )
 {
+    // The editor keeps its own undo, and a refresh from the rule pages must not become a dialog undo step
+    if( DIALOG_SHIM* dlg = dynamic_cast<DIALOG_SHIM*>( wxGetTopLevelParent( aParentWindow ) ) )
+        dlg->ExcludeFromControlUndoRedo( m_textEditor );
+
     m_scintillaTricks = new SCINTILLA_TRICKS( m_textEditor, wxT( "()" ), false,
             // onAcceptFn
             [this]( wxKeyEvent& aEvent )
@@ -108,21 +111,37 @@ PANEL_SETUP_RULES::~PANEL_SETUP_RULES( )
 
 void PANEL_SETUP_RULES::onCharHook( wxKeyEvent& aEvent )
 {
+    // Route Escape through the dialog's cancel handler so unsaved rules get a discard prompt
     if( aEvent.GetKeyCode() == WXK_ESCAPE && !m_textEditor->AutoCompActive() )
     {
-        if( m_originalText != m_textEditor->GetText() )
-        {
-            if( IsOK( wxGetTopLevelParent( this ), _( "Cancel Changes?" ) ) )
-            {
-                m_textEditor->SetText( m_originalText );
-                m_textEditor->SelectAll();
-            }
-
-            return;
-        }
+        wxPostEvent( PAGED_DIALOG::GetDialog( this ), wxCommandEvent( wxEVT_COMMAND_BUTTON_CLICKED, wxID_CANCEL ) );
+        return;
     }
 
     aEvent.Skip();
+}
+
+
+bool PANEL_SETUP_RULES::IsModified() const
+{
+    if( m_frame->Prj().IsNullProject() || !m_frame->GetBoard() )
+        return false;
+
+    return m_originalText != m_textEditor->GetText();
+}
+
+
+const DRC_RULE_DOCUMENT& PANEL_SETUP_RULES::GetSearchDocument() const
+{
+    if( !IsModified() )
+        return *m_document;
+
+    // Parse a separate snapshot so search does not apply the raw editor's draft.
+    if( !m_searchSnapshot )
+        m_searchSnapshot = std::make_unique<DRC_RULE_DOCUMENT>( m_frame->GetBoard() );
+
+    m_searchSnapshot->SetText( m_textEditor->GetText() );
+    return *m_searchSnapshot;
 }
 
 
@@ -336,8 +355,7 @@ void PANEL_SETUP_RULES::OnShowMatching()
 
     if( !foundRule )
     {
-        m_errorsReport->Report( _( "Place the cursor inside a (rule ...) block to show matching "
-                                   "items." ),
+        m_errorsReport->Report( _( "Place the cursor inside a (rule ...) block to show matching items." ),
                                 RPT_SEVERITY_ACTION );
         m_errorsReport->Flush();
         return;
@@ -345,8 +363,7 @@ void PANEL_SETUP_RULES::OnShowMatching()
 
     if( targetRuleName.IsEmpty() )
     {
-        m_errorsReport->Report( _( "The rule under the cursor has no name; add a name to identify "
-                                   "it." ),
+        m_errorsReport->Report( _( "The rule under the cursor has no name; add a name to identify it." ),
                                 RPT_SEVERITY_ERROR );
         m_errorsReport->Flush();
         return;
@@ -365,8 +382,7 @@ void PANEL_SETUP_RULES::OnShowMatching()
 
     if( !targetRule )
     {
-        m_errorsReport->Report( wxString::Format( _( "Rule '%s' could not be located after "
-                                                     "parsing." ),
+        m_errorsReport->Report( wxString::Format( _( "Rule '%s' could not be located after parsing." ),
                                                   targetRuleName ),
                                 RPT_SEVERITY_ERROR );
         m_errorsReport->Flush();
@@ -399,16 +415,21 @@ void PANEL_SETUP_RULES::OnShowMatching()
         {
         case PCB_NETINFO_T:
         case PCB_GENERATOR_T:
-        case PCB_GROUP_T: continue;
-        default: matches.push_back( item ); break;
+        case PCB_GROUP_T:
+            continue;
+
+        default:
+            matches.push_back( item );
+            break;
         }
     }
 
     m_frame->FocusOnItems( matches );
 
-    m_errorsReport->Report(
-            wxString::Format( _( "Rule '%s': %zu matching item(s)." ), targetRule->m_Name, matches.size() ),
-            RPT_SEVERITY_INFO );
+    m_errorsReport->Report( wxString::Format( _( "Rule '%s': %zu matching item(s)." ),
+                                              targetRule->m_Name,
+                                              matches.size() ),
+                            RPT_SEVERITY_INFO );
     m_errorsReport->Flush();
 }
 
@@ -480,6 +501,7 @@ void PANEL_SETUP_RULES::onScintillaCharAdded( wxStyledTextEvent &aEvent )
                     || token == wxT( "disallow" )
                     || token == wxT( "edge_clearance" )
                     || token == wxT( "length" )
+                    || token == wxT( "line_width" )
                     || token == wxT( "hole_clearance" )
                     || token == wxT( "hole_size" )
                     || token == wxT( "hole_to_hole" )
@@ -702,6 +724,7 @@ void PANEL_SETUP_RULES::onScintillaCharAdded( wxStyledTextEvent &aEvent )
                           "disallow|"
                           "edge_clearance|"
                           "length|"
+                          "line_width|"
                           "hole_clearance|"
                           "hole_size|"
                           "hole_to_hole|"
@@ -714,7 +737,6 @@ void PANEL_SETUP_RULES::onScintillaCharAdded( wxStyledTextEvent &aEvent )
                           "solder_paste_abs_margin|"
                           "solder_paste_rel_margin|"
                           "text_height|"
-                          "text_thickness|"
                           "thermal_relief_gap|"
                           "thermal_spoke_width|"
                           "track_width|"
@@ -802,8 +824,7 @@ void PANEL_SETUP_RULES::onScintillaCharAdded( wxStyledTextEvent &aEvent )
         {
             if( m_netClassRegex.Matches( last ) )
             {
-                BOARD_DESIGN_SETTINGS&         bds = m_frame->GetBoard()->GetDesignSettings();
-                std::shared_ptr<NET_SETTINGS>& netSettings = bds.m_NetSettings;
+                std::shared_ptr<NET_SETTINGS>& netSettings = m_frame->GetBoard()->GetDesignSettings().m_NetSettings;
 
                 for( const auto& [name, netclass] : netSettings->GetNetclasses() )
                     tokens += wxT( "|" ) + name;
@@ -976,9 +997,8 @@ void PANEL_SETUP_RULES::OnCompile( wxCommandEvent& event )
 
 void PANEL_SETUP_RULES::checkPlausibility( const std::vector<std::shared_ptr<DRC_RULE>>& aRules )
 {
-    BOARD*                 board = m_frame->GetBoard();
-    BOARD_DESIGN_SETTINGS& bds = board->GetDesignSettings();
-    LSET                   enabledLayers = board->GetEnabledLayers();
+    BOARD* board = m_frame->GetBoard();
+    LSET   enabledLayers = board->GetEnabledLayers();
 
     // Key by (condition, layerSource) so rules with different layer scopes are considered distinct
     std::map<std::pair<wxString, wxString>, wxString> seenConditions;
@@ -1015,7 +1035,7 @@ void PANEL_SETUP_RULES::checkPlausibility( const std::vector<std::shared_ptr<DRC
         {
             wxString ncName = wxString::FromUTF8( ( *it )[1].str() );
 
-            if( !bds.m_NetSettings->HasNetclass( ncName ) )
+            if( !board->GetDesignSettings().m_NetSettings->HasNetclass( ncName ) )
             {
                 m_errorsReport->Report( wxString::Format( _( "Rule '%s' references undefined netclass '%s'." ),
                                                           rule->m_Name,
@@ -1080,32 +1100,7 @@ bool PANEL_SETUP_RULES::TransferDataToWindow()
     if( !m_frame->GetBoard() )
         return true;
 
-    wxFileName rulesFile( m_frame->GetBoard()->GetDesignRulesPath() );
-
-    if( rulesFile.FileExists() )
-    {
-        wxTextFile file( rulesFile.GetFullPath() );
-
-        if( file.Open() )
-        {
-            for ( wxString str = file.GetFirstLine(); !file.Eof(); str = file.GetNextLine() )
-            {
-                ConvertSmartQuotesAndDashes( &str );
-                m_textEditor->AddText( str << '\n' );
-            }
-
-            m_textEditor->EmptyUndoBuffer();
-
-            wxCommandEvent dummy;
-            OnCompile( dummy );
-        }
-    }
-    else
-    {
-        m_textEditor->AddText( wxT( "(version 2)\n" ) );
-    }
-
-    m_originalText = m_textEditor->GetText();
+    RefreshFromDocument();
 
     if( m_frame->Prj().IsNullProject() )
     {
@@ -1120,38 +1115,13 @@ bool PANEL_SETUP_RULES::TransferDataToWindow()
 
 bool PANEL_SETUP_RULES::TransferDataFromWindow()
 {
-    if( m_originalText == m_textEditor->GetText() )
-        return true;
-
-    if( m_frame->Prj().IsNullProject() )
-        return true;
-
-    if( !m_frame->GetBoard() )
-        return true;
-
-    wxString rulesFilepath = m_frame->GetBoard()->GetDesignRulesPath();
-
-    wxString    content = m_textEditor->GetText();
-    std::string utf8 = std::string( content.mb_str( wxConvUTF8 ) );
-    wxString    writeError;
-
-    if( !KIPLATFORM::IO::AtomicWriteFile( rulesFilepath, utf8.data(), utf8.size(), &writeError ) )
+    if( IsModified() )
     {
-        wxLogError( _( "Cannot save design rules to '%s': %s" ), rulesFilepath, writeError );
-        return false;
+        m_document->SetText( m_textEditor->GetText() );
+        m_originalText = m_textEditor->GetText();
     }
 
-    try
-    {
-        m_frame->GetBoard()->GetDesignSettings().m_DRCEngine->InitEngine( rulesFilepath );
-        return true;
-    }
-    catch( PARSE_ERROR& )
-    {
-        // Don't lock them in to the Setup dialog if they have bad rules.  They've already
-        // saved them so we can allow an exit.
-        return true;
-    }
+    return true;
 }
 
 
@@ -1229,34 +1199,18 @@ void PANEL_SETUP_RULES::OnSyntaxHelp( wxHyperlinkEvent& aEvent )
 }
 
 
-void PANEL_SETUP_RULES::ImportSettingsFrom( BOARD* aBoard )
+void PANEL_SETUP_RULES::RefreshFromDocument()
 {
-    if( !m_frame->Prj().IsNullProject() )
+    wxString text = m_document->GetText();
+
+    if( text != m_textEditor->GetText() )
     {
-        wxFileName relFile = aBoard->GetFileName();
-        relFile.SetExt( FILEEXT::DesignRulesFileExtension );
+        m_textEditor->SetText( text );
+        m_textEditor->EmptyUndoBuffer();
 
-        wxFileName absFile( aBoard->GetProject()->AbsolutePath( relFile.GetFullName() ) );
-
-        if( absFile.FileExists() )
-        {
-            wxTextFile file( absFile.GetFullPath() );
-
-            if( file.Open() )
-            {
-                m_textEditor->ClearAll();
-
-                for ( wxString str = file.GetFirstLine(); !file.Eof(); str = file.GetNextLine() )
-                {
-                    ConvertSmartQuotesAndDashes( &str );
-                    m_textEditor->AddText( str << '\n' );
-                }
-
-                m_textEditor->EmptyUndoBuffer();
-
-                wxCommandEvent dummy;
-                OnCompile( dummy );
-            }
-        }
+        wxCommandEvent dummy;
+        OnCompile( dummy );
     }
+
+    m_originalText = m_textEditor->GetText();
 }

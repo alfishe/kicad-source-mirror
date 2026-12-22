@@ -41,18 +41,9 @@ std::vector<DRILL_OPERATION> EnumerateDrillOperations( const BOARD& aBoard,
 /**
  * Every drill span present on the board, through-holes first.
  * Shared with the drill writers so a per-span chart and a per-span drill file cannot disagree
- * about which spans exist. Pad backdrills are optional so NC drill retains its established spans.
+ * about which spans exist.
  */
-std::vector<DRILL_SPAN> EnumerateDrillSpans( const BOARD& aBoard, bool aPadBackdrills = false );
+std::vector<DRILL_SPAN> EnumerateDrillSpans( const BOARD& aBoard );
 
-/**
- * Whether a pad's hole is a slot rather than a round drill.
- *
- * One definition, because the drill writers, the chart and the IPC-2581 and ODB++ exporters
- * each used to decide this for themselves and did not agree. A pad whose drill shape is
- * circular but whose X and Y differ was a round hole to the drill files and a slot to the
- * exporters.
- */
-bool IsDrillSlot( const PAD& aPad );
 
 #endif // DRILL_ENUMERATOR_H

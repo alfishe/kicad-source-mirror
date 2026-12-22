@@ -29,6 +29,7 @@
 #include <view/view_controls.h>
 
 class COMMIT;
+class REFERENCE_IMAGE;
 class SHAPE_POLY_SET;
 
 /**
@@ -97,6 +98,43 @@ public:
                              std::vector<EDA_ITEM*>& aUpdatedItems ) = 0;
 
     /**
+     * Whether UpdateItem() writes every point back, so one call applies all of them.
+     *
+     * ApplyBlockDisplacement() below then calls it once instead of once per moved point.
+     * A behavior whose branches each handle one point must leave this false.
+     */
+    virtual bool UpdateItemAppliesAllPoints() const { return false; }
+
+    /**
+     * Write back several handles that a block drag moved at once.
+     *
+     * UpdateItem() is told about one handle at a time. Calling it once per handle works for
+     * most items, but not where its branches read values an earlier branch already changed.
+     * A dimension is the example. Writing its start and then its end repositions the text
+     * twice, each time from a different baseline, and the text drifts.
+     *
+     * Override this to write every handle in one pass. The default calls UpdateItem() per
+     * handle, which suits any behavior whose branches are independent.
+     *
+     * Read each handle's new position from the handle. Do not offset the item. A frame passes
+     * the total displacement since the drag began, not the step since the last frame, so an
+     * item offset once per frame runs away.
+     *
+     * @param aMoved The handles the block drag moved, already at their new positions.
+     */
+    virtual void ApplyBlockDisplacement( const std::vector<EDIT_POINT*>& aMoved, EDIT_POINTS& aPoints, COMMIT& aCommit,
+                                         std::vector<EDA_ITEM*>& aUpdatedItems )
+    {
+        for( EDIT_POINT* moved : aMoved )
+        {
+            UpdateItem( *moved, aPoints, aCommit, aUpdatedItems );
+
+            if( UpdateItemAppliesAllPoints() )
+                break;
+        }
+    }
+
+    /**
      * Get the 45-degree constrainer for the item, when the given point is moved.
      * Return std::nullopt if not, and the caller can decide.
      *
@@ -160,6 +198,12 @@ public:
     static void UpdateOutlineFromPoints( SHAPE_POLY_SET& aOutline, const EDIT_POINT& aEditedPoint,
                                          EDIT_POINTS& aPoints );
 
+    /**
+     * Remove the zero length segments left by an edit, unless that would strip the outline
+     * down to something that is no longer a polygon.
+     */
+    static void RemoveNullSegmentsIfPolygonSurvives( SHAPE_POLY_SET& aOutline );
+
     void MakePoints( EDIT_POINTS& aPoints ) override
     {
         BuildForPolyOutline( aPoints, m_polygon );
@@ -176,6 +220,8 @@ public:
     {
         UpdateOutlineFromPoints( m_polygon, aEditedPoint, aPoints );
     }
+
+    bool UpdateItemAppliesAllPoints() const override { return true; }
 
     void FinalizeItem( EDIT_POINTS& aPoints, COMMIT& aCommit ) override;
 
@@ -222,9 +268,11 @@ public:
                 m_shape.GetPolyShape(), aEditedPoint, aPoints );
     }
 
+    bool UpdateItemAppliesAllPoints() const override { return true; }
+
     void FinalizeItem( EDIT_POINTS& aPoints, COMMIT& aCommit ) override
     {
-        m_shape.GetPolyShape().RemoveNullSegments();
+        POLYGON_POINT_EDIT_BEHAVIOR::RemoveNullSegmentsIfPolygonSurvives( m_shape.GetPolyShape() );
     }
 
 private:
@@ -341,17 +389,17 @@ private:
 };
 
 
-/**                                                                                                                   
- * Edit behavior for ELLIPSE and ELLIPSE_ARC shapes.                                                                  
- *                                                                               
- * Closed ellipse: 3 handles (center, major-axis endpoint, minor-axis endpoint).                                      
- * Elliptical arc: 5 handles (the above + arc start + arc end).                  
- *                                                                                                                    
- * Drag semantics:                             
- *  - Center: translate the whole ellipse.                                                                            
- *  - Major-end: set major radius + rotation (rotation follows the drag vector's world angle).                        
+/**
+ * Edit behavior for ELLIPSE and ELLIPSE_ARC shapes.
+ *
+ * Closed ellipse: 3 handles (center, major-axis endpoint, minor-axis endpoint).
+ * Elliptical arc: 5 handles (the above + arc start + arc end).
+ *
+ * Drag semantics:
+ *  - Center: translate the whole ellipse.
+ *  - Major-end: set major radius + rotation (rotation follows the drag vector's world angle).
  *  - Minor-end: set minor radius only (rotation preserved; drag is projected onto the minor axis).
- *  - Arc start/end: set the respective parametric angles.                                                            
+ *  - Arc start/end: set the respective parametric angles.
  */
 class EDA_ELLIPSE_POINT_EDIT_BEHAVIOR : public POINT_EDIT_BEHAVIOR
 {
@@ -390,6 +438,57 @@ private:
 
     /// Inverse: the parametric angle of a world-space point relative to this ellipse.
     EDA_ANGLE parametricAngleOf( const VECTOR2I& aWorldPt ) const;
+};
+
+
+/**
+ * "Standard" reference image editing behavior.
+ *
+ * Works over the #REFERENCE_IMAGE basis of #PCB_REFERENCE_IMAGE and #SCH_BITMAP.
+ *
+ * The corner handles sit on the image's bounding box, because the raster is stored upright and
+ * only turned when it is drawn.  A cardinal rotation puts the box corners on the image corners;
+ * any other angle leaves them on the drawn extent.
+ *
+ * Drag semantics:
+ *  - Corner handles: resize the image.
+ *  - Origin handle: move the transform origin.
+ */
+class REFERENCE_IMAGE_POINT_EDIT_BEHAVIOR : public POINT_EDIT_BEHAVIOR
+{
+    enum REFIMG_POINTS
+    {
+        REFIMG_TOP_LEFT,
+        REFIMG_TOP_RIGHT,
+        REFIMG_BOT_RIGHT,
+        REFIMG_BOT_LEFT,
+        REFIMG_ORIGIN,
+        REFIMG_ROTATION,
+
+        REFIMG_MAX_POINTS,
+    };
+
+public:
+    /**
+     * @param aImage the image to edit.
+     * @param aMinSize the smallest width and height the image may be scaled to, in IU.
+     */
+    REFERENCE_IMAGE_POINT_EDIT_BEHAVIOR( REFERENCE_IMAGE& aImage, int aMinSize ) :
+            m_image( aImage ),
+            m_minSize( aMinSize )
+    {
+    }
+
+    void MakePoints( EDIT_POINTS& aPoints ) override;
+
+    bool UpdatePoints( EDIT_POINTS& aPoints ) override;
+
+    void UpdateItem( const EDIT_POINT& aEditedPoint, EDIT_POINTS& aPoints, COMMIT& aCommit,
+                     std::vector<EDA_ITEM*>& aUpdatedItems ) override;
+
+private:
+    REFERENCE_IMAGE& m_image;
+    int              m_minSize;
 };
 
 

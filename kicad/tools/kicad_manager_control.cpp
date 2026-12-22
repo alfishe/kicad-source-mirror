@@ -27,7 +27,16 @@
 #include <policy_keys.h>
 #include <kiway.h>
 #include <kicad_manager_frame.h>
+#include <core/json_serializers.h> // must precede any json+wxString use (job.h) in this TU
+#include <downgrade_target.h>
+#include <project_downgrade.h>
+#include <filesystem>
+#include <system_error>
+#include <wx/log.h>
+#include <wx/msgdlg.h>
 #include <kiplatform/policy.h>
+#include <dialogs/git/git_credentials_prompt.h>
+#include <git/kigit_platform.h>
 #include <kiplatform/secrets.h>
 #include <kiplatform/ui.h>
 #include <confirm.h>
@@ -44,13 +53,18 @@
 #include <tools/kicad_manager_actions.h>
 #include <tools/kicad_manager_control.h>
 #include <dialogs/panel_design_block_lib_table.h>
+#include <dialogs/dialog_downgrade_report.h>
+#include <dialogs/dialog_export_older_version.h>
 #include <dialogs/dialog_template_selector.h>
 #include <dialogs/git/dialog_git_repository.h>
-#include <git/git_clone_handler.h>
 #include <gestfich.h>
 #include <paths.h>
 #include <wx/dir.h>
+#include <wx/ffile.h>
 #include <wx/filedlg.h>
+#include <wx/filename.h>
+#include <wx/intl.h>
+#include <wx/utils.h>
 #include "dialog_pcm.h"
 #include <project/project_archiver.h>
 #include <project_tree_pane.h>
@@ -70,11 +84,12 @@ KICAD_MANAGER_CONTROL::KICAD_MANAGER_CONTROL() :
 
 void KICAD_MANAGER_CONTROL::Reset( RESET_REASON aReason )
 {
+    m_identityQuery.Cancel();
     m_frame = getEditFrame<KICAD_MANAGER_FRAME>();
 }
 
 
-wxFileName KICAD_MANAGER_CONTROL::newProjectDirectory( wxString* aFileName, bool isRepo )
+wxFileName KICAD_MANAGER_CONTROL::newProjectDirectory( wxString* aFileName, bool isRepo, bool* aCreated )
 {
     wxString default_filename = aFileName ? *aFileName : wxString();
 
@@ -128,6 +143,9 @@ wxFileName KICAD_MANAGER_CONTROL::newProjectDirectory( wxString* aFileName, bool
             DisplayErrorMessage( m_frame, msg );
             return wxFileName();
         }
+
+        if( aCreated )
+            *aCreated = true;
     }
     else if( directory.HasFiles() )
     {
@@ -156,20 +174,21 @@ int KICAD_MANAGER_CONTROL::NewProject( const TOOL_EVENT& aEvent )
     wxString userTemplatesPath;
     wxString systemTemplatesPath;
 
-    auto resolveTemplateDir = []( const wxString& aValue ) -> wxString
-    {
-        wxString resolved = ExpandEnvVarSubstitutions( aValue, nullptr );
+    auto resolveTemplateDir =
+            []( const wxString& aValue ) -> wxString
+            {
+                wxString resolved = ExpandEnvVarSubstitutions( aValue, nullptr );
 
-        // Skip values with unresolved references so we don't seed the selector with a
-        // bogus path that doesn't exist on disk.
-        if( resolved.Contains( wxT( "${" ) ) || resolved.Contains( wxT( "$(" ) ) )
-            return wxEmptyString;
+                // Skip values with unresolved references so we don't seed the selector with a
+                // bogus path that doesn't exist on disk.
+                if( resolved.Contains( wxT( "${" ) ) || resolved.Contains( wxT( "$(" ) ) )
+                    return wxEmptyString;
 
-        wxFileName templatePath;
-        templatePath.AssignDir( resolved );
-        templatePath.Normalize( FN_NORMALIZE_FLAGS | wxPATH_NORM_ENV_VARS );
-        return templatePath.GetFullPath();
-    };
+                wxFileName templatePath;
+                templatePath.AssignDir( resolved );
+                templatePath.Normalize( FN_NORMALIZE_FLAGS | wxPATH_NORM_ENV_VARS );
+                return templatePath.GetFullPath();
+            };
 
     ENV_VAR_MAP_CITER itUser = Pgm().GetLocalEnvVariables().find( "KICAD_USER_TEMPLATE_DIR" );
 
@@ -400,37 +419,48 @@ int KICAD_MANAGER_CONTROL::NewFromRepository( const TOOL_EVENT& aEvent )
         return -1;
 
     wxString   project_name = dlg.GetRepoName();
-    wxFileName pro = newProjectDirectory( &project_name, true );
+    bool       created = false;
+    wxFileName pro = newProjectDirectory( &project_name, true, &created );
 
     if( !pro.IsOk() )
         return -1;
 
-    PROJECT_TREE_PANE *pane = static_cast<PROJECT_TREE_PANE*>( m_frame->GetToolCanvas() );
+    // No open project owns the repository being cloned, so use a scratch session.
+    KIGIT_COMMON cloneCommon( nullptr );
 
+    // Only once a server accepts the password, so a typo never reaches the keychain
+    cloneCommon.SaveWhenAccepted(
+            []( const wxString& aUrl, const wxString& aUsername, const wxString& aPassword )
+            {
+                KIGIT::SaveCredentialAsync( aUrl, aUsername, aPassword );
+            } );
 
-    GIT_CLONE_HANDLER cloneHandler( pane->m_TreeProject->GitCommon() );
-    pane->m_TreeProject->GitCommon()->SetCancelled( false );
-
-    cloneHandler.SetRemote( dlg.GetFullURL() );
-    cloneHandler.SetClonePath( pro.GetPath() );
-    cloneHandler.SetUsername( dlg.GetUsername() );
-    cloneHandler.SetPassword( dlg.GetPassword() );
-    cloneHandler.SetSSHKey( dlg.GetRepoSSHPath() );
-
-    cloneHandler.SetProgressReporter( std::make_unique<WX_PROGRESS_REPORTER>( m_frame, _( "Clone Repository" ), 1,
-                                                                              PR_NO_ABORT ) );
-
-    if( !cloneHandler.PerformClone() )
+    if( KIGIT::CloneWithPrompts( m_frame, cloneCommon, dlg.GetRepoURL(), pro.GetPath(), dlg.GetUsername(),
+                                 dlg.GetPassword(), dlg.GetRepoSSHPath() )
+        != KIGIT::CLONE_OUTCOME::CLONED )
     {
-        DisplayErrorMessage( m_frame, cloneHandler.GetErrorString() );
+        // Not recursive, so a folder that holds anything is left alone, and that is not worth a log box
+        if( created )
+        {
+            wxLogNull quiet;
+            pro.Rmdir();
+        }
+
         return -1;
     }
 
-    std::vector<wxString> projects = cloneHandler.GetProjectDirs();
+    std::vector<wxString> projects = cloneCommon.GetProjectDirs();
+
+    // The project opens its own handle when it loads below, this one is done.
+    git_repository_free( cloneCommon.GetRepo() );
+    cloneCommon.SetRepo( nullptr );
 
     if( projects.empty() )
     {
-        DisplayErrorMessage( m_frame, _( "No project files were found in the repository." ) );
+        DisplayErrorMessage( m_frame, wxString::Format( _( "The repository has no KiCad project to open. Its files "
+                                                           "were cloned to '%s', which can be deleted if they are "
+                                                           "not needed." ),
+                                                        pro.GetPath() ) );
         return -1;
     }
 
@@ -439,9 +469,45 @@ int KICAD_MANAGER_CONTROL::NewFromRepository( const TOOL_EVENT& aEvent )
     wxString dest = pro.GetPath() + wxFileName::GetPathSeparator() + projects.front();
     m_frame->LoadProject( dest );
 
-    KIPLATFORM::SECRETS::StoreSecret( dlg.GetRepoURL(), dlg.GetUsername(), dlg.GetPassword() );
+    // A machine cloning for the first time usually has no git identity yet. Asking now makes
+    // the first commit work instead of failing.
+    struct IDENTITY_RESULT
+    {
+        bool                read = false;
+        KIGIT::GIT_IDENTITY identity;
+    };
+
+    auto common = Prj().GetGitCommon();
+    auto identity = std::make_shared<IDENTITY_RESULT>();
+
+    m_identityQuery.Run(
+            common,
+            [identity]( KIGIT_COMMON& aCommon )
+            {
+                identity->identity = KIGIT::ReadGitIdentity( aCommon );
+                identity->read = true;
+            },
+            [this, common, identity]()
+            {
+                if( !identity->read || !m_frame || m_frame->IsBeingDeleted() || !common || common->IsShuttingDown()
+                    || Prj().GetGitCommon() != common || !Pgm().GetCommonSettings()->m_Git.enableGit
+                    || Prj().GetLocalSettings().m_GitIntegrationDisabled )
+                {
+                    return;
+                }
+
+                KIGIT::EnsureGitIdentity( m_frame, m_frame, common, identity->identity );
+            } );
+
     Prj().GetLocalSettings().m_GitRepoUsername = dlg.GetUsername();
     Prj().GetLocalSettings().m_GitSSHKey = dlg.GetRepoSSHPath();
+
+    // The session attached when the project loaded, so it takes nothing more from the settings.
+    if( common )
+    {
+        common->SetUsername( dlg.GetUsername() );
+        common->ReplaceSSHKey( dlg.GetRepoSSHPath() );
+    }
 
     if( dlg.GetRepoType() == KIGIT_COMMON::GIT_CONN_TYPE::GIT_CONN_SSH )
         Prj().GetLocalSettings().m_GitRepoType = "ssh";
@@ -590,7 +656,7 @@ int KICAD_MANAGER_CONTROL::ArchiveProject( const TOOL_EVENT& aEvent )
     if( !dir.IsOpened() )   // wxWidgets display a error message on issue.
         return 0;
 
-    STATUSBAR_REPORTER reporter( m_frame->GetStatusBar(), 1 );
+    STATUSBAR_REPORTER reporter( m_frame->GetStatusBar(), 2 );
     PROJECT_ARCHIVER archiver;
 
     archiver.Archive( currdirname, zipFile.GetFullPath(), reporter, true, true );
@@ -601,6 +667,160 @@ int KICAD_MANAGER_CONTROL::ArchiveProject( const TOOL_EVENT& aEvent )
 int KICAD_MANAGER_CONTROL::UnarchiveProject( const TOOL_EVENT& aEvent )
 {
     m_frame->UnarchiveFiles();
+    return 0;
+}
+
+
+int KICAD_MANAGER_CONTROL::ExportForOlderVersion( const TOOL_EVENT& aEvent )
+{
+    wxFileName proFn( Prj().GetProjectFullName() );
+    wxString   projectDir = proFn.GetPath();
+    wxString   projectName = proFn.GetName();
+
+    // The export reads the files on disk, so it should match what is on screen.
+    KIWAY_PLAYER* schFrame = m_frame->Kiway().Player( FRAME_SCH, false );
+    KIWAY_PLAYER* pcbFrame = m_frame->Kiway().Player( FRAME_PCB_EDITOR, false );
+
+    if( ( schFrame && schFrame->IsContentModified() ) || ( pcbFrame && pcbFrame->IsContentModified() ) )
+    {
+        int answer =
+                wxMessageBox( _( "You have unsaved changes. Save them before exporting?" ),
+                              _( "Export for Older KiCad Version" ), wxYES_NO | wxCANCEL | wxICON_WARNING, m_frame );
+
+        if( answer == wxCANCEL )
+            return 0;
+
+        if( answer == wxYES )
+        {
+            // The handlers set the payload only when the save actually happened. A failed or
+            // cancelled save must not export stale files behind a success message.
+            if( schFrame && schFrame->IsContentModified() )
+            {
+                std::string payload;
+                m_frame->Kiway().ExpressMail( FRAME_SCH, MAIL_SCH_SAVE, payload );
+
+                if( payload != "success" )
+                {
+                    wxMessageBox( _( "The schematic was not saved. Nothing was exported." ),
+                                  _( "Export for Older KiCad Version" ), wxOK | wxICON_ERROR, m_frame );
+                    return 0;
+                }
+            }
+
+            if( pcbFrame && pcbFrame->IsContentModified() )
+            {
+                std::string payload;
+                m_frame->Kiway().ExpressMail( FRAME_PCB_EDITOR, MAIL_PCB_SAVE, payload );
+
+                if( payload != "success" )
+                {
+                    wxMessageBox( _( "The board was not saved. Nothing was exported." ),
+                                  _( "Export for Older KiCad Version" ), wxOK | wxICON_ERROR, m_frame );
+                    return 0;
+                }
+            }
+        }
+    }
+
+    // The export converts the saved project-local library files, which the library editors do
+    // not save through the mails above.
+    KIWAY_PLAYER* symFrame = m_frame->Kiway().Player( FRAME_SCH_SYMBOL_EDITOR, false );
+    KIWAY_PLAYER* fpFrame = m_frame->Kiway().Player( FRAME_FOOTPRINT_EDITOR, false );
+
+    if( ( symFrame && symFrame->IsContentModified() ) || ( fpFrame && fpFrame->IsContentModified() ) )
+    {
+        if( wxMessageBox( _( "A library editor has unsaved changes. The export uses the last saved "
+                             "library files. Continue?" ),
+                          _( "Export for Older KiCad Version" ), wxYES_NO | wxICON_WARNING, m_frame )
+            != wxYES )
+        {
+            return 0;
+        }
+    }
+
+    const std::vector<DOWNGRADE_TARGET>& targets = GetDowngradeTargets();
+    wxArrayString                        names;
+
+    for( const DOWNGRADE_TARGET& target : targets )
+        names.Add( target.m_name );
+
+    // Probe against the oldest target. It drops the most, so its variant list covers the
+    // picker no matter which target the user chooses.
+    const wxString&       probeTarget = targets.back().m_name;
+    COMPATIBILITY_REPORT  probeReport;
+    wxString              error;
+    std::vector<wxString> foundVariants;
+
+    if( !ClassifyProjectForDowngrade( m_frame->Kiway(), projectDir, projectName, probeTarget, probeReport, error,
+                                      &foundVariants ) )
+    {
+        wxMessageBox( error, _( "Export for Older KiCad Version" ), wxOK | wxICON_ERROR, m_frame );
+        return 0;
+    }
+
+    wxArrayString variantNames;
+
+    for( const wxString& name : foundVariants )
+        variantNames.Add( name );
+
+    DIALOG_EXPORT_OLDER_VERSION setupDlg( m_frame, names, variantNames );
+
+    if( setupDlg.ShowModal() != wxID_OK )
+        return 0;
+
+    wxString target = setupDlg.GetTarget();
+    bool     dropInsteadOfApproximate = setupDlg.GetDropInsteadOfApproximate();
+    wxString variant = setupDlg.GetVariant();
+
+    // A self-contained subfolder so we never write into the folder the user picked directly.
+    wxString destDir = setupDlg.GetPath() + wxFileName::GetPathSeparator() + projectName;
+
+    // Early feedback only. The export enforces this again when it creates the folder.
+    std::error_code ec;
+
+    if( std::filesystem::exists( destDir.ToStdWstring(), ec )
+        && !std::filesystem::is_empty( destDir.ToStdWstring(), ec ) )
+    {
+        wxMessageBox( wxString::Format( _( "The folder '%s' is not empty. Choose a location where it "
+                                           "does not exist yet." ),
+                                        destDir ),
+                      _( "Export for Older KiCad Version" ), wxOK | wxICON_ERROR, m_frame );
+        return 0;
+    }
+
+    COMPATIBILITY_REPORT report;
+    foundVariants.clear();
+
+    // The probe used the base design and default approximation policy.
+    if( target == probeTarget && !dropInsteadOfApproximate && variant.IsEmpty() )
+    {
+        report = probeReport;
+        foundVariants.assign( variantNames.begin(), variantNames.end() );
+    }
+    else if( !ClassifyProjectForDowngrade( m_frame->Kiway(), projectDir, projectName, target, report, error,
+                                           &foundVariants, dropInsteadOfApproximate, variant ) )
+    {
+        wxMessageBox( error, _( "Export for Older KiCad Version" ), wxOK | wxICON_ERROR, m_frame );
+        return 0;
+    }
+
+    if( report.IsBlocked() || report.IsLossy() )
+    {
+        DIALOG_DOWNGRADE_REPORT reportDlg( m_frame, target, report );
+
+        if( reportDlg.ShowModal() != wxID_OK || report.IsBlocked() )
+            return 0;
+    }
+
+    if( !ExportProjectForDowngrade( m_frame->Kiway(), projectDir, projectName, target, destDir, error, variant,
+                                    dropInsteadOfApproximate ) )
+    {
+        wxMessageBox( error, _( "Export for Older KiCad Version" ), wxOK | wxICON_ERROR, m_frame );
+        return 0;
+    }
+
+    wxMessageBox( wxString::Format( _( "Exported to '%s'." ), destDir ), _( "Export for Older KiCad Version" ),
+                  wxOK | wxICON_INFORMATION, m_frame );
     return 0;
 }
 
@@ -622,6 +842,13 @@ int KICAD_MANAGER_CONTROL::RestoreLocalHistory( const TOOL_EVENT& aEvent )
 int KICAD_MANAGER_CONTROL::ToggleLocalHistory( const TOOL_EVENT& aEvent )
 {
     m_frame->ToggleLocalHistory();
+    return 0;
+}
+
+
+int KICAD_MANAGER_CONTROL::ToggleGitCommitPane( const TOOL_EVENT& aEvent )
+{
+    m_frame->ToggleGitCommitPane();
     return 0;
 }
 
@@ -698,8 +925,8 @@ int KICAD_MANAGER_CONTROL::SaveProjectAs( const TOOL_EVENT& aEvent )
     const wxString&   newProjectName = newProjectDir.GetDirs().Last();
     wxDir             currentProjectDir( currentProjectDirPath );
 
-    PROJECT_TREE_TRAVERSER traverser( m_frame, currentProjectDirPath, currentProjectName,
-                                     newProjectDirPath, newProjectName );
+    PROJECT_TREE_TRAVERSER traverser( m_frame, currentProjectDirPath, currentProjectName, newProjectDirPath,
+                                      newProjectName );
 
     currentProjectDir.Traverse( traverser );
 
@@ -759,21 +986,10 @@ int KICAD_MANAGER_CONTROL::ShowPlayer( const TOOL_EVENT& aEvent )
 
     REENTRANCY_GUARD guard( &m_inShowPlayer );
 
-    try
-    {
-        player = m_frame->Kiway().Player( playerType, true );
-    }
-    catch( const IO_ERROR& err )
-    {
-        wxLogError( _( "Application failed to load:\n" ) + err.What() );
-        return -1;
-    }
+    player = m_frame->Kiway().Player( playerType, true );
 
-    if ( !player )
-    {
-        wxLogError( _( "Application cannot start." ) );
+    if( !player )
         return -1;
-    }
 
     if( !player->IsVisible() )   // A hidden frame might not have the document loaded.
     {
@@ -852,8 +1068,6 @@ int KICAD_MANAGER_CONTROL::Execute( const TOOL_EVENT& aEvent )
 
     if( aEvent.IsAction( &KICAD_MANAGER_ACTIONS::viewGerbers ) )
         execFile = GERBVIEW_EXE;
-    else if( aEvent.IsAction( &KICAD_MANAGER_ACTIONS::convertImage ) )
-        execFile = BITMAPCONVERTER_EXE;
     else if( aEvent.IsAction( &KICAD_MANAGER_ACTIONS::showCalculator ) )
         execFile = PCB_CALCULATOR_EXE;
     else if( aEvent.IsAction( &KICAD_MANAGER_ACTIONS::editDrawingSheet ) )
@@ -902,12 +1116,6 @@ int KICAD_MANAGER_CONTROL::ShowPluginManager( const TOOL_EVENT& aEvent )
 
     const std::unordered_set<PCM_PACKAGE_TYPE>& changed = pcm.GetChangedPackageTypes();
 
-    if( changed.count( PCM_PACKAGE_TYPE::PT_PLUGIN ) || changed.count( PCM_PACKAGE_TYPE::PT_FAB ) )
-    {
-        std::string payload = "";
-        m_frame->Kiway().ExpressMail( FRAME_PCB_EDITOR, MAIL_RELOAD_PLUGINS, payload );
-    }
-
     KICAD_SETTINGS* settings = GetAppSettings<KICAD_SETTINGS>( "kicad" );
 
     if( changed.count( PCM_PACKAGE_TYPE::PT_LIBRARY )
@@ -954,9 +1162,11 @@ void KICAD_MANAGER_CONTROL::setTransitions()
 
     Go( &KICAD_MANAGER_CONTROL::ArchiveProject,     KICAD_MANAGER_ACTIONS::archiveProject.MakeEvent() );
     Go( &KICAD_MANAGER_CONTROL::UnarchiveProject,   KICAD_MANAGER_ACTIONS::unarchiveProject.MakeEvent() );
+    Go( &KICAD_MANAGER_CONTROL::ExportForOlderVersion, ACTIONS::exportForOlderVersion.MakeEvent() );
     Go( &KICAD_MANAGER_CONTROL::ExploreProject,     KICAD_MANAGER_ACTIONS::openProjectDirectory.MakeEvent() );
     Go( &KICAD_MANAGER_CONTROL::RestoreLocalHistory, KICAD_MANAGER_ACTIONS::restoreLocalHistory.MakeEvent() );
     Go( &KICAD_MANAGER_CONTROL::ToggleLocalHistory, KICAD_MANAGER_ACTIONS::showLocalHistory.MakeEvent() );
+    Go( &KICAD_MANAGER_CONTROL::ToggleGitCommitPane, ACTIONS::showGitCommitPane.MakeEvent() );
 
     Go( &KICAD_MANAGER_CONTROL::Refresh,            ACTIONS::zoomRedraw.MakeEvent() );
     Go( &KICAD_MANAGER_CONTROL::UpdateMenu,         ACTIONS::updateMenu.MakeEvent() );
@@ -965,8 +1175,7 @@ void KICAD_MANAGER_CONTROL::setTransitions()
     Go( &KICAD_MANAGER_CONTROL::ShowPlayer,         KICAD_MANAGER_ACTIONS::editSymbols.MakeEvent() );
     Go( &KICAD_MANAGER_CONTROL::ShowPlayer,         KICAD_MANAGER_ACTIONS::editPCB.MakeEvent() );
     Go( &KICAD_MANAGER_CONTROL::ShowPlayer,         KICAD_MANAGER_ACTIONS::editFootprints.MakeEvent() );
-    Go( &KICAD_MANAGER_CONTROL::Execute,            KICAD_MANAGER_ACTIONS::viewGerbers.MakeEvent() );
-    Go( &KICAD_MANAGER_CONTROL::Execute,            KICAD_MANAGER_ACTIONS::convertImage.MakeEvent() );
+    Go( &KICAD_MANAGER_CONTROL::Execute, KICAD_MANAGER_ACTIONS::viewGerbers.MakeEvent() );
     Go( &KICAD_MANAGER_CONTROL::Execute,            KICAD_MANAGER_ACTIONS::showCalculator.MakeEvent() );
     Go( &KICAD_MANAGER_CONTROL::Execute,            KICAD_MANAGER_ACTIONS::editDrawingSheet.MakeEvent() );
     Go( &KICAD_MANAGER_CONTROL::Execute,            KICAD_MANAGER_ACTIONS::openTextEditor.MakeEvent() );

@@ -32,6 +32,7 @@
 #endif
 
 #include <libeval_compiler/libeval_compiler.h>
+#include <libeval/numeric_evaluator.h>
 
 /* The (generated) lemon parser is written in C.
  * In order to keep its symbol from the global namespace include the parser code with
@@ -345,6 +346,7 @@ bool COMPILER::Compile( const wxString& aString, UCODE* aCode, CONTEXT* aPreflig
 
     m_tree = nullptr;
     m_parseFinished = false;
+    m_errorStatus.pendingError = false;
     T_TOKEN tok( defaultToken );
 
     libeval_dbg(0, "str: '%s' empty: %d\n", aString.c_str(), !!aString.empty() );
@@ -468,39 +470,47 @@ bool COMPILER::lexDefault( T_TOKEN& aToken )
         return true;
     }
 
-    auto isDecimalSeparator =
-            [&]( wxUniChar ch ) -> bool
-            {
-                return ( ch == m_localeDecimalSeparator || ch == '.' || ch == ',' );
-            };
-
     // Lambda: get value as string, store into clToken.token and update current index.
     auto extractNumber =
-            [&]()
+            [&]( double* aScaler )
             {
                 bool      haveSeparator = false;
+                bool      haveDigit = false;
+                double    siScaler = 1.0;
                 wxUniChar ch = m_tokenizer.GetChar();
+
+                auto isDecimalSeparator =
+                        [&]( wxUniChar c ) -> bool
+                        {
+                            // Infix only between digits so 4k7 scales while 5mm and 100ps keep their units
+                            bool allowInfix = haveDigit && wxIsdigit( m_tokenizer.GetChar( 1 ) );
+
+                            return NUMERIC_EVALUATOR::IsDecimalSeparator( ch, m_localeDecimalSeparator, allowInfix );
+                        };
 
                 do
                 {
-                    if( isDecimalSeparator( ch ) && haveSeparator )
-                        break;
-
-                    current.append( 1, ch );
-
                     if( isDecimalSeparator( ch ) )
-                        haveSeparator = true;
+                    {
+                        if( haveSeparator )
+                            break;
+                        else
+                            haveSeparator = true;
+
+                        if( NUMERIC_EVALUATOR::IsOldSchoolDecimalSeparator( ch, &siScaler ) )
+                            *aScaler = siScaler;
+
+                        current.append( 1, m_localeDecimalSeparator );
+                    }
+                    else
+                    {
+                        haveDigit = true;
+                        current.append( 1, ch );
+                    }
 
                     m_tokenizer.NextChar();
                     ch = m_tokenizer.GetChar();
                 } while( isdigit( ch ) || isDecimalSeparator( ch ) );
-
-                // Ensure that the systems decimal separator is used
-                for( int i = current.length(); i; i-- )
-                {
-                    if( isDecimalSeparator( current[i - 1] ) )
-                        current[i - 1] = m_localeDecimalSeparator;
-                }
             };
 
     int ch;
@@ -525,8 +535,13 @@ bool COMPILER::lexDefault( T_TOKEN& aToken )
     else if( isdigit( ch ) )
     {
         // VALUE
-        extractNumber();
+        double siScaler = 1.0;
+        extractNumber( &siScaler );
         retval.token = G_VALUE;
+
+        if( siScaler != 1.0 )
+            current = wxString::Format( wxT( "%.10f" ), wxAtof( current ) * siScaler );
+
         retval.value.str = new wxString( current );
     }
     else if( ( convertFrom = resolveUnits() ) >= 0 )
@@ -701,6 +716,17 @@ void CONTEXT::ReportError( const wxString& aErrorMsg )
     if( m_errorCallback )
         m_errorCallback( aErrorMsg, -1 );
 }
+
+
+void CONTEXT::stackOverflow()
+{
+    ReportError( _( "Expression evaluation stack overflow" ) );
+    throw STACK_OVERFLOW{};
+}
+
+#if defined( __MINGW64__ ) // needed on MINGW to avoid a link issue
+constexpr int CONTEXT::STACK_CAPACITY;
+#endif
 
 
 void COMPILER::reportError( COMPILATION_STAGE stage, const wxString& aErrorMsg, int aPos )
@@ -978,12 +1004,21 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
                     wxString functionName = formatNode( node->leaf[1]->leaf[0] );
                     auto  func = aCode->CreateFuncCall( functionName );
                     std::vector<TREE_NODE*> params = squashParamList( node->leaf[1]->leaf[1] );
+                    std::optional<size_t>   argCount = aCode->GetFuncArgCount( functionName );
+                    bool                    argCountOk = !argCount || params.size() == *argCount;
 
                     libeval_dbg( 10, "emit func call: %s\n", functionName );
 
                     if( !func )
                     {
                         msg.Printf( _( "Unrecognized function '%s'" ), functionName );
+                        reportError( CST_CODEGEN, msg, node->leaf[0]->srcPos + 1 );
+                    }
+                    else if( !argCountOk )
+                    {
+                        msg.Printf( wxPLURAL( "Function '%s' takes %d argument", "Function '%s' takes %d arguments",
+                                              (int) *argCount ),
+                                    functionName, (int) *argCount );
                         reportError( CST_CODEGEN, msg, node->leaf[0]->srcPos + 1 );
                     }
 
@@ -995,16 +1030,11 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
                                 return param->op == TR_STRING || param->op == TR_NUMBER;
                             } );
 
-                    if( func && literalArgs )
+                    if( func && argCountOk && literalArgs )
                     {
-                        for( TREE_NODE* pnode : params )
-                        {
-                            VALUE*   param = aPreflightContext->AllocValue();
-                            param->Set( formatNode( pnode ) );
-                            aPreflightContext->Push( param );
-                        }
+                        bool overflow = false;
 
-                        aPreflightContext->SetErrorCallback(
+                        auto previousCallback = aPreflightContext->ExchangeErrorCallback(
                                 [&]( const wxString& aMessage, int aOffset )
                                 {
                                     size_t loc = node->leaf[1]->leaf[1]->srcPos;
@@ -1013,12 +1043,31 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
 
                         try
                         {
+                            for( TREE_NODE* pnode : params )
+                            {
+                                VALUE* param = aPreflightContext->AllocValue();
+                                param->Set( formatNode( pnode ) );
+                                aPreflightContext->Push( param );
+                            }
+
                             func( aPreflightContext, vref.get() );
                             aPreflightContext->Pop();           // return value
+                        }
+                        catch( const CONTEXT::STACK_OVERFLOW& )
+                        {
+                            overflow = true;
                         }
                         catch( ... )
                         {
                         }
+
+                        // Each preflight checks one call.
+                        // Also reset the error callback, so we don't leak the local variables
+                        aPreflightContext->ClearStack();
+                        aPreflightContext->SetErrorCallback( std::move( previousCallback ) );
+
+                        if( overflow )
+                            return false;
                     }
 
                     node->leaf[0]->isVisited = true;
@@ -1133,6 +1182,16 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
             break;
         }
 
+        case TR_ARG_LIST:
+            // Lists consumed by a function call never reach here; a bare one would leave
+            // every operand on the evaluation stack
+            reportError( CST_CODEGEN, _( "Unexpected argument list outside a function call" ), node->srcPos );
+            node->SetUop( TR_UOP_PUSH_VALUE, 0.0, EDA_UNITS::UNSCALED );
+            node->leaf[0]->isVisited = true;
+            node->leaf[1]->isVisited = true;
+            node->isTerminal = true;
+            break;
+
         default:
             node->SetUop( node->op );
             node->isTerminal = ( !node->leaf[0] || node->leaf[0]->isVisited )
@@ -1184,6 +1243,8 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
         stack.pop_back();
     }
 
+    bool ok = !m_errorStatus.pendingError;
+
     // Report the common error condition of a single numeric value with no units (which will result in
     // nanometers, and rarely leads to anything useful).
     // Reporting missing units with multiple numeric values is far more complicated as we have to
@@ -1197,7 +1258,7 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
 
     libeval_dbg(2,"dump: \n%s\n", aCode->Dump().c_str() );
 
-    return true;
+    return ok;
 }
 
 
@@ -1279,19 +1340,37 @@ int UOP::Exec( CONTEXT* ctx )
 
     if( m_op & TR_OP_BINARY_MASK )
     {
+        LIBEVAL::VALUE  autoConverted;
         LIBEVAL::VALUE* arg2 = ctx->Pop();
         LIBEVAL::VALUE* arg1 = ctx->Pop();
         double          result;
 
-        if( ctx->HasErrorCallback() )
+        if( arg1 && arg1->GetType() == VT_STRING && arg2 && arg2->GetType() == VT_NUMERIC )
         {
-            if( arg1 && arg1->GetType() == VT_STRING && arg2 && arg2->GetType() == VT_NUMERIC )
+            double doubleVal;
+
+            if( !arg1->StringIsLiteral() && QuacksLikeADuck( arg1->AsString(), &doubleVal ) )
+            {
+                autoConverted = LIBEVAL::VALUE( doubleVal );
+                arg1 = &autoConverted;
+            }
+            else if( ctx->HasErrorCallback() )
             {
                 ctx->ReportError( wxString::Format( _( "Type mismatch between '%s' and %lf" ),
                                                     arg1->AsString(),
                                                     arg2->AsDouble() ) );
             }
-            else if( arg1 && arg1->GetType() == VT_NUMERIC && arg2 && arg2->GetType() == VT_STRING )
+        }
+        else if( arg1 && arg1->GetType() == VT_NUMERIC && arg2 && arg2->GetType() == VT_STRING )
+        {
+            double doubleVal;
+
+            if( !arg2->StringIsLiteral() && QuacksLikeADuck( arg2->AsString(), &doubleVal ) )
+            {
+                autoConverted = LIBEVAL::VALUE( doubleVal );
+                arg2 = &autoConverted;
+            }
+            else if( ctx->HasErrorCallback() )
             {
                 ctx->ReportError( wxString::Format( _( "Type mismatch between %lf and '%s'" ),
                                                     arg1->AsDouble(),
@@ -1445,8 +1524,9 @@ VALUE* UCODE::Run( CONTEXT* ctx )
                 op->Exec( ctx );
         }
     }
-    catch(...)
+    catch( ... )
     {
+        ctx->ClearStack();
         // rules which fail outright should not be fired; return 0/false
         return ctx->StoreValue( new VALUE( 0 ) );
     }
@@ -1455,17 +1535,22 @@ VALUE* UCODE::Run( CONTEXT* ctx )
     {
         return ctx->Pop();
     }
-    else
-    {
-        // If stack is corrupted after execution it suggests a problem with the compiler, not
-        // the rule....
 
-        // do not use "assert"; it crashes outright on OSX
-        wxASSERT( ctx->SP() == 1 );
+    // Extra function arguments can leave values on the stack even without an overflow.
+    ctx->ClearStack();
+    ctx->ReportError( _( "Malformed expression" ) );
+    return ctx->StoreValue( new VALUE( 0 ) );
+}
 
-        // non-well-formed rules should not be fired on a release build
-        return ctx->StoreValue( new VALUE( 0 ) );
-    }
+
+std::optional<wxString> EscapeStringLiteral( const wxString& aText )
+{
+    if( aText.EndsWith( wxS( "\\" ) ) )
+        return std::nullopt;
+
+    wxString escaped = aText;
+    escaped.Replace( wxS( "'" ), wxS( "\\'" ) );
+    return escaped;
 }
 
 

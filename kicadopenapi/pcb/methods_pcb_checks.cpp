@@ -26,6 +26,7 @@
 #include <drc/drc_item.h>
 #include <drc/drc_report.h>
 #include <footprint.h>
+#include <hash.h>
 #include <footprint_library_adapter.h>
 #include <kicadopenapi_checks.h>
 #include <kicadopenapi_jobs.h>
@@ -47,11 +48,12 @@ bool KopenapiDesignRulesFromDisk( BOARD* aBoard, std::string* aError )
         bool       exists = false;
         wxLongLong size = 0;
         wxDateTime modified;
+        size_t     keepouts = 0;   ///< the rule areas the implicit rules are built from
 
         bool operator==( const STAMP& aOther ) const
         {
             return path == aOther.path && exists == aOther.exists && size == aOther.size
-                   && ( !exists || modified == aOther.modified );
+                   && keepouts == aOther.keepouts && ( !exists || modified == aOther.modified );
         }
     };
 
@@ -74,6 +76,27 @@ bool KopenapiDesignRulesFromDisk( BOARD* aBoard, std::string* aError )
         now.modified = file.GetModificationTime();
     }
 
+    // The engine keeps a rule per rule area, with a pointer to it: one drawn, changed or deleted compiles them again
+    auto addArea = [&]( const ZONE* aZone )
+    {
+        if( !aZone->GetIsRuleArea() || !aZone->HasKeepoutParametersSet() )
+            return;
+
+        hash_combine( now.keepouts, aZone, aZone->m_Uuid.Hash(), aZone->GetZoneName().ToStdString( wxConvUTF8 ),
+                      aZone->GetLayerSet().FmtHex(), aZone->GetDoNotAllowTracks(),
+                      aZone->GetDoNotAllowVias(), aZone->GetDoNotAllowPads(), aZone->GetDoNotAllowFootprints(),
+                      aZone->GetDoNotAllowZoneFills() );
+    };
+
+    for( const ZONE* zone : aBoard->Zones() )
+        addArea( zone );
+
+    for( const FOOTPRINT* footprint : aBoard->Footprints() )
+    {
+        for( const ZONE* zone : footprint->Zones() )
+            addArea( zone );
+    }
+
     std::lock_guard<std::mutex> lock( s_mutex );
     auto                        it = s_loaded.find( aBoard );
 
@@ -94,7 +117,7 @@ bool KopenapiDesignRulesFromDisk( BOARD* aBoard, std::string* aError )
         return false;
     }
 
-    if( it != s_loaded.end() )
+    if( it != s_loaded.end() && it->second.keepouts == now.keepouts )
         wxLogMessage( "kicadopenapi: design rules %s changed on disk: read again", now.path );
 
     s_loaded[aBoard] = now;
@@ -197,7 +220,7 @@ static KOPENAPI_RESULT h_pcb_drc( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
     for( int code = DRCE_FIRST; code <= DRCE_LAST; ++code )
         severityOf[code] = board->GetDesignSettings().GetSeverity( code );
 
-    const int                    providers = (int) engine->GetTestProviders().size();
+    const int                    providers = (int) engine->GetProviders().size();
     std::atomic<int>             errors{ 0 }, warnings{ 0 };
     DRC_PROVIDER_WATCH           watch;
 

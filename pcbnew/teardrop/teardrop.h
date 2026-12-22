@@ -26,9 +26,11 @@
 #include <tool/tool_manager.h>
 #include <board.h>
 #include <drc/drc_rtree.h>
+#include <geometry/rtree/dynamic_rtree.h>
 #include "teardrop_parameters.h"
 
 class BOARD;
+class PAD;
 class PCB_TRACK;
 class ZONE;
 
@@ -96,6 +98,12 @@ public:
     TEARDROP_MANAGER( BOARD* aBoard, TOOL_MANAGER* aToolManager );
 
     /**
+     * @return false when the board has no teardrops and neither it nor \a aPendingItems enables
+     *         any, so removing and updating teardrops cannot change anything.
+     */
+    bool InUse( const std::vector<BOARD_ITEM*>& aPendingItems ) const;
+
+    /**
      * Remove teardrops on dirty pads, vias or tracks, and any whose neighbouring copper moved,
      * dirtying the anchors of the latter.  Call this BEFORE connectivity is updated.
      */
@@ -107,6 +115,21 @@ public:
      */
     void UpdateTeardrops( BOARD_COMMIT& aCommit, const std::vector<BOARD_ITEM*>* dirtyPadsAndVias,
                           const std::set<PCB_TRACK*>* dirtyTracks, bool aForceFullUpdate = false );
+
+    /**
+     * Build the teardrops of pads that prefer a zone connection without asking the zone, so a
+     * pass that runs before a fill does not judge them by the fill it is about to replace.
+     * PruneTeardropsInZones() asks once the zones are filled.
+     */
+    void SetDeferZoneTest( bool aDefer ) { m_deferZoneTest = aDefer; }
+
+    /**
+     * Drop the deferred teardrops whose pad and track the fresh fill joins.  They are still
+     * unpushed adds of @a aCommit, so they leave neither the board nor the undo stack holding
+     * anything.  Pours keep the clearance the dropped teardrops cut from them, and an outline only
+     * a dropped teardrop joined to its pad goes the way of any other island.
+     */
+    void PruneTeardropsInZones( BOARD_COMMIT& aCommit );
 
     /**
      * Add teardrop on tracks of different sizes connected by their end
@@ -141,6 +164,9 @@ private:
     /// @return aItem's netcode, or NETINFO_LIST::UNCONNECTED.  IsConnected() is not a proxy;
     /// a copper graphic in a footprint answers false to it and still carries a net.
     static int copperNetcode( const BOARD_ITEM* aItem );
+
+    /// The annulus to fit around, the same whatever fill the board last had.
+    static FLASHING teardropFlashing( const BOARD_ITEM* aItem, PCB_LAYER_ID aLayer );
 
     /// @return the clearance aSourceTrack owes aItem on aLayer, less the DRC epsilon, so that
     /// geometry sitting exactly at the limit is not rejected where DRC would pass it.
@@ -341,7 +367,20 @@ private:
     mutable bool              m_tracksCached;
     std::vector<ZONE*>        m_createdTdList;  // list of new created teardrops
 
-    /// Every copper item plus the teardrops built so far, to keep teardrops off other nets.
+    struct DEFERRED_ZONE_TEST
+    {
+        ZONE*      m_teardrop;
+        PAD*       m_pad;
+        PCB_TRACK* m_track;
+    };
+
+    bool                            m_deferZoneTest;
+    std::vector<DEFERRED_ZONE_TEST> m_deferredZoneTests;
+
+    /// The teardrops of this pass by layer, since m_copperRTree cannot take inserts once built.
+    std::map<PCB_LAYER_ID, KIRTREE::DYNAMIC_RTREE<ZONE*, int, 2>> m_createdTdRTree;
+
+    /// Every copper item on the board before this pass, to keep teardrops off other nets.
     mutable DRC_RTREE         m_copperRTree;
     mutable bool              m_copperIndexed;
 

@@ -50,6 +50,7 @@
 #include <dialogs/dialog_update_symbol_fields.h>
 #include <view/view_controls.h>
 #include <view/view.h>
+#include <sch_view.h>
 #include <richio.h>
 #include <sch_io/kicad_sexpr/sch_io_kicad_sexpr.h>
 #include <sch_textbox.h>
@@ -144,6 +145,8 @@ wxImage renderSymbolToBitmap( SYMBOL_EDIT_FRAME& aFrame, LIB_SYMBOL& aSymbol, co
     KIGFX::PRINT_CONTEXT* printCtx = galPrint->GetPrintCtx();
     std::unique_ptr<KIGFX::SCH_PAINTER> painter = std::make_unique<KIGFX::SCH_PAINTER>( gal );
     std::unique_ptr<KIGFX::VIEW> view = std::make_unique<KIGFX::VIEW>();
+
+    ApplySchLayerOrder( *view );
 
     // For symbol editor, we don't have a full schematic context
     // but SCH_PAINTER can still work for rendering individual items
@@ -297,7 +300,7 @@ bool SYMBOL_EDITOR_EDIT_TOOL::Init()
     SYMBOL_EDITOR_DRAWING_TOOLS* drawingTools = m_toolMgr->GetTool<SYMBOL_EDITOR_DRAWING_TOOLS>();
     SYMBOL_EDITOR_MOVE_TOOL*     moveTool = m_toolMgr->GetTool<SYMBOL_EDITOR_MOVE_TOOL>();
 
-    wxASSERT_MSG( drawingTools, "eeschema.SymbolDrawing tool is not available" );
+    wxCHECK_MSG( drawingTools, false, "eeschema.SymbolDrawing tool is not available" );
 
     auto haveSymbolCondition =
             [&]( const SELECTION& sel )
@@ -978,6 +981,10 @@ void SYMBOL_EDITOR_EDIT_TOOL::editSymbolPropertiesFromLibrary( const LIB_ID& aLi
     if( !bufferedSymbol )
         return;
 
+    // The canvas lock only covers the symbol on screen, not one picked in the tree
+    if( m_frame->RefuseReleasedChange( libName, symbolName ) )
+        return;
+
     // Create a copy to work with
     LIB_SYMBOL tempSymbol( *bufferedSymbol );
 
@@ -1031,6 +1038,14 @@ void SYMBOL_EDITOR_EDIT_TOOL::editSymbolProperties()
     if( dlg.ShowQuasiModal() != wxID_OK )
         return;
 
+    // A refused edit changed nothing, and is reported only now, since the refusal reloads the symbol
+    // the dialog was showing
+    if( dlg.WasEditRefused() )
+    {
+        m_frame->OnModify();
+        return;
+    }
+
     m_frame->RebuildSymbolUnitAndBodyStyleLists();
     m_frame->OnModify();
 
@@ -1071,6 +1086,14 @@ int SYMBOL_EDITOR_EDIT_TOOL::EditSymbolPinMaps( const TOOL_EVENT& aEvent )
     // quasimodally to keep that support working.
     if( dlg.ShowQuasiModal() != wxID_OK )
         return 0;
+
+    // A refused edit changed nothing, and is reported only now, since the refusal reloads the symbol
+    // the dialog was showing
+    if( dlg.WasEditRefused() )
+    {
+        m_frame->OnModify();
+        return 0;
+    }
 
     m_frame->RebuildSymbolUnitAndBodyStyleLists();
     m_frame->OnModify();
@@ -1541,12 +1564,11 @@ int SYMBOL_EDITOR_EDIT_TOOL::Copy( const TOOL_EVENT& aEvent )
             item.SetFlags( STRUCT_DELETED );
     }
 
-    LIB_SYMBOL* partCopy = new LIB_SYMBOL( *symbol );
+    // Reuse the filtered symbol for all clipboard formats
+    std::unique_ptr<LIB_SYMBOL> partCopy = std::make_unique<LIB_SYMBOL>( *symbol );
 
     STRING_FORMATTER  formatter;
-    SCH_IO_KICAD_SEXPR::FormatLibSymbol( partCopy, formatter );
-
-    delete partCopy;
+    SCH_IO_KICAD_SEXPR::FormatLibSymbol( partCopy.get(), formatter );
 
     for( SCH_ITEM& item : symbol->GetDrawItems() )
         item.ClearFlags( STRUCT_DELETED );
@@ -1574,48 +1596,16 @@ int SYMBOL_EDITOR_EDIT_TOOL::Copy( const TOOL_EVENT& aEvent )
         bbox.Inflate( bbox.GetWidth() * clipboardBboxInflation,
                       bbox.GetHeight() * clipboardBboxInflation );
 
-        // Create a temporary symbol with just the selected items for plotting
-        std::unique_ptr<LIB_SYMBOL> plotSymbol = std::make_unique<LIB_SYMBOL>( *symbol );
-
-        // Mark unselected items as deleted in the plot copy
-        for( SCH_ITEM& item : plotSymbol->GetDrawItems() )
-        {
-            if( item.Type() == SCH_FIELD_T )
-                continue;
-
-            // Find matching item in selection by position/type
-            bool found = false;
-
-            for( EDA_ITEM* selItem : selection )
-            {
-                SCH_ITEM* selSchItem = static_cast<SCH_ITEM*>( selItem );
-
-                if( selSchItem->Type() == item.Type()
-                    && selSchItem->GetPosition() == item.GetPosition() )
-                {
-                    found = true;
-                    break;
-                }
-            }
-
-            if( !found )
-                item.SetFlags( STRUCT_DELETED );
-        }
-
-        // Now copy only the non-deleted items to a clean symbol for plotting
-        std::unique_ptr<LIB_SYMBOL> cleanSymbol = std::make_unique<LIB_SYMBOL>( *plotSymbol );
-        plotSymbol.reset();
-
         int unit = m_frame->GetUnit();
         int bodyStyle = m_frame->GetBodyStyle();
 
         wxMemoryBuffer svgBuffer;
 
-        if( plotSymbolToSvg( *m_frame, *cleanSymbol, bbox, unit, bodyStyle, svgBuffer ) )
+        if( plotSymbolToSvg( *m_frame, *partCopy, bbox, unit, bodyStyle, svgBuffer ) )
             appendMimeData( mimeData, wxS( "image/svg+xml" ), svgBuffer );
 
         tl::expected<wxImage, std::string> pngImage =
-                renderSymbolToImageWithAlpha( *m_frame, *cleanSymbol, bbox, unit, bodyStyle );
+                renderSymbolToImageWithAlpha( *m_frame, *partCopy, bbox, unit, bodyStyle );
 
         if( pngImage )
         {

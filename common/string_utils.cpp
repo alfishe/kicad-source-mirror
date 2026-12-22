@@ -24,15 +24,17 @@
 
 #include <clocale>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <core/map_helpers.h>
 #include <fmt/core.h>
-#include <ki_exception.h>
 #include <macros.h>
+#include <core/kicad_algo.h>
 #include <string_utils.h>
 #include <widgets/kistatusbar.h>
 #include <wx_filename.h>
 #include <fmt/chrono.h>
+#include <harfbuzz/hb.h>
 #include <wx/log.h>
 #include <wx/regex.h>
 #include <wx/tokenzr.h>
@@ -181,6 +183,85 @@ bool ConvertSmartQuotesAndDashes( wxString* aString )
 }
 
 
+/// The code point at aPos in aText, joining a UTF-16 surrogate pair. aUnits receives how many units it spans
+static wxUint32 codePointAt( const wxString& aText, size_t aPos, size_t& aUnits )
+{
+    const wxUint32 high = aText[aPos].GetValue();
+
+    if( high >= 0xD800 && high <= 0xDBFF && aPos + 1 < aText.length() )
+    {
+        const wxUint32 low = aText[aPos + 1].GetValue();
+
+        if( low >= 0xDC00 && low <= 0xDFFF )
+        {
+            aUnits = 2;
+            return 0x10000 + ( ( high - 0xD800 ) << 10 ) + ( low - 0xDC00 );
+        }
+    }
+
+    aUnits = 1;
+    return high;
+}
+
+
+/// True for a code point drawn as part of the one before it
+static bool extendsCluster( wxUint32 aCodePoint )
+{
+    // Variation selectors, including the ideographic ones used in CJK names
+    if( ( aCodePoint >= 0xFE00 && aCodePoint <= 0xFE0F ) || ( aCodePoint >= 0xE0100 && aCodePoint <= 0xE01EF ) )
+        return true;
+
+    switch( hb_unicode_general_category( hb_unicode_funcs_get_default(), aCodePoint ) )
+    {
+    case HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK:
+    case HB_UNICODE_GENERAL_CATEGORY_SPACING_MARK:
+    case HB_UNICODE_GENERAL_CATEGORY_ENCLOSING_MARK: return true;
+    default: return false;
+    }
+}
+
+
+static bool isVirama( wxUint32 aCodePoint )
+{
+    return hb_unicode_combining_class( hb_unicode_funcs_get_default(), aCodePoint )
+           == HB_UNICODE_COMBINING_CLASS_VIRAMA;
+}
+
+
+std::vector<wxString> SplitGraphemeClusters( const wxString& aText )
+{
+    std::vector<wxString> clusters;
+    size_t                pos = 0;
+
+    while( pos < aText.length() )
+    {
+        const size_t start = pos;
+        size_t       units = 0;
+        bool         joinNext = false;
+
+        codePointAt( aText, pos, units );
+        pos += units;
+
+        while( pos < aText.length() )
+        {
+            const wxUint32 next = codePointAt( aText, pos, units );
+            const bool     extender = extendsCluster( next );
+
+            if( !joinNext && !extender )
+                break;
+
+            // A virama binds the next base, carried through any marks before it
+            joinNext = isVirama( next ) || ( joinNext && extender );
+            pos += units;
+        }
+
+        clusters.push_back( aText.Mid( start, pos - start ) );
+    }
+
+    return clusters;
+}
+
+
 wxString EscapeString( const wxString& aSource, ESCAPE_CONTEXT aContext )
 {
     wxString converted;
@@ -296,6 +377,15 @@ wxString EscapeString( const wxString& aSource, ESCAPE_CONTEXT aContext )
             else
                 converted += c;
         }
+        else if( aContext == CTX_REGEX )
+        {
+            const wxString regExCtrlChars = wxT( ".^$*+?{}()[]~|\\" );
+
+            if( regExCtrlChars.Contains( c ) )
+                converted += wxT( "\\" );
+
+            converted += c;
+        }
         else
         {
             converted += c;
@@ -306,7 +396,7 @@ wxString EscapeString( const wxString& aSource, ESCAPE_CONTEXT aContext )
 }
 
 
-wxString UnescapeString( const wxString& aSource )
+wxString UnescapeString( const wxString& aSource, ESCAPE_CONTEXT aContext )
 {
     size_t sourceLen = aSource.length();
 
@@ -360,6 +450,20 @@ wxString UnescapeString( const wxString& aSource )
             else if( prev == '$' || prev == '~' || prev == '^' || prev == '_' )
             {
                 newbuf << wxT( "{" ) << UnescapeString( token ) << wxT( "}" );
+            }
+            else if( aContext == CTX_QUOTED_STR )
+            {
+                if( token == wxT( "dblquote" ) )
+                    newbuf << wxT( "\"" );
+                else
+                    newbuf << wxT( "{" ) << UnescapeString( token ) << wxT( "}" );
+            }
+            else if( aContext == CTX_NO_SPACE )
+            {
+                if( token == wxT( "space" ) )
+                    newbuf << wxT( " " );
+                else
+                    newbuf << wxT( "{" ) << UnescapeString( token ) << wxT( "}" );
             }
             else if( token == wxT( "dblquote" ) )  newbuf << wxT( "\"" );
             else if( token == wxT( "quote" ) )     newbuf << wxT( "'" );
@@ -818,7 +922,7 @@ wxString GetISO8601CurrentDateTime()
 }
 
 
-int StrNumCmp( const wxString& aString1, const wxString& aString2, bool aIgnoreCase )
+int StrNumCmp( const wxString& aString1, const wxString& aString2, CMP_T aCaseSensitivity )
 {
     int nb1 = 0, nb2 = 0;
 
@@ -863,7 +967,7 @@ int StrNumCmp( const wxString& aString1, const wxString& aString2, bool aIgnoreC
         }
 
         // Any numerical comparisons to here are identical.
-        if( aIgnoreCase )
+        if( aCaseSensitivity == CMP_T::IGNORE_CASE )
         {
             if( c1 != c2 )
             {
@@ -900,6 +1004,18 @@ int StrNumCmp( const wxString& aString1, const wxString& aString2, bool aIgnoreC
     }
 
     return 0;
+}
+
+
+int StrNumCmpStrict( const wxString& aString1, const wxString& aString2 )
+{
+    if( aString1 == aString2 )
+        return 0;
+
+    if( int cmp = StrNumCmp( aString1, aString2 ) )
+        return cmp;
+
+    return aString1.Cmp( aString2 );
 }
 
 
@@ -977,6 +1093,21 @@ bool ApplyModifier( double& value, const wxString& aString )
     wxChar   modifier;
     wxString units;
 
+    if( aString.Strip() == wxT( "m" ) )
+    {
+        // a single m is meters, not milli-undefineds
+        return true;
+    }
+    else if( aString.Strip() == wxT( "mils" ) )
+    {
+        value *= 0.0000254;
+        return true;
+    }
+    else if( aString.Strip() == wxT( "in" ) )
+    {
+        value *= 0.0254;
+        return true;
+    }
     if( modifiers.Find( aString[ 0 ] ) >= 0 )
     {
         modifier = aString[ 0 ];
@@ -991,10 +1122,13 @@ bool ApplyModifier( double& value, const wxString& aString )
     if( units.length()
             && !units.IsSameAs( wxT( "F" ), false )
             && !units.IsSameAs( wxT( "hz" ), false )
+            && !units.IsSameAs( wxT( "Ω" ), false )
             && !units.IsSameAs( wxT( "W" ), false )
             && !units.IsSameAs( wxT( "V" ), false )
             && !units.IsSameAs( wxT( "A" ), false )
-            && !units.IsSameAs( wxT( "H" ), false ) )
+            && !units.IsSameAs( wxT( "H" ), false )
+            && !units.IsSameAs( wxT( "s" ), false )
+            && !units.IsSameAs( wxT( "m" ), false ) )
     {
         return false;
     }
@@ -1015,6 +1149,8 @@ bool ApplyModifier( double& value, const wxString& aString )
         value *= 1.0e-3;
     else if( modifier == 'R' || modifier == 'F' )
         ; // unity scalar
+    else if( modifier == 'c' )  // primarily for cm
+        value *= 1.0e2;
     else if( modifier == 'k' || modifier == 'K' )
         value *= 1.0e3;
     else if( modifier == 'M' )
@@ -1146,6 +1282,37 @@ bool convertSeparators( wxString* value )
     // Convert to C-locale
     value->Replace( thousandsSeparator, wxEmptyString );
     value->Replace( decimalSeparator, '.' );
+
+    return true;
+}
+
+
+// Return true if aStr can be parsed as a numeric value (including units and scalers, so
+// something like "4K7Ω" will return true).
+bool QuacksLikeADuck( const wxString& aStr, double* aValue )
+{
+    if( aValue )
+        *aValue = NAN;
+
+    wxString str = UnescapeString( aStr );
+
+    wxString beforeDigits, digits, afterDigits;
+    SplitString( str, &beforeDigits, &digits, &afterDigits );
+
+    if( !beforeDigits.Trim( true ).Trim( false ).IsEmpty() )
+        return false;
+
+    double number = 0;
+    convertSeparators( &digits );
+
+    if( !digits.ToCDouble( &number ) )
+        return false;
+
+   if( !afterDigits.IsEmpty() && !ApplyModifier( number, afterDigits ) )
+       return false;
+
+    if( aValue )
+        *aValue = number;
 
     return true;
 }
@@ -1429,6 +1596,25 @@ void wxStringSplit( const wxString& aText, wxArrayString& aStrings, wxChar aSpli
 }
 
 
+wxString wxStringJoin(const std::vector<wxString>& aSource, wxChar aDelim, wxChar aEscape )
+{
+    wxString tmp;
+
+    for( wxString str : aSource )
+    {
+        str.Replace( aEscape, wxString( aEscape ) + aEscape );
+        str.Replace( aDelim, wxString( aEscape ) + aDelim );
+
+        if( !tmp.IsEmpty() )
+            tmp += aDelim;
+
+        tmp += str;
+    }
+
+    return tmp;
+}
+
+
 void StripTrailingZeros( wxString& aStringValue, unsigned aTrailingZeroAllowed )
 {
     struct lconv* lc      = localeconv();
@@ -1454,6 +1640,10 @@ void StripTrailingZeros( wxString& aStringValue, unsigned aTrailingZeroAllowed )
 std::string FormatDouble2Str( double aValue )
 {
     std::string buf;
+
+    // Ten significant digits would round these past DBL_MAX and the reader rejects that
+    if( std::fabs( aValue ) >= 1.7976931345e308 )
+        return fmt::format( "{}", aValue );
 
     if( aValue != 0.0 && std::fabs( aValue ) <= 0.0001 )
     {
@@ -1624,14 +1814,25 @@ wxString ConvertPathToFileUri( const wxString& aPath, const PROJECT* aProject )
         resolved = fname.GetFullPath();
     }
 
+#ifdef __WINDOWS__
+    // A rooted path names no drive, so it lives on the current one
+    if( !fname.IsAbsolute() && aPath.StartsWith( wxS( "/" ) ) )
+    {
+        fname.MakeAbsolute();
+        resolved = fname.GetFullPath();
+    }
+#endif
+
     // Only convert if the file actually exists
     bool isUNC = resolved.StartsWith( wxS( "\\\\" ) );
 
     if( !isUNC && !wxFileExists( resolved ) && !wxDirExists( resolved ) )
         return aPath;
 
+#ifndef __WINDOWS__
     if( aPath.StartsWith( wxS( "/" ) ) )
         return wxS( "file://" ) + aPath;
+#endif
 
     if( aPath.StartsWith( wxS( "${" ) ) )
         return wxS( "file://" ) + aPath;
@@ -1647,9 +1848,10 @@ wxString ConvertPathToFileUri( const wxString& aPath, const PROJECT* aProject )
         return wxS( "file://" ) + path;
     }
 
-    if( aPath.Length() >= 2 && wxIsalpha( aPath[0] ) && aPath[1] == ':' )
+    if( aPath.StartsWith( wxS( "/" ) ) || ( aPath.Length() >= 2 && wxIsalpha( aPath[0] ) && aPath[1] == ':' ) )
     {
-        wxString path = aPath;
+        // A rooted path needs the resolved drive, while a drive path keeps its variables as typed
+        wxString path = aPath.StartsWith( wxS( "/" ) ) ? resolved : aPath;
         path.Replace( wxS( "\\" ), wxS( "/" ) );
         return wxS( "file:///" ) + path;
     }
@@ -1775,6 +1977,66 @@ namespace
 
         return { prefix, numValue };
     }
+
+
+    /// One item of a stacked notation list, either a literal pin number or a range.
+    struct STACKED_PIN_ITEM
+    {
+        wxString m_Literal;   ///< the item as authored, unescaped; empty for a range
+        wxString m_Prefix;    ///< range prefix, e.g. "A" in A1-A4
+        long     m_Start = 0;
+        long     m_End = 0;
+
+        bool IsRange() const { return m_Literal.IsEmpty(); }
+    };
+
+
+    /**
+     * Parse one comma-separated item of a stacked notation list.
+     *
+     * A range yields only its endpoints, never its members, so the widest range costs the same
+     * as a single pad.  Returns nullopt when the item is a malformed range.
+     */
+    std::optional<STACKED_PIN_ITEM> ParseStackedPinItem( const wxString& aPart )
+    {
+        STACKED_PIN_ITEM item;
+
+        // A range is only recognized on an unescaped dash; an escaped dash is a literal character
+        int dashPos = FindUnescaped( aPart, '-' );
+
+        if( dashPos == wxNOT_FOUND )
+        {
+            item.m_Literal = UnescapeStackedPinItem( aPart );
+            return item;
+        }
+
+        wxString startTxt = UnescapeStackedPinItem( aPart.Left( dashPos ) );
+        wxString endTxt = UnescapeStackedPinItem( aPart.Mid( dashPos + 1 ) );
+        startTxt.Trim( true ).Trim( false );
+        endTxt.Trim( true ).Trim( false );
+
+        auto [startPrefix, startVal] = ParseAlphaNumericPin( startTxt );
+        auto [endPrefix, endVal] = ParseAlphaNumericPin( endTxt );
+
+        if( startPrefix != endPrefix || startVal == -1 || endVal == -1 || startVal > endVal )
+            return std::nullopt;
+
+        item.m_Prefix = startPrefix;
+        item.m_Start = startVal;
+        item.m_End = endVal;
+
+        return item;
+    }
+
+
+    /// Render one member of a range item as the author would have written it longhand.
+    wxString StackedRangeMember( const STACKED_PIN_ITEM& aItem, long aValue )
+    {
+        if( aItem.m_Prefix.IsEmpty() )
+            return wxString::Format( wxT( "%ld" ), aValue );
+
+        return wxString::Format( wxT( "%s%ld" ), aItem.m_Prefix, aValue );
+    }
 }
 
 wxString EscapeStackedPinItem( const wxString& aPinNumber )
@@ -1806,24 +2068,17 @@ std::vector<wxString> SplitStackedPinDisplayItems( const wxString& aInner )
 
 std::vector<wxString> ExpandStackedPinNotation( const wxString& aPinName, bool* aValid )
 {
+    bool valid;
+    CountStackedPinNotation( aPinName, &valid );
+
     if( aValid )
-        *aValid = true;
+        *aValid = valid;
+
+    // Validate the whole list before a range allocates its members.
+    if( !valid )
+        return { aPinName };
 
     std::vector<wxString> expanded;
-
-    const bool hasOpenBracket  = aPinName.Contains( wxT( "[" ) );
-    const bool hasCloseBracket = aPinName.Contains( wxT( "]" ) );
-
-    if( hasOpenBracket || hasCloseBracket )
-    {
-        if( !aPinName.StartsWith( wxT( "[" ) ) || !aPinName.EndsWith( wxT( "]" ) ) )
-        {
-            if( aValid )
-                *aValid = false;
-            expanded.push_back( aPinName );
-            return expanded;
-        }
-    }
 
     if( !aPinName.StartsWith( wxT( "[" ) ) || !aPinName.EndsWith( wxT( "]" ) ) )
     {
@@ -1840,39 +2095,30 @@ std::vector<wxString> ExpandStackedPinNotation( const wxString& aPinName, bool* 
         if( part.empty() )
             continue;
 
-        // A range (e.g. A1-A4) is only recognized on an unescaped dash; an escaped dash is a
-        // literal character inside a single pin number.
-        int dashPos = FindUnescaped( part, '-' );
-        if( dashPos != wxNOT_FOUND )
+        std::optional<STACKED_PIN_ITEM> item = ParseStackedPinItem( part );
+
+        if( !item )
         {
-            wxString startTxt = UnescapeStackedPinItem( part.Left( dashPos ) );
-            wxString endTxt   = UnescapeStackedPinItem( part.Mid( dashPos + 1 ) );
-            startTxt.Trim( true ).Trim( false );
-            endTxt.Trim( true ).Trim( false );
+            if( aValid )
+                *aValid = false;
 
-            auto [startPrefix, startVal] = ParseAlphaNumericPin( startTxt );
-            auto [endPrefix, endVal]     = ParseAlphaNumericPin( endTxt );
-
-            if( startPrefix != endPrefix || startVal == -1 || endVal == -1 || startVal > endVal )
-            {
-                if( aValid )
-                    *aValid = false;
-                expanded.clear();
-                expanded.push_back( aPinName );
-                return expanded;
-            }
-
-            for( long ii = startVal; ii <= endVal; ++ii )
-            {
-                if( startPrefix.IsEmpty() )
-                    expanded.emplace_back( wxString::Format( wxT( "%ld" ), ii ) );
-                else
-                    expanded.emplace_back( wxString::Format( wxT( "%s%ld" ), startPrefix, ii ) );
-            }
+            expanded.clear();
+            expanded.push_back( aPinName );
+            return expanded;
         }
-        else
+
+        if( !item->IsRange() )
         {
-            expanded.push_back( UnescapeStackedPinItem( part ) );
+            expanded.push_back( item->m_Literal );
+            continue;
+        }
+
+        for( long ii = item->m_Start; ; ++ii )
+        {
+            expanded.emplace_back( StackedRangeMember( *item, ii ) );
+
+            if( ii == item->m_End )
+                break;
         }
     }
 
@@ -1938,33 +2184,27 @@ int CountStackedPinNotation( const wxString& aPinName, bool* aValid )
         if( part.empty() )
             continue;
 
-        int dashPos = FindUnescaped( part, '-' );
-        if( dashPos != wxNOT_FOUND )
+        std::optional<STACKED_PIN_ITEM> item = ParseStackedPinItem( part );
+
+        if( !item )
         {
-            wxString startTxt = UnescapeStackedPinItem( part.Left( dashPos ) );
-            wxString endTxt   = UnescapeStackedPinItem( part.Mid( dashPos + 1 ) );
-            startTxt.Trim( true ).Trim( false );
-            endTxt.Trim( true ).Trim( false );
+            if( aValid )
+                *aValid = false;
 
-            auto [startPrefix, startVal] = ParseAlphaNumericPin( startTxt );
-            auto [endPrefix, endVal]     = ParseAlphaNumericPin( endTxt );
-
-            if( startPrefix != endPrefix || startVal == -1 || endVal == -1 || startVal > endVal )
-            {
-                if( aValid )
-                    *aValid = false;
-
-                return 1;
-            }
-
-            // Count pins in the range
-            count += static_cast<int>( endVal - startVal + 1 );
+            return 1;
         }
-        else
+
+        const long span = item->IsRange() ? item->m_End - item->m_Start : 0;
+
+        if( span >= std::numeric_limits<int>::max() - count )
         {
-            // Single pin
-            ++count;
+            if( aValid )
+                *aValid = false;
+
+            return 1;
         }
+
+        count += static_cast<int>( span ) + 1;
     }
 
     if( count == 0 )
@@ -1976,6 +2216,79 @@ int CountStackedPinNotation( const wxString& aPinName, bool* aValid )
     }
 
     return count;
+}
+
+
+bool SummarizeStackedPinNotation( const wxString& aPinName, wxString* aSmallest, int* aCount )
+{
+    const size_t len = aPinName.length();
+
+    if( len < 2 || aPinName[0] != '[' || aPinName[len - 1] != ']' )
+    {
+        if( aSmallest )
+            *aSmallest = aPinName;
+
+        if( aCount )
+            *aCount = 1;
+
+        // A stray bracket is malformed notation, not a pin number that happens to contain one
+        return !aPinName.Contains( wxT( "[" ) ) && !aPinName.Contains( wxT( "]" ) );
+    }
+
+    wxString smallest;
+    int      count = 0;
+
+    for( wxString part : SplitStackedPinItems( aPinName.Mid( 1, len - 2 ) ) )
+    {
+        part.Trim( true ).Trim( false );
+
+        if( part.empty() )
+            continue;
+
+        std::optional<STACKED_PIN_ITEM> item = ParseStackedPinItem( part );
+
+        if( !item )
+        {
+            count = 0;
+            break;
+        }
+
+        const long span = item->IsRange() ? item->m_End - item->m_Start : 0;
+
+        if( span >= std::numeric_limits<int>::max() - count )
+        {
+            count = 0;
+            break;
+        }
+
+        // Only a range's start can be its smallest member, so the interior is never materialized
+        wxString candidate = item->IsRange() ? StackedRangeMember( *item, item->m_Start )
+                                             : item->m_Literal;
+
+        if( count == 0 || StrNumCmp( candidate, smallest ) < 0 )
+            smallest = candidate;
+
+        count += static_cast<int>( span ) + 1;
+    }
+
+    if( count == 0 )
+    {
+        if( aSmallest )
+            *aSmallest = aPinName;
+
+        if( aCount )
+            *aCount = 1;
+
+        return false;
+    }
+
+    if( aSmallest )
+        *aSmallest = smallest;
+
+    if( aCount )
+        *aCount = count;
+
+    return true;
 }
 
 
@@ -2013,33 +2326,6 @@ int SortVariantNames( const wxString& aLhs, const wxString& aRhs )
         return 1;
 
     return StrNumCmp( aLhs, aRhs );
-}
-
-
-wxString ExtractLibraryLoadException( const IO_ERROR& aException )
-{
-    wxString err;
-
-    // Errors are separated by newlines. We want to keep:
-    // - Lines starting with "Library '" (library-level errors)
-    // - Lines containing "Expecting" (file error location)
-    // And strip:
-    // - Lines starting with "from " (internal code location info)
-    wxStringTokenizer tokenizer( aException.What(), wxS( "\n" ), wxTOKEN_STRTOK );
-#if 0
-    while( tokenizer.HasMoreTokens() )
-    {
-        wxString line = tokenizer.GetNextToken();
-
-        // Skip internal code location lines (e.g., "from pcb_io_kicad_sexpr_parser.cpp : ...")
-        if( line.StartsWith( wxS( "from " ) ) )
-            continue;
-
-        if( line.StartsWith( wxS( "Library '" ) ) || line.Contains( wxS( "Expecting" ) ) )
-        messages.push_back( KI_ERROR( static_cast<SEVERITY>( aSeverity ), line ) );
-    }
-#endif
-    return err;
 }
 
 

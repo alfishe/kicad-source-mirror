@@ -161,6 +161,7 @@ CN_ITEM* CN_LIST::Add( PAD* pad )
      case PAD_ATTRIB::SMD:
      case PAD_ATTRIB::NPTH:
      case PAD_ATTRIB::CONN:
+     case PAD_ATTRIB::NON_COMPONENT:
      {
         LSEQ lmsk = pad->GetLayerSet().CuStack();
 
@@ -237,17 +238,18 @@ const std::vector<CN_ITEM*> CN_LIST::Add( ZONE* zone, PCB_LAYER_ID aLayer )
 {
     const std::shared_ptr<SHAPE_POLY_SET>& polys = zone->GetFilledPolysList( aLayer );
 
+    // A fill that arrives untriangulated, as a pasted zone's does, would otherwise connect nothing
+    if( !zone->IsTeardropArea() && polys->OutlineCount() > 0 && !polys->IsTriangulationUpToDate() )
+        zone->CacheTriangulation( aLayer );
+
     std::vector<CN_ITEM*> rv;
 
     for( int j = 0; j < polys->OutlineCount(); j++ )
     {
         CN_ZONE_LAYER* zitem = new CN_ZONE_LAYER( zone, aLayer, j );
 
-        zitem->BuildRTree();
-
-        for( const VECTOR2I& pt : zone->GetFilledPolysList( aLayer )->COutline( j ).CPoints() )
-            zitem->AddAnchor( pt );
-
+        // No outline anchors, as in CN_CONNECTIVITY_ALGO::Build(), or a re-added zone joins the ratsnest
+        zitem->BuildIndexes();
         rv.push_back( Add( zitem ) );
     }
 
@@ -260,7 +262,8 @@ CN_ITEM* CN_LIST::Add( CN_ZONE_LAYER* zitem )
     appendItem( zitem );
     addItemtoTree( zitem );
 
-    // Re-mark dirty after tree insertion since BBox() clears the dirty flag
+    // In step with the other Add() overloads, where BBox() clears the flag. A zone layer
+    // answers from its cached island box and leaves it alone.
     zitem->SetDirty( true );
     SetDirty();
     return zitem;
@@ -395,9 +398,10 @@ int CN_ANCHOR::ConnectedItemsCount() const
     {
         if( item->Parent()->Type() == PCB_ZONE_T )
         {
-            ZONE* zone = static_cast<ZONE*>( item->Parent() );
-
-            if( zone->HitTestFilledArea( item->GetBoardLayer(), Pos() ) )
+            // The connection is to this island, which carries a triangulation index, not to
+            // every island the zone filled on the layer. Testing the whole fill walks every
+            // point of a plane, which the ratsnest asks for twice per airline.
+            if( static_cast<CN_ZONE_LAYER*>( item )->ContainsPoint( Pos() ) )
                 connected_count++;
         }
         else if( item->Parent()->HitTest( Pos() ) )

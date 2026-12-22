@@ -1463,7 +1463,8 @@ int compareJson( const nlohmann::json& a, const nlohmann::json& b )
     }
 
     if( a.is_string() && b.is_string() )
-        return StrNumCmp( wxString::FromUTF8( a.get<std::string>() ), wxString::FromUTF8( b.get<std::string>() ), true );
+        return StrNumCmp( wxString::FromUTF8( a.get<std::string>() ), wxString::FromUTF8( b.get<std::string>() ),
+                          CMP_T::IGNORE_CASE );
 
     const std::string x = a.dump(), y = b.dump();
     return x < y ? -1 : x > y ? 1 : 0;
@@ -1956,7 +1957,7 @@ KOPENAPI_RESULT KopenapiPcbQuery( BOARD* aBoard, const nlohmann::json& aArgs )
 
                     std::sort( values.begin(), values.end(),
                                []( const std::string& x, const std::string& y )
-                               { return StrNumCmp( wxString::FromUTF8( x ), wxString::FromUTF8( y ), true ) < 0; } );
+                               { return StrNumCmp( wxString::FromUTF8( x ), wxString::FromUTF8( y ), CMP_T::IGNORE_CASE ) < 0; } );
                     row[a.out] = values;
                 }
                 else

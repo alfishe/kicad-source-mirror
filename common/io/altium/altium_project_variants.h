@@ -26,6 +26,8 @@
 
 #include <kiid.h>
 
+class PROJECT;
+
 /**
  * A single component variation within an Altium project variant.
  *
@@ -87,6 +89,50 @@ std::vector<ALTIUM_PROJECT_VARIANT> ParseAltiumProjectVariants( const wxString& 
  *         references emitted by AltiumPcbSpecialStringsToKiCadStrings.
  */
 std::map<wxString, wxString> ParseAltiumProjectParameters( const wxString& aPrjPcbPath );
+
+
+/**
+ * Read the project's Power Port Names Take Priority netlist option.
+ *
+ * Off, Altium's default, a net label names a net ahead of a power port on it.
+ *
+ * @param aPrjPcbPath Full path to the .PrjPcb file.
+ */
+bool AltiumPowerPortNamesTakePriority( const wxString& aPrjPcbPath );
+
+
+/**
+ * The project's Net Identifier Scope option, which decides how far a net label reaches.
+ */
+enum class ALTIUM_NET_SCOPE
+{
+    AUTOMATIC = 0,
+    FLAT = 1,
+    HIERARCHICAL = 2,
+    GLOBAL = 3,
+    STRICT_HIERARCHICAL = 4
+};
+
+
+/**
+ * Read the project's Net Identifier Scope option.
+ *
+ * An absent or unknown value reads as Automatic, Altium's default.
+ *
+ * @param aPrjPcbPath Full path to the .PrjPcb file.
+ */
+ALTIUM_NET_SCOPE ParseAltiumNetIdentifierScope( const wxString& aPrjPcbPath );
+
+
+/**
+ * Register Altium project parameters as KiCad project text variables so that imported board
+ * text referencing special strings (e.g. ".PCB_Revision") resolves to its value.
+ *
+ * Existing project variables are not overwritten, and names that collide with KiCad's reserved
+ * or contextually resolved variables are skipped to preserve native resolution.
+ */
+void ApplyAltiumProjectParametersToProject( PROJECT* aProject,
+                                            const std::map<wxString, wxString>& aParameters );
 
 
 /**

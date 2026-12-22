@@ -66,7 +66,9 @@
 #include "cli/command_pcb_export_dxf.h"
 #include "cli/command_pcb_export_gerbers.h"
 #include "cli/command_pcb_export_hpgl.h"
+#include "cli/command_pcb_export_hyperlynx.h"
 #include "cli/command_pcb_export_gencad.h"
+#include "cli/command_pcb_export_specctra.h"
 #include "cli/command_pcb_export_ipc2581.h"
 #include "cli/command_pcb_export_idf.h"
 #include "cli/command_pcb_export_ipcd356.h"
@@ -82,20 +84,26 @@
 #include "cli/command_sch_export_netlist.h"
 #include "cli/command_sch_export_plot.h"
 #include "cli/command_pcb_upgrade.h"
+#include "cli/command_pcb_downgrade.h"
 #include "cli/command_pcb_import.h"
 #include "cli/command_sch_import.h"
 #include "cli/command_import.h"
 #include "cli/command_fp.h"
 #include "cli/command_fp_export.h"
 #include "cli/command_fp_export_svg.h"
+#include "cli/command_fp_downgrade.h"
 #include "cli/command_fp_upgrade.h"
 #include "cli/command_sch.h"
 #include "cli/command_sch_erc.h"
+#include "cli/command_project.h"
+#include "cli/command_project_downgrade.h"
 #include "cli/command_sch_export.h"
 #include "cli/command_sch_upgrade.h"
+#include "cli/command_sch_downgrade.h"
 #include "cli/command_sym.h"
 #include "cli/command_sym_export.h"
 #include "cli/command_sym_export_svg.h"
+#include "cli/command_sym_downgrade.h"
 #include "cli/command_sym_upgrade.h"
 #include "cli/command_gerber.h"
 #include "cli/command_gerber_convert.h"
@@ -152,6 +160,7 @@ static CLI::MERGETOOL_COMMAND            mergetoolCmd{};
 static CLI::GIT_MERGEDRIVER_COMMAND      gitMergeDriverCmd{};
 static CLI::PCB_RENDER_COMMAND           pcbRenderCmd{};
 static CLI::PCB_UPGRADE_COMMAND          pcbUpgradeCmd{};
+static CLI::PCB_DOWNGRADE_COMMAND        pcbDowngradeCmd{};
 static CLI::PCB_IMPORT_COMMAND           pcbImportCmd{};
 static CLI::SCH_IMPORT_COMMAND           schImportCmd{};
 static CLI::IMPORT_COMMAND               importCmd{};
@@ -187,17 +196,22 @@ static CLI::PCB_EXPORT_STATS_COMMAND     exportPcbStatsCmd{};
 static CLI::PCB_EXPORT_STACKUP_COMMAND   exportPcbStackupCmd{};
 static CLI::PCB_EXPORT_GERBERS_COMMAND   exportPcbGerbersCmd{};
 static CLI::PCB_EXPORT_HPGL_COMMAND      exportPcbHpglCmd{};
+static CLI::PCB_EXPORT_HYPERLYNX_COMMAND exportPcbHyperlynxCmd{};
 static CLI::PCB_EXPORT_GENCAD_COMMAND    exportPcbGencadCmd{};
+static CLI::PCB_EXPORT_SPECCTRA_COMMAND  exportPcbSpecctraCmd{};
 static CLI::PCB_EXPORT_IPC2581_COMMAND   exportPcbIpc2581Cmd{};
 static CLI::PCB_EXPORT_IDF_COMMAND       exportPcbIdfCmd{};
 static CLI::PCB_EXPORT_IPCD356_COMMAND   exportPcbIpcD356Cmd{};
 static CLI::PCB_EXPORT_ODB_COMMAND       exportPcbOdbCmd{};
 static CLI::PCB_EXPORT_COMMAND           exportPcbCmd{};
 static CLI::SCH_EXPORT_COMMAND           exportSchCmd{};
+static CLI::PROJECT_COMMAND              projectCmd{};
+static CLI::PROJECT_DOWNGRADE_COMMAND    projectDowngradeCmd{};
 static CLI::SCH_COMMAND                  schCmd{};
 static CLI::SCH_DIFF_COMMAND             schDiffCmd{};
 static CLI::SCH_ERC_COMMAND              schErcCmd{};
 static CLI::SCH_UPGRADE_COMMAND          schUpgradeCmd{};
+static CLI::SCH_DOWNGRADE_COMMAND        schDowngradeCmd{};
 static CLI::EXPORT_BOM_COMMAND           exportSchBomCmd{ KIWAY::FACE_SCH };
 static CLI::SCH_EXPORT_PYTHONBOM_COMMAND exportSchPythonBomCmd{};
 static CLI::SCH_EXPORT_NETLIST_COMMAND   exportSchNetlistCmd{};
@@ -218,11 +232,13 @@ static CLI::FP_DIFF_COMMAND         fpDiffCmd{};
 static CLI::FP_EXPORT_COMMAND       fpExportCmd{};
 static CLI::FP_EXPORT_SVG_COMMAND   fpExportSvgCmd{};
 static CLI::FP_UPGRADE_COMMAND      fpUpgradeCmd{};
+static CLI::FP_DOWNGRADE_COMMAND         fpDowngradeCmd{};
 static CLI::SYM_COMMAND             symCmd{};
 static CLI::SYM_DIFF_COMMAND        symDiffCmd{};
 static CLI::SYM_EXPORT_COMMAND      symExportCmd{};
 static CLI::SYM_EXPORT_SVG_COMMAND  symExportSvgCmd{};
 static CLI::SYM_UPGRADE_COMMAND     symUpgradeCmd{};
+static CLI::SYM_DOWNGRADE_COMMAND        symDowngradeCmd{};
 static CLI::GERBER_COMMAND          gerberCmd{};
 static CLI::GERBER_CONVERT_COMMAND  gerberConvertCmd{};
 static CLI::GERBER_CONVERT_PNG_COMMAND gerberConvertPngCmd{};
@@ -257,6 +273,9 @@ static std::vector<COMMAND_ENTRY> commandStack = {
             },
             {
                 &fpUpgradeCmd
+            },
+            {
+                &fpDowngradeCmd
             }
         }
     },
@@ -284,6 +303,7 @@ static std::vector<COMMAND_ENTRY> commandStack = {
                     &exportPcbDxfCmd,
                     &exportPcbGerbersCmd,
                     &exportPcbHpglCmd,
+                    &exportPcbHyperlynxCmd,
                     &exportPcbGencadCmd,
                     &exportPcbGlbCmd,
                     &exportPcbIpc2581Cmd,
@@ -294,6 +314,7 @@ static std::vector<COMMAND_ENTRY> commandStack = {
                     &exportPcbPngCmd,
                     &exportPcbPosCmd,
                     &exportPcbPsCmd,
+                    &exportPcbSpecctraCmd,
                     &exportPcbStatsCmd,
                     &exportPcbStackupCmd,
                     &exportPcbStepCmd,
@@ -309,6 +330,17 @@ static std::vector<COMMAND_ENTRY> commandStack = {
             },
             {
                 &pcbUpgradeCmd
+            },
+            {
+                &pcbDowngradeCmd
+            }
+        }
+    },
+    {
+        &projectCmd,
+        {
+            {
+                &projectDowngradeCmd
             }
         }
     },
@@ -340,6 +372,9 @@ static std::vector<COMMAND_ENTRY> commandStack = {
             },
             {
                 &schUpgradeCmd
+            },
+            {
+                &schDowngradeCmd
             }
         }
     },
@@ -357,6 +392,9 @@ static std::vector<COMMAND_ENTRY> commandStack = {
             },
             {
                 &symUpgradeCmd
+            },
+            {
+                &symDowngradeCmd
             }
         }
     },
@@ -670,9 +708,12 @@ int PGM_KICAD::OnPgmRun()
 
 void PGM_KICAD::OnPgmExit()
 {
-    // Abort and wait on any background jobs
-    GetKiCadThreadPool().purge();
-    GetKiCadThreadPool().wait();
+    // Abort and wait on any background jobs, if InitPgm() got far enough to start the pool
+    if( m_singleton.m_ThreadPool )
+    {
+        GetKiCadThreadPool().purge();
+        GetKiCadThreadPool().wait();
+    }
 
     for( KIWAY::FACE_T face : { KIWAY::FACE_SCH, KIWAY::FACE_PCB } )
     {
@@ -770,13 +811,19 @@ struct APP_KICAD_CLI : public wxAppConsole
         }
 #endif
 
-        if( !program.OnPgmInit() )
+        // An escaping exception would skip OnPgmExit() and crash the static teardown
+        try
         {
-            program.OnPgmExit();
-            return false;
+            if( program.OnPgmInit() )
+                return true;
+        }
+        catch( ... )
+        {
+            Pgm().HandleException( std::current_exception() );
         }
 
-        return true;
+        program.OnPgmExit();
+        return false;
     }
 
     int OnExit() override
@@ -793,21 +840,27 @@ struct APP_KICAD_CLI : public wxAppConsole
 #endif
 
         program.OnPgmExit();
+        program.ExitIfTeardownUnsafe();
+
         return ret;
     }
 
     int OnRun() override
     {
+        int ret = -1;
+
         try
         {
-            return program.OnPgmRun();
+            ret = program.OnPgmRun();
         }
         catch( ... )
         {
             Pgm().HandleException( std::current_exception() );
         }
 
-        return -1;
+        program.SetRunResult( ret );
+
+        return ret;
     }
 
     int FilterEvent( wxEvent& aEvent ) override { return Event_Skip; }

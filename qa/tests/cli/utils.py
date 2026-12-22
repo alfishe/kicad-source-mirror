@@ -59,22 +59,6 @@ def _get_kicad_major_version() -> int:
 
 
 _kicad_major_version = None
-_traces_available = None
-
-
-def traces_available() -> bool:
-    """False when kicad-cli was built without wxWidgets traces (wxDEBUG_LEVEL=0)."""
-    global _traces_available
-
-    if _traces_available is None:
-        try:
-            proc = subprocess.run( [kicad_cli(), 'version', '--format', 'about'],
-                                   capture_output=True, text=True, timeout=30 )
-            _traces_available = "wxWidgets traces: unavailable" not in proc.stdout
-        except Exception:
-            _traces_available = True
-
-    return _traces_available
 
 def _get_cached_kicad_major_version() -> int:
     global _kicad_major_version
@@ -85,7 +69,8 @@ def _get_cached_kicad_major_version() -> int:
     return _kicad_major_version
 
 
-def run_and_capture( command: list[str], cwd: Optional[Path] = None ) -> Tuple[ str, str, int ]:
+def run_and_capture( command: list[str], cwd: Optional[Path] = None,
+                     timeout: Optional[float] = None ) -> Tuple[ str, str, int ]:
     command = [str( c ) for c in command]
     logger.info("Executing command \"%s\"", " ".join( command ))
 
@@ -126,7 +111,12 @@ def run_and_capture( command: list[str], cwd: Optional[Path] = None ) -> Tuple[ 
         cwd = str( cwd ) if cwd is not None else None
     )
 
-    out,err = proc.communicate()
+    try:
+        out,err = proc.communicate( timeout=timeout )
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
 
     if proc.returncode != 0 or len(err) != 0:
         logger.info(f"command returned {proc.returncode}")

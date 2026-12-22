@@ -28,6 +28,9 @@ set_property( SOURCE sim/ngspice.cpp
     NGSPICE_DLL_DIR="${NGSPICE_DLL_DIR}"
     )
 
+# The PCH is built without these per-file defines, which MSVC warns about (C4605)
+set_source_files_properties( sim/ngspice.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON )
+
 include_directories( BEFORE ${INC_BEFORE} )
 include_directories(
     ${CMAKE_SOURCE_DIR}/common
@@ -105,6 +108,7 @@ set( EESCHEMA_SCH_IO
     sch_io/pads/pads_sch_sdb.cpp
     sch_io/ole_emf.cpp
     sch_io/ole_image.cpp
+    sch_io/sch_io_wire_detour.cpp
 
     # DipTrace IO plugin
     sch_io/diptrace/sch_io_diptrace.cpp
@@ -114,6 +118,10 @@ set( EESCHEMA_SCH_IO
     sch_io/easypc/sch_io_easypc.cpp
     sch_io/easypc/easypc_sch_builder.cpp
     sch_io/easypc/easypc_sch_items.cpp
+
+    # TARGET 3001! IO plugin
+    sch_io/target3001/sch_io_target3001.cpp
+    sch_io/target3001/target3001_sch_builder.cpp
 
     # P-CAD 2006 ASCII IO plugin
     sch_io/pcad/sch_io_pcad.cpp
@@ -138,6 +146,8 @@ set( EESCHEMA_DLGS
     dialogs/dialog_bom_base.cpp
     dialogs/dialog_change_symbols.cpp
     dialogs/dialog_change_symbols_base.cpp
+    dialogs/dialog_create_bus_alias.cpp
+    dialogs/dialog_create_bus_alias_base.cpp
     dialogs/dialog_database_lib_settings_base.cpp
     dialogs/dialog_database_lib_settings.cpp
     dialogs/dialog_edit_symbols_libid.cpp
@@ -196,8 +206,12 @@ set( EESCHEMA_DLGS
     dialogs/dialog_sheet_pin_properties_base.cpp
     dialogs/dialog_sheet_properties.cpp
     dialogs/dialog_sheet_properties_base.cpp
+    dialogs/dialog_sheet_name_entry.cpp
+    dialogs/dialog_sheet_name_entry_base.cpp
     dialogs/dialog_symbol_chooser.cpp
     dialogs/dialog_symbol_fields_table.cpp
+    dialogs/panel_symbol_fields_workspace.cpp
+    dialogs/panel_symbol_fields_workspace_base.cpp
     dialogs/dialog_symbol_properties.cpp
     dialogs/dialog_symbol_properties_base.cpp
     dialogs/dialog_symbol_remap.cpp
@@ -315,6 +329,7 @@ set( EESCHEMA_SIM_SRCS
     sim/kibis/ibis_parser.cpp
     sim/kibis/kibis.cpp
 
+    sim/operating_point.cpp
     sim/spice_circuit_model.cpp
     sim/ngspice.cpp
     sim/simulator_frame.cpp
@@ -323,6 +338,7 @@ set( EESCHEMA_SIM_SRCS
     sim/sim_plot_colors.cpp
     sim/sim_plot_tab.cpp
     sim/sim_property.cpp
+    sim/sim_signal_utils.cpp
     sim/sim_tab.cpp
     sim/spice_simulator.cpp
     sim/spice_value.cpp
@@ -349,8 +365,10 @@ set( EESCHEMA_WIDGETS
     widgets/sch_search_pane.cpp
     widgets/search_handlers.cpp
     widgets/symbol_filter_combobox.cpp
+    widgets/db_lib_preview_panel.cpp
     widgets/symbol_preview_widget.cpp
     widgets/symbol_tree_pane.cpp
+    widgets/workspace_parts_search.cpp
     )
 
 
@@ -370,8 +388,6 @@ set ( EESCHEMA_LIBEDIT_SRCS
     )
 
 set( EESCHEMA_IMPORT_GFX
-    import_gfx/dialog_import_gfx_sch_base.cpp
-    import_gfx/dialog_import_gfx_sch.cpp
     import_gfx/graphics_importer_lib_symbol.cpp
     import_gfx/graphics_importer_sch.cpp
     )
@@ -407,6 +423,7 @@ set( EESCHEMA_DIFF_MERGE_SRCS
     diff_merge/sch_geometry_extractor.cpp
     diff_merge/sch_diff_canvas_context.cpp
     diff_merge/sch_merge_applier.cpp
+    diff_merge/sym_digest.cpp
     diff_merge/sym_lib_differ.cpp
     diff_merge/sym_item_diff.cpp
     diff_merge/sym_diff_canvas_context.cpp
@@ -466,10 +483,15 @@ set( EESCHEMA_SRCS
     files-io.cpp
     generate_alias_info.cpp
     gfx_import_utils.cpp
+    import_local_symbol_libs.cpp
     import_net_map.cpp
     junction_helpers.cpp
     lib_fields_data_model.cpp
     lib_symbol.cpp
+    mdw_part_field.cpp
+    mdw_placed_parts.cpp
+    mdw_bom_compare.cpp
+    link_imported_footprints.cpp
     menubar.cpp
     net_navigator.cpp
     picksymbol.cpp
@@ -506,6 +528,9 @@ set( EESCHEMA_SRCS
     sch_preview_panel.cpp
     sch_reference_list.cpp
     sch_render_settings.cpp
+    downgrade/sch_downgrade.cpp
+    sch_io/kicad_sexpr/writers/sch_writer_v9.cpp
+    sch_io/kicad_sexpr/writers/sch_writer_v10.cpp
     sch_screen.cpp
     sch_shape.cpp
     sch_rule_area.cpp
@@ -544,8 +569,10 @@ set( EESCHEMA_SRCS
 
     api/api_sch_enums.cpp
     api/api_sch_utils.cpp
+    api/api_sch_annotation.cpp
     api/api_handler_sch_libraries.cpp
     api/api_handler_sch.cpp
+    api/api_handler_sch_tasks.cpp
     api/api_handler_symbol.cpp
     api/headless_sch_context.cpp
     api/headless_symbol_editor_context.cpp
@@ -571,6 +598,7 @@ set( EESCHEMA_SRCS
     tools/assign_footprints.cpp
     tools/backannotate.cpp
     tools/sch_align_tool.cpp
+    tools/sch_mdw_part_tool.cpp
     tools/ee_graphic_tool.cpp
     tools/ee_grid_helper.cpp
     tools/rule_area_create_helper.cpp

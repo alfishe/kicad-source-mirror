@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <stack>
 
@@ -30,6 +31,7 @@
 
 #include <kicommon.h>
 #include <base_units.h>
+#include <eda_units.h>
 #include <wx/intl.h>
 
 #if defined(WIN32)
@@ -209,16 +211,18 @@ public:
             m_units( EDA_UNITS::UNSCALED ),
             m_valueDbl( 0 ),
             m_stringIsWildcard( false ),
+            m_stringIsLiteral( false ),
             m_isDeferredDbl( false ),
             m_isDeferredStr( false )
     {}
 
-    VALUE( const wxString& aStr, bool aIsWildcard = false ) :
+    VALUE( const wxString& aStr, bool aIsWildcard = false, bool aIsLiteral = true ) :
             m_type( VT_STRING ),
             m_units( EDA_UNITS::UNSCALED ),
             m_valueDbl( 0 ),
             m_valueStr( aStr ),
             m_stringIsWildcard( aIsWildcard ),
+            m_stringIsLiteral( aIsLiteral ),
             m_isDeferredDbl( false ),
             m_isDeferredStr( false )
     {}
@@ -228,6 +232,7 @@ public:
             m_units( EDA_UNITS::UNSCALED ),
             m_valueDbl( aVal ),
             m_stringIsWildcard( false ),
+            m_stringIsLiteral( false ),
             m_isDeferredDbl( false ),
             m_isDeferredStr( false )
     {}
@@ -301,6 +306,7 @@ public:
         m_type = val.m_type;
         m_valueDbl = val.m_valueDbl;
         m_stringIsWildcard = val.m_stringIsWildcard;
+        m_stringIsLiteral = val.m_stringIsLiteral;
         m_units = val.m_units;
 
         if( m_type == VT_STRING )
@@ -313,6 +319,8 @@ public:
 
     bool StringIsWildcard() const { return m_stringIsWildcard; }
 
+    bool StringIsLiteral() const { return m_stringIsLiteral; }
+
 private:
     VAR_TYPE_T                m_type;
     EDA_UNITS                 m_units;
@@ -322,6 +330,7 @@ private:
     INPLACE_FUNCTION<double()>   m_lambdaDbl;
     INPLACE_FUNCTION<wxString()> m_lambdaStr;
     bool                         m_stringIsWildcard;
+    bool                         m_stringIsLiteral;
     mutable bool                 m_isDeferredDbl;
     mutable bool                 m_isDeferredStr;
 
@@ -343,6 +352,12 @@ public:
 class KICOMMON_API CONTEXT
 {
 public:
+    struct STACK_OVERFLOW {};
+
+    using ERROR_CALLBACK = std::function<void( const wxString& aMessage, int aOffset )>;
+
+    static constexpr int STACK_CAPACITY = 100;
+
     CONTEXT() :
             m_stack(),
             m_stackPtr( 0 ),
@@ -405,9 +420,12 @@ public:
         return m_ownedValues.back();
     }
 
-    void Push( VALUE* v )
+    void Push( VALUE* aValue )
     {
-        m_stack[ m_stackPtr++ ] = v;
+        if( m_stackPtr >= STACK_CAPACITY )
+            stackOverflow();
+
+        m_stack[ m_stackPtr++ ] = aValue;
     }
 
     VALUE* Pop()
@@ -438,9 +456,22 @@ public:
         return m_stackPtr;
     };
 
-    void SetErrorCallback( std::function<void( const wxString& aMessage, int aOffset )> aCallback )
+    /// Discard operands while retaining allocated values and context settings.
+    void ClearStack()
+    {
+        m_stackPtr = 0;
+    }
+
+    void SetErrorCallback( ERROR_CALLBACK aCallback )
     {
         m_errorCallback = std::move( aCallback );
+    }
+
+    /// Install a callback and return the previous one.
+    ERROR_CALLBACK ExchangeErrorCallback( ERROR_CALLBACK aCallback )
+    {
+        m_errorCallback.swap( aCallback );
+        return aCallback;
     }
 
     bool HasErrorCallback() { return m_errorCallback != nullptr; }
@@ -450,19 +481,21 @@ public:
 private:
     static constexpr std::size_t INLINE_VALUE_COUNT = 32;
 
+    [[noreturn]] void stackOverflow();
+
     VALUE* inlineValue( std::size_t aIndex )
     {
         return reinterpret_cast<VALUE*>( m_inlineStorage ) + aIndex;
     }
 
     std::vector<VALUE*> m_ownedValues;
-    VALUE*              m_stack[100];       // std::stack not performant enough
+    VALUE*              m_stack[STACK_CAPACITY];    // std::stack not performant enough
     int                 m_stackPtr;
 
     alignas( VALUE ) unsigned char m_inlineStorage[INLINE_VALUE_COUNT * sizeof( VALUE )];
     std::size_t                    m_inlineUsed;
 
-    std::function<void( const wxString& aMessage, int aOffset )> m_errorCallback;
+    ERROR_CALLBACK m_errorCallback;
 };
 
 
@@ -502,6 +535,9 @@ public:
     {
         return nullptr;
     }
+
+    /// Empty when the function table does not declare argument counts.
+    virtual std::optional<size_t> GetFuncArgCount( const wxString& aName ) const { return std::nullopt; }
 
 protected:
     std::vector<UOP*> m_ucode;
@@ -572,12 +608,12 @@ public:
         m_pos = 0;
     }
 
-    int GetChar() const
+    int GetChar( size_t aOffset = 0 ) const
     {
-        if( m_pos >= m_str.length() )
+        if( m_pos + aOffset >= m_str.length() )
             return 0;
 
-        return m_str[m_pos];
+        return m_str[m_pos + aOffset];
     }
 
     bool Done() const
@@ -689,6 +725,16 @@ protected:
     std::vector<TREE_NODE*>  m_gcItems;
     std::vector<wxString*>   m_gcStrings;
 };
+
+
+/**
+ * Escape text for use between the quotes of an expression string.
+ *
+ * The tokenizer's only escape is \', so text ending in a backslash has no encoding.
+ *
+ * @return the escaped text without its quotes, or nothing if the text cannot be written.
+ */
+KICOMMON_API std::optional<wxString> EscapeStringLiteral( const wxString& aText );
 
 
 } // namespace LIBEVAL

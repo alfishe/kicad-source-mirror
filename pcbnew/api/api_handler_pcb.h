@@ -24,10 +24,14 @@
 #include <api/api_handler_board.h>
 #include <api/pcb_context.h>
 #include <api/board/board_jobs.pb.h>
-#include <api/common/commands/cross_probe_commands.pb.h>
+#include <api/board/board_tasks.pb.h>
+#include <api/common/commands/annotation_commands.pb.h>
+#include <api/common/tasks.pb.h>
+#include <api/internal/cross_probe_commands.pb.h>
 #include <api/common/commands/project_commands.pb.h>
 #include <api/common/commands/variant_commands.pb.h>
 #include <api/common/commands/library_commands.pb.h>
+#include <kiway.h>
 #include <properties/property_mgr.h>
 
 using namespace kiapi::board::jobs;
@@ -36,6 +40,7 @@ using namespace kiapi::board::jobs;
 class PCB_EDIT_FRAME;
 class PCB_TRACK;
 class PROPERTY_BASE;
+class ZONE;
 class JOB_EXPORT_PCB_FAB;
 class JOB_EXPORT_PCB_ODB;
 
@@ -51,6 +56,12 @@ class API_HANDLER_PCB : public API_HANDLER_BOARD
 public:
     API_HANDLER_PCB( PCB_EDIT_FRAME* aFrame );
     API_HANDLER_PCB( std::shared_ptr<PCB_CONTEXT> aContext, PCB_EDIT_FRAME* aFrame = nullptr );
+
+    bool HandleInternalApiRequest( const std::string& aRequest, std::string& aResponse ) override;
+
+protected:
+    virtual bool processApiRequest( KIWAY::FACE_T aFace, const std::string& aRequest,
+                                    std::string& aResponse );
 
 private:
     typedef std::map<std::string, PROPERTY_BASE*> PROTO_PROPERTY_MAP;
@@ -124,6 +135,24 @@ private:
     HANDLER_RESULT<ImportNetlistResponse> handleImportNetlist(
             const HANDLER_CONTEXT<ImportNetlist>& aCtx );
 
+    HANDLER_RESULT<kiapi::common::commands::ForwardAnnotationResponse>
+    handleUpdateBoardFromSchematic(
+            const HANDLER_CONTEXT<kiapi::common::commands::UpdateBoardFromSchematic>& aCtx );
+
+    HANDLER_RESULT<ImportSpecctraSessionResponse> handleImportSpecctraSession(
+            const HANDLER_CONTEXT<ImportSpecctraSession>& aCtx );
+    HANDLER_RESULT<kiapi::common::tasks::StartTaskResponse> handleStartRefillZonesTask(
+            const HANDLER_CONTEXT<kiapi::board::tasks::StartRefillZonesTask>& aCtx );
+
+    HANDLER_RESULT<kiapi::common::tasks::StartTaskResponse> handleStartDrcTask(
+            const HANDLER_CONTEXT<kiapi::board::tasks::StartDrcTask>& aCtx );
+
+    HANDLER_RESULT<kiapi::board::tasks::DrcTaskResult> handleGetDrcTaskResult(
+            const HANDLER_CONTEXT<kiapi::board::tasks::GetDrcTaskResult>& aCtx );
+
+    class REFILL_ZONES_TASK;
+    class DRC_TASK;
+
     HANDLER_RESULT<BoardEditorAppearanceSettings> handleGetBoardEditorAppearanceSettings(
             const HANDLER_CONTEXT<GetBoardEditorAppearanceSettings>& aCtx );
 
@@ -184,6 +213,9 @@ private:
     HANDLER_RESULT<types::RunJobResponse> handleRunBoardJobExportGencad(
             const HANDLER_CONTEXT<RunBoardJobExportGencad>& aCtx );
 
+    HANDLER_RESULT<types::RunJobResponse> handleRunBoardJobExportSpecctraDsn(
+            const HANDLER_CONTEXT<RunBoardJobExportSpecctraDsn>& aCtx );
+
     HANDLER_RESULT<types::RunJobResponse> handleRunBoardJobExportIpc2581(
             const HANDLER_CONTEXT<RunBoardJobExportIpc2581>& aCtx );
 
@@ -199,14 +231,14 @@ private:
     HANDLER_RESULT<types::RunJobResponse> handleRunBoardJobExportStats(
             const HANDLER_CONTEXT<RunBoardJobExportStats>& aCtx );
 
-    HANDLER_RESULT<commands::CrossProbeAnnounceResponse> handleCrossProbeAnnounce(
-            const HANDLER_CONTEXT<commands::CrossProbeAnnounce>& aCtx );
+    HANDLER_RESULT<kiapi::internal::CrossProbeAnnounceResponse> handleCrossProbeAnnounce(
+            const HANDLER_CONTEXT<kiapi::internal::CrossProbeAnnounce>& aCtx );
 
-    HANDLER_RESULT<commands::SyncSelectionResponse> handleSyncSelection(
-            const HANDLER_CONTEXT<commands::SyncSelection>& aCtx );
+    HANDLER_RESULT<kiapi::internal::SyncSelectionResponse> handleSyncSelection(
+            const HANDLER_CONTEXT<kiapi::internal::SyncSelection>& aCtx );
 
-    HANDLER_RESULT<commands::HighlightNetsResponse> handleHighlightNets(
-            const HANDLER_CONTEXT<commands::HighlightNets>& aCtx );
+    HANDLER_RESULT<kiapi::internal::HighlightNetsResponse> handleHighlightNets(
+            const HANDLER_CONTEXT<kiapi::internal::HighlightNets>& aCtx );
 
 protected:
     kiapi::common::types::DocumentType thisDocumentType() const override
@@ -237,6 +269,9 @@ private:
     PCB_CONTEXT* pcbContext() const { return static_cast<PCB_CONTEXT*>( context() ); }
 
     PCB_EDIT_FRAME* frame() const;
+
+    HANDLER_RESULT<std::vector<ZONE*>>
+    resolveZonesToFill( const google::protobuf::RepeatedPtrField<kiapi::common::types::KIID>& aZoneIds ) const;
 };
 
 #endif //KICAD_API_HANDLER_PCB_H

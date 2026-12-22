@@ -31,6 +31,7 @@
 #include <sch_edit_frame.h>
 #include <sch_shape.h>
 #include <sch_bitmap.h>
+#include <reporter.h>
 #include <string_utils.h>
 #include <bezier_curves.h>
 #include <wx/base64.h>
@@ -56,10 +57,37 @@ static const std::vector<wxString> c_attributesWhitelist = { "Datasheet",
 // clang-format on
 
 
-SCH_EASYEDA_PARSER::SCH_EASYEDA_PARSER( SCHEMATIC*         aSchematic,
-                                        PROGRESS_REPORTER* aProgressReporter )
+SCH_EASYEDA_PARSER::SCH_EASYEDA_PARSER( SCHEMATIC* aSchematic, PROGRESS_REPORTER* aProgressReporter,
+                                        REPORTER* aReporter )
 {
     m_schematic = aSchematic;
+    m_reporter = aReporter;
+}
+
+
+// Fields past the text are optional and some exports omit them
+static constexpr size_t TEXT_MIN_FIELDS = 13;
+
+
+static wxString optionalField( const wxArrayString& aArr, size_t aIndex )
+{
+    return aIndex < aArr.size() ? aArr[aIndex] : wxString();
+}
+
+
+bool SCH_EASYEDA_PARSER::checkTextFields( const wxArrayString& aArr )
+{
+    if( aArr.size() >= TEXT_MIN_FIELDS )
+        return true;
+
+    if( m_reporter )
+    {
+        m_reporter->Report( wxString::Format( _( "Skipped a text with %d of %d fields." ), (int) aArr.size(),
+                                              (int) TEXT_MIN_FIELDS ),
+                            RPT_SEVERITY_WARNING );
+    }
+
+    return false;
 }
 
 
@@ -705,16 +733,20 @@ void SCH_EASYEDA_PARSER::ParseSymbolShapes( LIB_SYMBOL*                  aSymbol
             //bool               show = mainParts[1].Lower() != wxS( "none" );
             ELECTRICAL_PINTYPE elecType = ConvertElecType( mainParts[2] );
             wxString           pinNumber = mainParts[3];
-            VECTOR2D           pinPos( Convert( mainParts[4] ), Convert( mainParts[5] ) );
             //int                pinRot = Convert( mainParts[6] );
 
-            VECTOR2D pinDotPos( Convert( pinDotParts[0] ), Convert( pinDotParts[1] ) );
+            // The dot is where wires attach. The record's own position drifts from it in some exports
+            VECTOR2D pinPos( Convert( pinDotParts[0] ), Convert( pinDotParts[1] ) );
 
             bool     nameVisible = pinNameParts[0] != wxS( "0" );
             wxString pinName = pinNameParts[4];
 
             bool     numVisible = pinNumParts[0] != wxS( "0" );
             // wxString ptSize = pinNumParts[4];
+
+            // The shown number is the one the board's pads carry, and it can differ from the record's id
+            if( pinNumParts.size() > 4 && !pinNumParts[4].Trim().IsEmpty() )
+                pinNumber = pinNumParts[4].Trim();
 
             VECTOR2D startPoint;
             bool     vertical = false;
@@ -840,6 +872,9 @@ void SCH_EASYEDA_PARSER::ParseSymbolShapes( LIB_SYMBOL*                  aSymbol
         }
         else if( elType == wxS( "T" ) )
         {
+            if( !checkTextFields( arr ) )
+                continue;
+
             wxString textType = arr[1];
             VECTOR2D pos( Convert( arr[2] ), Convert( arr[3] ) );
             int      angle = Convert( arr[4] );
@@ -848,12 +883,12 @@ void SCH_EASYEDA_PARSER::ParseSymbolShapes( LIB_SYMBOL*                  aSymbol
             wxString fontSize = arr[7];
             wxString baselineAlign = arr[10];
             wxString textStr = arr[12];
-            bool     visible = arr[13] != wxS( "0" );
+            bool     visible = optionalField( arr, 13 ) != wxS( "0" );
 
             textStr.Replace( wxS( "\\n" ), wxS( "\n" ) );
             textStr = UnescapeHTML( textStr );
 
-            wxString halignStr = arr[14]; // Empty, start, middle, end, inherit
+            wxString halignStr = optionalField( arr, 14 ); // Empty, start, middle, end, inherit
 
             bool      added = false;
             EDA_TEXT* textItem = nullptr;
@@ -940,15 +975,22 @@ LIB_SYMBOL* SCH_EASYEDA_PARSER::ParseSymbol( const VECTOR2D&              aOrigi
     else if( ( valOpt = get_opt( aParams, wxS( "spicePre" ) ) ) )
         symbolPrefix = *valOpt;
 
-    LIB_ID libId = EasyEdaToKiCadLibID( wxEmptyString, symbolName );
-
-    ksymbol->SetLibId( libId );
     ksymbol->SetName( symbolName );
+
+    LIB_ID libId = EasyEdaToKiCadLibID( wxEmptyString, symbolName );
+    ksymbol->SetLibId( libId );
 
     ksymbol->GetReferenceField().SetText( symbolPrefix );
     ksymbol->GetValueField().SetText( symbolName );
 
-    for( wxString attrName : c_attributesWhitelist )
+    // Frames and other parts with no package never reach the board
+    if( ( valOpt = get_opt( aParams, wxS( "package" ) ) ) && *valOpt == wxS( "NONE" ) )
+    {
+        ksymbol->SetExcludedFromBoard( true );
+        ksymbol->SetExcludedFromBOM( true );
+    }
+
+    for( const wxString& attrName : c_attributesWhitelist )
     {
         wxString srcName = attrName;
 
@@ -987,9 +1029,9 @@ std::pair<LIB_SYMBOL*, bool> SCH_EASYEDA_PARSER::MakePowerSymbol( const wxString
 
     LIB_ID libId = EasyEdaToKiCadLibID( wxEmptyString, aNetname );
 
+    ksymbol->SetName( aNetname );
     ksymbol->SetGlobalPower();
     ksymbol->SetLibId( libId );
-    ksymbol->SetName( aNetname );
     ksymbol->GetReferenceField().SetText( wxS( "#PWR" ) );
     ksymbol->GetReferenceField().SetVisible( false );
     ksymbol->GetValueField().SetText( aNetname );
@@ -1125,6 +1167,10 @@ void SCH_EASYEDA_PARSER::ParseSchematic( SCHEMATIC* aSchematic, SCH_SHEET* aRoot
 
             wxString referenceStr = sym->GetReferenceField().GetText();
 
+            // A frame can share its designator with a real part, which hides that part from the netlist
+            if( sym->GetExcludedFromBoard() )
+                referenceStr = wxS( "#" ) + referenceStr;
+
             m_relOrigin = pcbOrigin;
             LIB_ID libId = EasyEdaToKiCadLibID( wxEmptyString, symbolName );
 
@@ -1142,13 +1188,26 @@ void SCH_EASYEDA_PARSER::ParseSchematic( SCHEMATIC* aSchematic, SCH_SHEET* aRoot
             sepShapeStr.Replace( wxS( "^^" ), wxS( "\n" ) );
 
             wxArrayString segments = wxSplit( sepShapeStr, '\n', '\0' );
+
+            if( arr.size() < 5 || segments.size() < 3 )
+                continue;
+
             // wxArrayString mainParts = wxSplit( segments[0], '~', '\0' );
-            // wxArrayString uselessParts = wxSplit( segments[1], '~', '\0' );
+            wxArrayString pinParts = wxSplit( segments[1], '~', '\0' );
             wxArrayString valueParts = wxSplit( segments[2], '~', '\0' );
+
+            if( valueParts.size() < 9 )
+                continue;
 
             wxString flagTypename = arr[1];
             VECTOR2D pos( Convert( arr[2] ), Convert( arr[3] ) );
             double   angle = Convert( arr[4] );
+
+            VECTOR2D pinPos;
+
+            // Wires attach at the end of the flag's stub, which can sit off the flag's origin
+            if( pinParts.size() >= 2 && pinParts[0].ToCDouble( &pinPos.x ) && pinParts[1].ToCDouble( &pinPos.y ) )
+                pos = pinPos;
 
             wxString netnameValue = valueParts[0];
             VECTOR2D valuePos( Convert( valueParts[2] ), Convert( valueParts[3] ) );
@@ -1171,7 +1230,8 @@ void SCH_EASYEDA_PARSER::ParseSchematic( SCHEMATIC* aSchematic, SCH_SHEET* aRoot
                 if( segments.size() > 3 )
                 {
                     wxArrayString shapeParts = wxSplit( segments[3], '~', '\0' );
-                    if( shapeParts[0] == wxS( "PL" ) )
+
+                    if( shapeParts.size() >= 2 && shapeParts[0] == wxS( "PL" ) )
                     {
                         wxArrayString ptArr = wxSplit( shapeParts[1], ' ', '\0' );
 
@@ -1211,9 +1271,9 @@ void SCH_EASYEDA_PARSER::ParseSchematic( SCHEMATIC* aSchematic, SCH_SHEET* aRoot
             }
             else
             {
-                auto        pair = MakePowerSymbol( flagTypename, netnameValue );
-                LIB_SYMBOL* pwrLibSym = pair.first;
-                bool        flip = pair.second;
+                auto                        pair = MakePowerSymbol( flagTypename, netnameValue );
+                std::unique_ptr<LIB_SYMBOL> pwrLibSym( pair.first );
+                bool                        flip = pair.second;
 
                 LIB_ID libId = EasyEdaToKiCadLibID( wxEmptyString, netnameValue );
 
@@ -1371,6 +1431,9 @@ void SCH_EASYEDA_PARSER::ParseSchematic( SCHEMATIC* aSchematic, SCH_SHEET* aRoot
         }
         else if( rootType == wxS( "T" ) )
         {
+            if( !checkTextFields( arr ) )
+                continue;
+
             VECTOR2D pos( Convert( arr[2] ), Convert( arr[3] ) );
             int      angle = Convert( arr[4] );
             // wxString color = arr[5];
@@ -1382,7 +1445,7 @@ void SCH_EASYEDA_PARSER::ParseSchematic( SCHEMATIC* aSchematic, SCH_SHEET* aRoot
             textStr.Replace( wxS( "\\n" ), wxS( "\n" ) );
             textStr = UnescapeHTML( textStr );
 
-            wxString halignStr = arr[14]; // Empty, start, middle, end, inherit
+            wxString halignStr = optionalField( arr, 14 ); // Empty, start, middle, end, inherit
 
             std::unique_ptr<SCH_TEXT> textItem =
                     std::make_unique<SCH_TEXT>( RelPos( pos ), textStr );

@@ -23,12 +23,12 @@
 #include <wx/filedlg.h>
 #include <wx/filefn.h>
 #include <wx/hyperlink.h>
+#include <wx/valnum.h>
 #include <advanced_config.h>
 #include <kiplatform/ui.h>
 
 #include <functional>
 #include <iomanip>
-#include <utility>
 #include <sstream>
 
 using namespace std::placeholders;
@@ -50,6 +50,7 @@ using namespace std::placeholders;
 #include <dialogs/dialog_pns_diff_pair_dimensions.h>
 #include <dialogs/dialog_track_via_size.h>
 #include <dialogs/dialog_router_save_test_case.h>
+#include <dialogs/dialog_text_entry.h>
 #include <math/vector2wx.h>
 #include <paths.h>
 #include <wildcards_and_files_ext.h>
@@ -86,6 +87,7 @@ using namespace std::placeholders;
 
 #include "router_tool.h"
 #include "router_status_view_item.h"
+#include "pns_block_dragger.h"
 #include "pns_router.h"
 #include "pns_itemset.h"
 #include "pns_line.h"
@@ -281,6 +283,35 @@ static const TOOL_ACTION ACT_CustomTrackWidth( TOOL_ACTION_ARGS()
         .Tooltip( _( "Shows a dialog for changing the track width and via size." ) )
         .Icon( BITMAPS::width_track ) );
 
+// E belongs to the global Properties action outside spread mode. Init() gates it.
+static const TOOL_ACTION ACT_SpreadTracksSetDistance( TOOL_ACTION_ARGS()
+        .Name( "pcbnew.InteractiveRouter.SpreadTracksSetDistance" )
+        .Scope( AS_CONTEXT )
+        .DefaultHotkey( 'E' )
+        .LegacyHotkeyName( "Set Spreading Distance" )
+        .FriendlyName( _( "Set Spreading Distance..." ) )
+        .Tooltip( _( "Sets the distance between the tracks for the Spread Tracks tool." ) )
+     );
+
+static const TOOL_ACTION ACT_IncreaseSpreadingDistance( TOOL_ACTION_ARGS()
+        .Name( "pcbnew.InteractiveRouter.IncreaseSpreadingDistance" )
+        .Scope( AS_CONTEXT )
+        .DefaultHotkey( ']' )
+        .LegacyHotkeyName( "Increase Spreading Distance" )
+        .FriendlyName( _( "Increase Spreading Distance..." ) )
+        .Tooltip( _( "Increases the distance between the tracks for the Spread Tracks tool by one grid unit." ) )
+     );
+
+static const TOOL_ACTION ACT_DecreaseSpreadingDistance( TOOL_ACTION_ARGS()
+        .Name( "pcbnew.InteractiveRouter.DecreaseSpreadingDistance" )
+        .Scope( AS_CONTEXT )
+        .DefaultHotkey( '[' )
+        .LegacyHotkeyName( "Decrease Spreading Distance" )
+        .FriendlyName( _( "Decrease Spreading Distance..." ) )
+        .Tooltip( _( "Decreases the distance between the tracks for the Spread Tracks tool by one grid unit." ) )
+     );
+
+
 static const TOOL_ACTION ACT_SwitchPosture( TOOL_ACTION_ARGS()
         .Name( "pcbnew.InteractiveRouter.SwitchPosture" )
         .Scope( AS_CONTEXT )
@@ -338,8 +369,7 @@ ROUTER_TOOL::ROUTER_TOOL() :
         m_originalActiveLayer( UNDEFINED_LAYER ),
         m_viaStackResumeLayer( UNDEFINED_LAYER ),
         m_inRouterTool( false ),
-        m_inRouteSelected( false ),
-        m_startWithVia( false )
+        m_inRouteSelected( false )
 {
 }
 
@@ -364,8 +394,7 @@ protected:
     void update() override
     {
         BOARD_DESIGN_SETTINGS& bds = m_frame.GetBoard()->GetDesignSettings();
-        bool                   useIndex = !bds.m_UseConnectedTrackWidth &&
-                                          !bds.UseCustomTrackViaSize();
+        bool                   useIndex = !bds.m_UseConnectedTrackWidth && !bds.UseCustomTrackViaSize();
         wxString               msg;
 
         Clear();
@@ -432,8 +461,8 @@ protected:
 
     OPT_TOOL_EVENT eventHandler( const wxMenuEvent& aEvent ) override
     {
-        BOARD_DESIGN_SETTINGS &bds = m_frame.GetBoard()->GetDesignSettings();
-        int id = aEvent.GetId();
+        BOARD_DESIGN_SETTINGS& bds = m_frame.GetBoard()->GetDesignSettings();
+        int                    id = aEvent.GetId();
 
         // On Windows, this handler can be called with an event ID not existing in any
         // menuitem, so only set flags when we have an ID match.
@@ -481,8 +510,8 @@ class DIFF_PAIR_MENU : public ACTION_MENU
 {
 public:
     DIFF_PAIR_MENU( PCB_EDIT_FRAME& aFrame ) :
-        ACTION_MENU( true ),
-        m_frame( aFrame )
+            ACTION_MENU( true ),
+            m_frame( aFrame )
     {
         SetIcon( BITMAPS::width_track_via );
         SetTitle( _( "Select Differential Pair Dimensions" ) );
@@ -558,8 +587,8 @@ protected:
 
     OPT_TOOL_EVENT eventHandler( const wxMenuEvent& aEvent ) override
     {
-        BOARD_DESIGN_SETTINGS &bds = m_frame.GetBoard()->GetDesignSettings();
-        int id = aEvent.GetId();
+        BOARD_DESIGN_SETTINGS& bds = m_frame.GetBoard()->GetDesignSettings();
+        int                    id = aEvent.GetId();
 
         // On Windows, this handler can be called with an event ID not existing in any
         // menuitem, so only set flags when we have an ID match.
@@ -601,7 +630,7 @@ bool ROUTER_TOOL::Init()
 
     PCB_EDIT_FRAME* frame = getEditFrame<PCB_EDIT_FRAME>();
 
-    wxASSERT( frame );
+    wxCHECK( frame, false );
 
     auto& menu = m_menu->GetMenu();
     menu.SetUntranslatedTitle( _HKI( "Interactive Router" ) );
@@ -628,6 +657,12 @@ bool ROUTER_TOOL::Init()
             [this]( const SELECTION& )
             {
                 return !m_router->RoutingInProgress();
+            };
+
+    auto spreadingTracksCond =
+            [this]( const SELECTION& )
+            {
+                return m_router->Mode() == PNS::PNS_MODE_SPREAD_TRACKS;
             };
 
     auto inRouteSelected =
@@ -729,6 +764,14 @@ bool ROUTER_TOOL::Init()
     mgr->SetConditions( ACT_SwitchCornerModeArc45,    CHECK( cornerModeArc45Cond ) );
     mgr->SetConditions( ACT_SwitchCornerModeArc90,    CHECK( cornerModeArc90Cond ) );
 
+    // Claim the spreading keys in spread mode only, or E never reaches PCB_ACTIONS::properties
+    // and the track and via size dialog stops opening while routing.
+    const ACTION_CONDITIONS spreading = ACTION_CONDITIONS().HotkeyEnable( spreadingTracksCond );
+
+    mgr->SetConditions( ACT_SpreadTracksSetDistance, spreading );
+    mgr->SetConditions( ACT_IncreaseSpreadingDistance, spreading );
+    mgr->SetConditions( ACT_DecreaseSpreadingDistance, spreading );
+
     auto diffPairCond =
         [this]( const SELECTION& )
         {
@@ -739,6 +782,10 @@ bool ROUTER_TOOL::Init()
 
     menu.AddMenu( m_trackViaMenu.get(),               SELECTION_CONDITIONS::ShowAlways );
     menu.AddMenu( m_diffPairMenu.get(),               diffPairCond );
+    
+    menu.AddItem( ACT_IncreaseSpreadingDistance,      spreadingTracksCond );
+    menu.AddItem( ACT_DecreaseSpreadingDistance,      spreadingTracksCond );
+    menu.AddItem( ACT_SpreadTracksSetDistance,        spreadingTracksCond );
 
     menu.AddItem( PCB_ACTIONS::routerSettingsDialog,  SELECTION_CONDITIONS::ShowAlways );
 
@@ -754,6 +801,8 @@ void ROUTER_TOOL::Reset( RESET_REASON aReason )
 {
     if( aReason == RUN )
         TOOL_BASE::Reset( aReason );
+    else
+        invalidateWorld();
 }
 
 // Saves the complete event log and the dump of the PCB, allowing us to
@@ -889,7 +938,7 @@ void ROUTER_TOOL::saveRouterDebugLog()
         if( item->OfKind( PNS::ITEM::HOLE_T ) )
             continue;
 
-        wxASSERT_MSG( item->Parent() != nullptr, "removed an item with no parent uuid?" );
+        wxCHECK2_MSG( item->Parent() != nullptr, continue, "removed an item with no parent uuid?" );
 
         if( item->Parent() )
             logData.m_RemovedItems.insert( item->Parent()->m_Uuid );
@@ -1041,110 +1090,11 @@ void ROUTER_TOOL::switchLayerOnViaPlacement()
 // N.B. aTargetLayer is a PNS layer, not a PCB_LAYER_ID
 void ROUTER_TOOL::updateSizesAfterRouterEvent( int aTargetLayer, const VECTOR2I& aPos )
 {
-    std::vector<PNS::NET_HANDLE> nets = m_router->GetCurrentNets();
+    const std::vector<PNS::NET_HANDLE> nets = m_router->GetCurrentNets();
 
-    PNS::SIZES_SETTINGS          sizes     = m_router->Sizes();
-    BOARD_DESIGN_SETTINGS&       bds       = board()->GetDesignSettings();
-    std::shared_ptr<DRC_ENGINE>& drcEngine = bds.m_DRCEngine;
-    DRC_CONSTRAINT               constraint;
-    PCB_LAYER_ID                 targetLayer = m_iface->GetBoardLayerFromPNSLayer( aTargetLayer );
+    PNS::SIZES_SETTINGS sizes( m_router->Sizes() );
 
-    PCB_TRACK dummyTrack( board() );
-    dummyTrack.SetFlags( ROUTER_TRANSIENT );
-    dummyTrack.SetLayer( targetLayer );
-    dummyTrack.SetNet( nets.empty() ? nullptr: static_cast<NETINFO_ITEM*>( nets[0] ) );
-    dummyTrack.SetStart( aPos );
-    dummyTrack.SetEnd( dummyTrack.GetStart() );
-
-    constraint = drcEngine->EvalRules( CLEARANCE_CONSTRAINT, &dummyTrack, nullptr, targetLayer );
-
-    if( constraint.m_Value.Min() >= bds.m_MinClearance )
-    {
-        sizes.SetClearance( constraint.m_Value.Min() );
-        sizes.SetClearanceSource( constraint.GetName() );
-    }
-    else
-    {
-        sizes.SetClearance( bds.m_MinClearance );
-        sizes.SetClearanceSource( _( "board minimum clearance" ) );
-    }
-
-    if( bds.UseNetClassTrack() || !sizes.TrackWidthIsExplicit() )
-    {
-        constraint = drcEngine->EvalRules( TRACK_WIDTH_CONSTRAINT, &dummyTrack, nullptr,
-                                           targetLayer );
-
-        if( !constraint.IsNull() )
-        {
-            int width = sizes.TrackWidth();
-
-            // Only change the size if we're explicitly using the net class, or we're out of range
-            // for our new constraints. Otherwise, just leave the track width alone so we don't
-            // change for no reason.
-            if( bds.UseNetClassTrack()
-                    || ( width < bds.m_TrackMinWidth )
-                    || ( width < constraint.m_Value.Min() )
-                    || ( width > constraint.m_Value.Max() ) )
-            {
-                sizes.SetTrackWidth( std::max( bds.m_TrackMinWidth, constraint.m_Value.Opt() ) );
-            }
-
-            if( sizes.TrackWidth() == constraint.m_Value.Opt() )
-                sizes.SetWidthSource( constraint.GetName() );
-            else if( sizes.TrackWidth() == bds.m_TrackMinWidth )
-                sizes.SetWidthSource( _( "board minimum track width" ) );
-            else
-                sizes.SetWidthSource( _( "existing track" ) );
-        }
-    }
-
-    if( nets.size() >= 2 && ( bds.UseNetClassDiffPair() || !sizes.TrackWidthIsExplicit() ) )
-    {
-        PCB_TRACK dummyTrackB( board() );
-        dummyTrackB.SetFlags( ROUTER_TRANSIENT );
-        dummyTrackB.SetLayer( targetLayer );
-        dummyTrackB.SetNet( static_cast<NETINFO_ITEM*>( nets[1] ) );
-        dummyTrackB.SetStart( aPos );
-        dummyTrackB.SetEnd( dummyTrackB.GetStart() );
-
-        constraint = drcEngine->EvalRules( TRACK_WIDTH_CONSTRAINT, &dummyTrack, &dummyTrackB,
-                                           targetLayer );
-
-        if( !constraint.IsNull() )
-        {
-            if( bds.UseNetClassDiffPair()
-                    || ( sizes.DiffPairWidth() < bds.m_TrackMinWidth )
-                    || ( sizes.DiffPairWidth() < constraint.m_Value.Min() )
-                    || ( sizes.DiffPairWidth() > constraint.m_Value.Max() ) )
-            {
-                sizes.SetDiffPairWidth( std::max( bds.m_TrackMinWidth, constraint.m_Value.Opt() ) );
-            }
-
-            if( sizes.DiffPairWidth() == constraint.m_Value.Opt() )
-                sizes.SetDiffPairWidthSource( constraint.GetName() );
-            else
-                sizes.SetDiffPairWidthSource( _( "board minimum track width" ) );
-        }
-
-        constraint = drcEngine->EvalRules( DIFF_PAIR_GAP_CONSTRAINT, &dummyTrack, &dummyTrackB,
-                                           targetLayer );
-
-        if( !constraint.IsNull() )
-        {
-            if( bds.UseNetClassDiffPair()
-                    || ( sizes.DiffPairGap() < bds.m_MinClearance )
-                    || ( sizes.DiffPairGap() < constraint.m_Value.Min() )
-                    || ( sizes.DiffPairGap() > constraint.m_Value.Max() ) )
-            {
-                sizes.SetDiffPairGap( std::max( bds.m_MinClearance, constraint.m_Value.Opt() ) );
-            }
-
-            if( sizes.DiffPairGap() == constraint.m_Value.Opt() )
-                sizes.SetDiffPairGapSource( constraint.GetName() );
-            else
-                sizes.SetDiffPairGapSource( _( "board minimum clearance" ) );
-        }
-    }
+    m_iface->ImportSizes( sizes, nullptr, aTargetLayer, nets.empty() ? nullptr : nets[0], aPos );
 
     m_router->UpdateSizes( sizes );
 }
@@ -1187,8 +1137,7 @@ int ROUTER_TOOL::onViaCommand( const TOOL_EVENT& aEvent )
     else
     {
         m_router->ToggleViaPlacement();
-        frame()->SetActiveLayer(
-                m_iface->GetBoardLayerFromPNSLayer( m_router->GetCurrentLayer() ) );
+        frame()->SetActiveLayer( m_iface->GetBoardLayerFromPNSLayer( m_router->GetCurrentLayer() ) );
         updateEndItem( aEvent );
         m_router->Move( m_endSnapPoint, m_endItem );
     }
@@ -1213,9 +1162,9 @@ int ROUTER_TOOL::onViaStackCommand( const TOOL_EVENT& aEvent )
 
     if( presets.empty() )
     {
-        frame()->GetInfoBar()->ShowMessageFor(
-                _( "No microvia stack presets defined. Add one in Board Setup, Microvia Stacks." ), 3000,
-                wxICON_INFORMATION );
+        frame()->GetInfoBar()->ShowMessageFor( _( "No microvia stack presets defined. Add one in Board Setup, "
+                                                  "Microvia Stacks." ),
+                                               3000, wxICON_INFORMATION );
         return 0;
     }
 
@@ -1240,12 +1189,11 @@ int ROUTER_TOOL::onViaStackCommand( const TOOL_EVENT& aEvent )
 
     if( targetLayer == UNDEFINED_LAYER )
     {
-        frame()->GetInfoBar()->ShowMessageFor(
-                wxString::Format( _( "The microvia stack runs between %s and %s. Route on one of those layers "
-                                     "to place it." ),
-                                  board()->GetLayerName( preset.m_StartLayer ),
-                                  board()->GetLayerName( preset.m_EndLayer ) ),
-                3000, wxICON_ERROR );
+        frame()->GetInfoBar()->ShowMessageFor( wxString::Format( _( "The microvia stack runs between %s and %s. "
+                                                                    "Route on one of those layers to place it." ),
+                                                                 board()->GetLayerName( preset.m_StartLayer ),
+                                                                 board()->GetLayerName( preset.m_EndLayer ) ),
+                                               3000, wxICON_ERROR );
         return 0;
     }
 
@@ -1514,6 +1462,7 @@ int ROUTER_TOOL::handleLayerSwitch( const TOOL_EVENT& aEvent, bool aForceVia )
         {
             updateEndItem( aEvent );
             updateSizesAfterRouterEvent( m_iface->GetPNSLayerFromBoardLayer( targetLayer ), m_endSnapPoint );
+            UpdateMessagePanel();
             m_router->Move( m_endSnapPoint, m_endItem );        // refresh
             return 0;
         }
@@ -1674,6 +1623,7 @@ int ROUTER_TOOL::handleLayerSwitch( const TOOL_EVENT& aEvent, bool aForceVia )
     if( bds.UseNetClassVia() || viaType == VIATYPE::MICROVIA )
     {
         PCB_VIA dummyVia( board() );
+        dummyVia.SetFlags( ROUTER_TRANSIENT );
         dummyVia.SetViaType( viaType );
         dummyVia.SetLayerPair( currentLayer, targetLayer );
 
@@ -1682,14 +1632,12 @@ int ROUTER_TOOL::handleLayerSwitch( const TOOL_EVENT& aEvent, bool aForceVia )
 
         DRC_CONSTRAINT constraint;
 
-        constraint = bds.m_DRCEngine->EvalRules( VIA_DIAMETER_CONSTRAINT, &dummyVia, nullptr,
-                                                 currentLayer );
+        constraint = bds.m_DRCEngine->EvalRules( VIA_DIAMETER_CONSTRAINT, &dummyVia, nullptr, currentLayer );
 
         if( !constraint.IsNull() )
             sizes.SetViaDiameter( constraint.m_Value.PinnedOpt() );
 
-        constraint = bds.m_DRCEngine->EvalRules( HOLE_SIZE_CONSTRAINT, &dummyVia, nullptr,
-                                                 currentLayer );
+        constraint = bds.m_DRCEngine->EvalRules( HOLE_SIZE_CONSTRAINT, &dummyVia, nullptr, currentLayer );
 
         if( !constraint.IsNull() )
             sizes.SetViaDrill( constraint.m_Value.PinnedOpt() );
@@ -1744,7 +1692,17 @@ bool ROUTER_TOOL::prepareInteractive( VECTOR2D aStartPosition )
     }
 
     m_originalActiveLayer = editFrame->GetActiveLayer();
-    editFrame->SetActiveLayer( pcbLayer );
+
+    // The layer change and the highlight below both recolour the whole view, and nothing is
+    // painted between them. Hold the first back so the highlight does the only pass.
+    bool recolorPending = false;
+
+    {
+        PCB_DRAW_PANEL_GAL::DEFERRED_RECOLOR deferRecolor( editFrame->GetCanvas() );
+
+        editFrame->SetActiveLayer( pcbLayer );
+        recolorPending = editFrame->GetCanvas()->WasRecolorDeferred();
+    }
 
     if( !getView()->IsLayerVisible( pcbLayer ) )
     {
@@ -1754,10 +1712,9 @@ bool ROUTER_TOOL::prepareInteractive( VECTOR2D aStartPosition )
 
     PNS::SIZES_SETTINGS sizes( m_router->Sizes() );
 
-    m_iface->SetStartLayerFromPCBNew( pcbLayer );
-
     frame()->GetBoard()->GetDesignSettings().m_TempOverrideTrackWidth = false;
-    m_iface->ImportSizes( sizes, m_startItem, nullptr, aStartPosition );
+    sizes.SetViaType( VIATYPE::THROUGH );
+    m_iface->ImportSizes( sizes, m_startItem, pnsLayer, nullptr, aStartPosition );
     sizes.AddLayerPair( m_iface->GetPNSLayerFromBoardLayer( frame()->GetScreen()->m_Route_Layer_TOP ),
                         m_iface->GetPNSLayerFromBoardLayer( frame()->GetScreen()->m_Route_Layer_BOTTOM ) );
 
@@ -1768,13 +1725,21 @@ bool ROUTER_TOOL::prepareInteractive( VECTOR2D aStartPosition )
         if( m_router->Mode() == PNS::PNS_MODE_ROUTE_DIFF_PAIR )
         {
             if( PNS::NET_HANDLE coupledNet = m_router->GetRuleResolver()->DpCoupledNet( m_startItem->Net() ) )
-                highlightNets( true, { m_startItem->Net(), coupledNet } );
+            {
+                if( highlightNets( true, { m_startItem->Net(), coupledNet } ) )
+                    recolorPending = false;
+            }
         }
         else
         {
-            highlightNets( true, { m_startItem->Net() } );
+            if( highlightNets( true, { m_startItem->Net() } ) )
+                recolorPending = false;
         }
     }
+
+    // Not every path above highlights, so the held-back pass may still be owed.
+    if( recolorPending )
+        editFrame->GetCanvas()->ChangeHighContrastLayer( pcbLayer );
 
     controls()->SetAutoPan( true );
 
@@ -1831,13 +1796,24 @@ bool ROUTER_TOOL::finishInteractive()
     m_startItem = nullptr;
     m_endItem   = nullptr;
 
-    frame()->SetActiveLayer( m_originalActiveLayer );
+    // As when starting, the layer change and the highlight would each recolour the whole view
+    bool recolorPending = false;
+
+    {
+        PCB_DRAW_PANEL_GAL::DEFERRED_RECOLOR deferRecolor( frame()->GetCanvas() );
+
+        frame()->SetActiveLayer( m_originalActiveLayer );
+        recolorPending = frame()->GetCanvas()->WasRecolorDeferred();
+    }
+
     UpdateMessagePanel();
     frame()->GetCanvas()->SetCurrentCursor( KICURSOR::ARROW );
     controls()->SetAutoPan( false );
     controls()->ForceCursorPosition( false );
     frame()->UndoRedoBlock( false );
-    highlightNets( false );
+
+    if( !highlightNets( false ) && recolorPending )
+        frame()->GetCanvas()->ChangeHighContrastLayer( m_originalActiveLayer );
 
     return true;
 }
@@ -1846,8 +1822,6 @@ bool ROUTER_TOOL::finishInteractive()
 void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
 {
     m_router->ClearViewDecorations();
-
-    bool startWithVia = std::exchange( m_startWithVia, false );
 
     if( !prepareInteractive( aStartPosition ) )
         return;
@@ -1876,16 +1850,6 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
 
     // Set initial cursor
     setCursor();
-
-    // A via or through pad already reaching the layer 'V' switched to must not gain a second via
-    int  viaTargetLayer = m_iface->GetPNSLayerFromBoardLayer( m_originalActiveLayer );
-    bool startReachesViaTarget = m_startItem && m_startItem->Layers().Overlaps( viaTargetLayer );
-
-    // If the user pressed 'V' before starting to route, enable via placement now
-    if( startWithVia && !startReachesViaTarget )
-    {
-        handleLayerSwitch( ACT_PlaceThroughVia.MakeEvent(), true );
-    }
 
     // Throttle wxEVT_UPDATE_UI during routing. The idle sweep fires between every Wait()
     // iteration and its cost dominates at interactive frame rates.
@@ -2004,6 +1968,7 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
             else
             {
                 updateSizesAfterRouterEvent( m_router->GetCurrentLayer(), m_endSnapPoint );
+                UpdateMessagePanel();
             }
 
             // Synchronize the indicated layer
@@ -2063,8 +2028,6 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
 
             if( evt->IsActivate() && !evt->IsMoveTool() )
                 m_cancelled = true;
-
-            m_router->AbortPlacement();
 
             break;
         }
@@ -2317,7 +2280,7 @@ int ROUTER_TOOL::RouteSelected( const TOOL_EVENT& aEvent )
                 m_iface->SetCommitFlags( APPEND_UNDO );
 
             // Start interactive routing. Will automatically finish if possible.
-            performRouting( VECTOR2D() );
+            performRouting( m_startSnapPoint );
 
             if( m_cancelled )
                 break;
@@ -2435,6 +2398,237 @@ int ROUTER_TOOL::OptimizeSelected( const TOOL_EVENT& aEvent )
 }
 
 
+int ROUTER_TOOL::onSpreadTracksSetDistance( const TOOL_EVENT& aEvent )
+{
+    int                     value = m_router->Settings().GetSpreadTracksDistance();
+    wxIntegerValidator<int> validator( &value );
+    validator.SetRange( 0, 10000000 );
+    WX_TEXT_ENTRY_DIALOG dlg( frame(), _( "Distance:" ), _( "Set Spreading Distance" ) );
+    dlg.SetTextValidator( validator );
+    int modalResult = dlg.ShowModal();
+
+    if( modalResult == wxID_OK )
+    {
+        int newSpreadDist = wxAtoi( dlg.GetValue() );
+        m_router->Settings().SetSpreadTracksDistance( newSpreadDist );
+        m_router->Move( aEvent.Position(), nullptr );
+    }
+
+    return 0;
+}
+
+
+int ROUTER_TOOL::onSpreadTracksIncDecDistance( const TOOL_EVENT& aEvent, bool aInc )
+{
+    VECTOR2I grid = m_gridHelper->GetGrid();
+
+    int dist = m_router->Settings().GetSpreadTracksDistance();
+
+    int remainder = dist % grid.x;
+
+    if( aInc )
+        dist += ( grid.x - remainder ) + grid.x;
+    else
+        dist -= remainder + grid.x;
+
+    if( dist < 0 )
+        dist = 0;
+
+    m_router->Settings().SetSpreadTracksDistance( dist );
+    m_router->Move( aEvent.Position(), nullptr );
+
+    return 0;
+}
+
+
+int ROUTER_TOOL::SpreadTracks( const TOOL_EVENT& aEvent )
+{
+    PNS::ROUTER_MODE mode = PNS::PNS_MODE_SPREAD_TRACKS;
+    PCB_EDIT_FRAME*  frame = getEditFrame<PCB_EDIT_FRAME>();
+    VIEW_CONTROLS*   controls = getViewControls();
+
+    const PCB_SELECTION curSelection = m_toolMgr->GetTool<PCB_SELECTION_TOOL>()->GetSelection();
+
+    TOOL_EVENT         originalEvent = aEvent; // This can change out from under us when the event loop runs
+    SCOPED_TOOL_PUSHER raii( frame, originalEvent );
+
+    m_toolMgr->RunAction( ACTIONS::selectionClear );
+    Activate();
+
+    controls->ShowCursor( true );
+    controls->ForceCursorPosition( false );
+
+    m_router->SetMode( mode );
+    m_cancelled = false;
+
+    if( aEvent.HasPosition() )
+        m_toolMgr->PrimeTool( aEvent.Position() );
+
+    bool pickingStartPoint = true;
+
+    // Snapping uses ViewGetLOD(), which uses the layerVisibilityCache.  Catch any visibility
+    // changes while routing.
+    m_toolMgr->GetView()->SyncLayerVisibilityCache();
+
+    PNS::ITEM_SET trackItems;
+
+    auto loadTrackItems =
+            [&]()
+            {
+                trackItems.Clear();
+
+                for( EDA_ITEM* item : curSelection.GetItemsSortedBySelectionOrder() )
+                {
+                    if( item->Type() == PCB_TRACE_T || item->Type() == PCB_ARC_T )
+                    {
+                        BOARD_CONNECTED_ITEM* bitem = static_cast<BOARD_CONNECTED_ITEM*>( item );
+                        PNS::ITEM*            ritem = m_router->GetWorld()->FindItemByParent( bitem );
+
+                        if( ritem )
+                            trackItems.Add( ritem );
+                    }
+                }
+            };
+
+    loadTrackItems();
+
+    if( trackItems.Empty() )
+    {
+        frame->ShowInfoBarError( _( "Please select a group of tracks you want to spread." ) );
+        return 0;
+    }
+
+    frame->ShowInfoBarMsg( _( "Pick a track you want to spread other tracks around." ) );
+
+    // Only tracks are pickable while spreading.
+    setSelectableItemMask( PNS::ITEM::ARC_T | PNS::ITEM::SEGMENT_T );
+
+    // Main loop: keep receiving events
+    while( TOOL_EVENT* evt = Wait() )
+    {
+        if( evt->IsCancelInteractive() )
+        {
+            m_cancelled = true;
+            break;
+        }
+        else if( evt->IsActivate() )
+        {
+            if( evt->IsMoveTool() || evt->IsEditorTool() )
+            {
+                // Make sure we come back after the move tool runs
+                frame->PushTool( originalEvent );
+            }
+
+            break;
+        }
+        else if( evt->Action() == TA_UNDO_REDO_PRE )
+        {
+            m_router->ClearWorld();
+            trackItems.Clear();
+        }
+        else if( evt->Action() == TA_UNDO_REDO_POST
+                 || ( pickingStartPoint && evt->Action() == TA_MODEL_CHANGE && !isWorldInSync() ) )
+        {
+            m_router->SyncWorld();
+            loadTrackItems();
+        }
+        else if( evt->IsMotion() )
+        {
+            if( pickingStartPoint )
+            {
+                updateStartItem( *evt );
+            }
+            else
+            {
+                updateEndItem( *evt );
+                m_router->Move( m_endSnapPoint, nullptr );
+            }
+        }
+        else if( evt->IsClick( BUT_LEFT ) )
+        {
+            if( !pickingStartPoint )
+            {
+                m_router->FixRoute( evt->Position(), nullptr, true, true );
+                break;
+            }
+            else if( m_startItem )
+            {
+                pickingStartPoint = false;
+
+                frame->GetInfoBar()->Dismiss();
+
+                if( !m_router->StartRouting( m_startSnapPoint, m_startItem, m_startItem->Layer(), trackItems ) )
+                {
+                    m_cancelled = true;
+                    break;
+                }
+
+                frame->UndoRedoBlock( true );
+            }
+        }
+        else if( evt->IsClick( BUT_RIGHT ) )
+        {
+            m_menu->ShowContextMenu( selection() );
+        }
+        else if( evt->IsAction( &ACT_SpreadTracksSetDistance ) )
+        {
+            onSpreadTracksSetDistance( *evt );
+        }
+        else if( evt->IsAction( &ACT_IncreaseSpreadingDistance ) )
+        {
+            onSpreadTracksIncDecDistance( *evt, true );
+        }
+        else if( evt->IsAction( &ACT_DecreaseSpreadingDistance ) )
+        {
+            onSpreadTracksIncDecDistance( *evt, false );
+        }
+        else if( ZONE_FILLER_TOOL::IsZoneFillAction( evt ) )
+        {
+            wxBell();
+        }
+        else
+        {
+            evt->SetPassEvent();
+        }
+
+        handleCommonEvents( *evt );
+
+        if( m_cancelled )
+            break;
+    }
+
+    /*
+    m_router->ClearViewDecorations();
+
+    view()->ClearPreview();
+    view()->ShowPreview( false );
+    */
+
+    frame->GetInfoBar()->Dismiss();
+
+    if( m_cancelled )
+    {
+        restoreSelection( curSelection );
+    }
+    else
+    {
+        m_router->CommitRouting();
+    }
+
+    if( m_router->RoutingInProgress() )
+        m_router->StopRouting();
+
+    m_startItem = nullptr;
+
+    frame->UndoRedoBlock( false );
+    setSelectableItemMask( PNS::ITEM::ANY_T );
+    controls->ForceCursorPosition( false );
+    highlightNets( false );
+
+    return 0;
+}
+
+
 int ROUTER_TOOL::MainLoop( const TOOL_EVENT& aEvent )
 {
     if( m_inRouterTool )
@@ -2475,7 +2669,6 @@ int ROUTER_TOOL::MainLoop( const TOOL_EVENT& aEvent )
 
     m_router->SetMode( mode );
     m_cancelled = false;
-    m_startWithVia = false;
 
     if( aEvent.HasPosition() )
         m_toolMgr->PrimeTool( aEvent.Position() );
@@ -2506,10 +2699,15 @@ int ROUTER_TOOL::MainLoop( const TOOL_EVENT& aEvent )
         }
         else if( evt->Action() == TA_UNDO_REDO_PRE )
         {
+            m_startItem = nullptr;
+            m_endItem = nullptr;
             m_router->ClearWorld();
         }
-        else if( evt->Action() == TA_UNDO_REDO_POST || evt->Action() == TA_MODEL_CHANGE )
+        else if( evt->Action() == TA_UNDO_REDO_POST
+                 || ( evt->Action() == TA_MODEL_CHANGE && !isWorldInSync() ) )
         {
+            m_startItem = nullptr;
+            m_endItem = nullptr;
             m_router->SyncWorld();
         }
         else if( evt->IsMotion() || evt->IsAction( &ACTIONS::refreshPreview ) )
@@ -2544,7 +2742,6 @@ int ROUTER_TOOL::MainLoop( const TOOL_EVENT& aEvent )
         }
         else if( evt->IsAction( &ACT_PlaceThroughVia ) )
         {
-            m_startWithVia = true;
             m_toolMgr->RunAction( PCB_ACTIONS::layerToggle );
         }
         else if( evt->IsAction( &PCB_ACTIONS::layerChanged ) )
@@ -2552,6 +2749,7 @@ int ROUTER_TOOL::MainLoop( const TOOL_EVENT& aEvent )
             m_router->SwitchLayer( m_iface->GetPNSLayerFromBoardLayer( frame->GetActiveLayer() ) );
             updateStartItem( *evt );
             updateSizesAfterRouterEvent( m_iface->GetPNSLayerFromBoardLayer( frame->GetActiveLayer() ), m_startSnapPoint );
+            UpdateMessagePanel();
         }
         else if( evt->IsKeyPressed() )
         {
@@ -2807,26 +3005,71 @@ void ROUTER_TOOL::NeighboringSegmentFilter( const VECTOR2I& aPt, GENERAL_COLLECT
 }
 
 
-bool ROUTER_TOOL::CanInlineDrag( int aDragMode )
+// Which drag a multi-item selection gets. CanInlineDrag() and InlineDrag() both use this.
+enum class DRAG_KIND
+{
+    INVALID,            // something in it the router cannot drag
+    FOOTPRINTS_KIND,    // footprints only
+    TRACKS_KIND,        // tracks only
+    BLOCK               // copper, pads and footprints mixed
+};
+
+
+static DRAG_KIND dragKindOf( const PCB_SELECTION& aSelection )
+{
+    bool allFootprints = true;
+    bool allTracks = true;
+
+    for( EDA_ITEM* item : aSelection )
+    {
+        switch( item->Type() )
+        {
+        case PCB_FOOTPRINT_T: allTracks = false; break;
+
+        case PCB_TRACE_T: allFootprints = false; break;
+
+        case PCB_ARC_T:
+        case PCB_VIA_T:
+        case PCB_PAD_T:
+            allFootprints = false;
+            allTracks = false;
+            break;
+
+        default: return DRAG_KIND::INVALID;
+        }
+    }
+
+    if( allFootprints )
+        return DRAG_KIND::FOOTPRINTS_KIND;
+
+    if( allTracks )
+        return DRAG_KIND::TRACKS_KIND;
+
+    return DRAG_KIND::BLOCK;
+}
+
+
+bool ROUTER_TOOL::CanInlineDrag()
 {
     m_toolMgr->RunAction<CLIENT_SELECTION_FILTER>( ACTIONS::selectionCursor, NeighboringSegmentFilter );
     const PCB_SELECTION& selection = m_toolMgr->GetTool<PCB_SELECTION_TOOL>()->GetSelection();
 
     if( selection.Size() == 1 )
     {
-        return selection.Front()->IsType( GENERAL_COLLECTOR::DraggableItems );
-    }
-    else if( selection.CountType( PCB_FOOTPRINT_T ) == (size_t) selection.Size() )
-    {
-        // Footprints cannot be dragged freely.
-        return !( aDragMode & PNS::DM_FREE_ANGLE );
-    }
-    else if( selection.CountType( PCB_TRACE_T ) == (size_t) selection.Size() )
-    {
-        return true;
+        return selection.Front()->IsType( GENERAL_COLLECTOR::DraggableItems ) || selection.Front()->Type() == PCB_PAD_T;
     }
 
-    return false;
+    switch( dragKindOf( selection ) )
+    {
+    case DRAG_KIND::TRACKS_KIND:
+        return true;
+
+    case DRAG_KIND::FOOTPRINTS_KIND:
+    case DRAG_KIND::BLOCK: return true;
+
+    default:
+        return false;
+    }
 }
 
 
@@ -2853,32 +3096,47 @@ int ROUTER_TOOL::InlineDrag( const TOOL_EVENT& aEvent )
 
     BOARD_ITEM* item = static_cast<BOARD_ITEM*>( selection.Front() );
 
-    if( item->Type() != PCB_TRACE_T
-         && item->Type() != PCB_VIA_T
-         && item->Type() != PCB_ARC_T
-         && item->Type() != PCB_FOOTPRINT_T )
+    if( item->Type() != PCB_TRACE_T && item->Type() != PCB_VIA_T && item->Type() != PCB_ARC_T
+        && item->Type() != PCB_FOOTPRINT_T && item->Type() != PCB_PAD_T )
     {
         return 0;
     }
 
     std::set<FOOTPRINT*> footprints;
+    std::set<PAD*>       freePads;
+    bool                 blockDrag = false;
 
     if( item->Type() == PCB_FOOTPRINT_T )
         footprints.insert( static_cast<FOOTPRINT*>( item ) );
 
-    // We can drag multiple footprints, but not a grab-bag of items
-    if( selection.Size() > 1 && item->Type() == PCB_FOOTPRINT_T )
+    if( selection.Size() > 1 )
     {
-        for( int idx = 1; idx < selection.Size(); ++idx )
+        for( int idx = 0; idx < selection.Size(); ++idx )
         {
             if( !selection.GetItem( idx )->IsBOARD_ITEM() )
                 return 0;
 
-            if( static_cast<BOARD_ITEM*>( selection.GetItem( idx ) )->Type() != PCB_FOOTPRINT_T )
-                return 0;
+            BOARD_ITEM* selItem = static_cast<BOARD_ITEM*>( selection.GetItem( idx ) );
 
-            footprints.insert( static_cast<FOOTPRINT*>( selection.GetItem( idx ) ) );
+            if( selItem->Type() == PCB_FOOTPRINT_T )
+                footprints.insert( static_cast<FOOTPRINT*>( selItem ) );
         }
+
+        DRAG_KIND kind = dragKindOf( selection );
+
+        if( kind == DRAG_KIND::INVALID )
+        {
+            // Refuse if a footprint led the selection, otherwise drop the footprints
+            if( item->Type() == PCB_FOOTPRINT_T )
+            {
+                frame()->ShowInfoBarMsg( _( "The selection contains items that cannot be dragged." ) );
+                return 0;
+            }
+
+            footprints.clear();
+        }
+
+        blockDrag = kind == DRAG_KIND::BLOCK;
     }
 
     // If we overrode locks, we want to clear the flag from the source item before SyncWorld is
@@ -2886,9 +3144,11 @@ int ROUTER_TOOL::InlineDrag( const TOOL_EVENT& aEvent )
     // this case the lock can't be reliably re-applied, because there is no guarantee that the end
     // state of the drag results in the same number of segments so it's not clear which segment to
     // apply the lock state to.
+    //
+    // A block drag leaves locks alone. The dragger exempts selected copper itself.
     bool wasLocked = false;
 
-    if( item->IsLocked() )
+    if( !blockDrag && item->Type() != PCB_PAD_T && item->IsLocked() )
     {
         wasLocked = true;
         item->SetLocked( false );
@@ -2917,14 +3177,31 @@ int ROUTER_TOOL::InlineDrag( const TOOL_EVENT& aEvent )
 
     // The PNS world may be stale if the board has been modified since the last sync (e.g. by
     // a Move operation). Sync it now so that FindItemByParent and joint lookups work correctly.
-    m_router->SyncWorld();
+    if( wasLocked || !isWorldInSync() )
+        m_router->SyncWorld();
+
+    // The router moves a footprint through its pads, so one with none it can see is carried here
+    std::vector<FOOTPRINT*> carriedFootprints;
+
+    for( FOOTPRINT* footprint : footprints )
+    {
+        bool hasSolid = false;
+
+        for( PAD* pad : footprint->Pads() )
+            hasSolid |= !m_router->GetWorld()->FindItemsByParent( pad ).empty();
+
+        if( !hasSolid )
+            carriedFootprints.push_back( footprint );
+    }
 
     // Snapping uses ViewGetLOD(), which uses the layerVisibilityCache.  Make sure it's up-to-date.
     m_toolMgr->GetView()->SyncLayerVisibilityCache();
 
     if( !footprints.empty() )
     {
-        if( footprints.size() == 1 )
+        // A block drag has its own algorithm, and the leader logic below assumes a lone
+        // footprint the router can move
+        if( footprints.size() == 1 && !blockDrag && carriedFootprints.empty() )
             singleFootprintDrag = true;
 
         if( showCourtyardConflicts )
@@ -2934,9 +3211,8 @@ int ROUTER_TOOL::InlineDrag( const TOOL_EVENT& aEvent )
         {
             for( PAD* pad : footprint->Pads() )
             {
-                PNS::ITEM* solid = m_router->GetWorld()->FindItemByParent( pad );
-
-                if( solid )
+                // A padstack with per-layer geometry is more than one router solid
+                for( PNS::ITEM* solid : m_router->GetWorld()->FindItemsByParent( pad ) )
                     itemsToDrag.Add( solid );
 
                 if( pad->GetLocalRatsnestVisible() || displayOptions().m_ShowModuleRatsnest )
@@ -2970,15 +3246,16 @@ int ROUTER_TOOL::InlineDrag( const TOOL_EVENT& aEvent )
         dynamicData = std::make_unique<CONNECTIVITY_DATA>( board()->GetConnectivity(), dynamicItems, true );
         connectivityData->BlockRatsnestItems( dynamicItems );
     }
-    else
+
+    if( footprints.empty() || blockDrag )
     {
-        for( const EDA_ITEM* selItem : selectedItems )
+        for( EDA_ITEM* selItem : selectedItems )
         {
             if( !selItem->IsBOARD_ITEM() )
                 continue;
 
-            const BOARD_ITEM* boardItem = static_cast<const BOARD_ITEM*>( selItem );
-            PNS::ITEM*        pnsItem = m_router->GetWorld()->FindItemByParent( boardItem );
+            BOARD_ITEM* boardItem = static_cast<BOARD_ITEM*>( selItem );
+            PNS::ITEM*  pnsItem = m_router->GetWorld()->FindItemByParent( boardItem );
 
             if( !pnsItem )
                 continue;
@@ -2988,6 +3265,20 @@ int ROUTER_TOOL::InlineDrag( const TOOL_EVENT& aEvent )
                 || pnsItem->OfKind( PNS::ITEM::ARC_T ) )
             {
                 itemsToDrag.Add( pnsItem );
+            }
+            else if( boardItem->Type() == PCB_PAD_T )
+            {
+                PAD* pad = static_cast<PAD*>( boardItem );
+
+                // A pad selected together with its footprint already travels with it
+                if( footprints.count( pad->GetParentFootprint() ) )
+                    continue;
+
+                freePads.insert( pad );
+
+                // A padstack with per-layer geometry is more than one router solid
+                for( PNS::ITEM* solid : m_router->GetWorld()->FindItemsByParent( pad ) )
+                    itemsToDrag.Add( solid );
             }
         }
     }
@@ -3047,10 +3338,14 @@ int ROUTER_TOOL::InlineDrag( const TOOL_EVENT& aEvent )
         // Check if user wants to warp the mouse to origin of moved object
 
         if( editFrame->GetMoveWarpsCursor() )
+        {
             tweakedMousePos = footprint->GetPosition(); // Use footprint anchor to warp mouse
+        }
         else
+        {
             tweakedMousePos = GetClampedCoords( controls()->GetCursorPosition(),
                                                 COORDS_PADDING ); // Just use current mouse pos
+        }
 
         // We tweak the mouse position using the value from above, and then use that as the
         // start position to prevent the footprint from jumping when we start dragging.
@@ -3064,10 +3359,23 @@ int ROUTER_TOOL::InlineDrag( const TOOL_EVENT& aEvent )
 
     int dragMode = aEvent.Parameter<int> ();
 
+    if( !footprints.empty() || !freePads.empty() )
+        dragMode &= ~PNS::DM_FREE_ANGLE;
+
+    if( blockDrag )
+        dragMode |= PNS::DM_BLOCK;
+
+    m_iface->SetIndependentPads( freePads );
+
     bool dragStarted = m_router->StartDragging( p, itemsToDrag, dragMode );
 
     if( !dragStarted )
     {
+        m_iface->SetIndependentPads( {} );
+
+        if( blockDrag )
+            frame()->ShowInfoBarMsg( _( "Nothing in the selection can be dragged." ) );
+
         if( wasLocked )
             item->SetLocked( true );
 
@@ -3080,6 +3388,7 @@ int ROUTER_TOOL::InlineDrag( const TOOL_EVENT& aEvent )
         restoreSelection( selection );
         controls()->ForceCursorPosition( false );
         highlightNets( false );
+
         return 0;
     }
 
@@ -3087,6 +3396,19 @@ int ROUTER_TOOL::InlineDrag( const TOOL_EVENT& aEvent )
     controls()->ShowCursor( true );
     controls()->SetAutoPan( true );
     frame()->UndoRedoBlock( true );
+
+    if( auto* blockDragger = dynamic_cast<PNS::BLOCK_DRAGGER*>( m_router->GetDragger() ) )
+    {
+        size_t held = blockDragger->AnchoredLines().size();
+
+        if( held > 0 )
+        {
+            frame()->ShowInfoBarWarning(
+                    wxString::Format( wxPLURAL( "%zu selected arc cannot move because both ends are fixed.",
+                                                "%zu selected arcs cannot move because both ends are fixed.", held ),
+                                      held ) );
+        }
+    }
 
     view()->ClearPreview();
     view()->InitPreview();
@@ -3111,6 +3433,7 @@ int ROUTER_TOOL::InlineDrag( const TOOL_EVENT& aEvent )
 
     bool hasMouseMoved = false;
     bool hasMultidragCancelled = false;
+    bool committed = false;
 
     while( TOOL_EVENT* evt = Wait() )
     {
@@ -3204,6 +3527,9 @@ int ROUTER_TOOL::InlineDrag( const TOOL_EVENT& aEvent )
                 connectivityData->ComputeLocalRatsnest( dynamicItems, dynamicData.get(), offset );
             }
 
+            for( PAD* pad : freePads )
+                view()->Hide( pad, true );
+
             if( PNS::DRAG_ALGO* dragger = m_router->GetDragger() )
             {
                 bool dragStatus;
@@ -3232,7 +3558,7 @@ int ROUTER_TOOL::InlineDrag( const TOOL_EVENT& aEvent )
             bool forceCommit = evt->Modifier( MD_CTRL );
 
             updateEndItem( *evt );
-            m_router->FixRoute( m_endSnapPoint, m_endItem, forceFinish, forceCommit );
+            committed = m_router->FixRoute( m_endSnapPoint, m_endItem, forceFinish, forceCommit );
             leaderSegments = m_router->GetLastCommittedLeaderSegments();
 
             break;
@@ -3296,12 +3622,31 @@ int ROUTER_TOOL::InlineDrag( const TOOL_EVENT& aEvent )
         connectivityData->ClearLocalRatsnest();
     }
 
+    for( PAD* pad : freePads )
+        view()->Hide( pad, false );
+
+    m_iface->SetIndependentPads( {} );
+
     // Clear temporary COURTYARD_CONFLICT flag and ensure the conflict shadow is cleared
     courtyardClearanceDRC.ClearConflicts( getView() );
 
     if( m_router->RoutingInProgress() )
         m_router->StopRouting();
 
+    if( committed && !carriedFootprints.empty() && m_endSnapPoint != p )
+    {
+        BOARD_COMMIT commit( frame() );
+        VECTOR2I     offset = m_endSnapPoint - p;
+
+        for( FOOTPRINT* footprint : carriedFootprints )
+        {
+            commit.Modify( footprint );
+            footprint->Move( offset );
+        }
+
+        // Appending keeps the whole drag in one undo step
+        commit.Push( _( "Drag" ), APPEND_UNDO );
+    }
 
     if( itemsToDrag.Size() && hasMultidragCancelled )
     {
@@ -3415,12 +3760,7 @@ int ROUTER_TOOL::CustomTrackWidthDialog( const TOOL_EVENT& aEvent )
 
 int ROUTER_TOOL::onTrackViaSizeChanged( const TOOL_EVENT& aEvent )
 {
-    PNS::SIZES_SETTINGS sizes( m_router->Sizes() );
-
-    if( !m_router->GetCurrentNets().empty() )
-        m_iface->ImportSizes( sizes, m_startItem, m_router->GetCurrentNets()[0], VECTOR2D() );
-
-    m_router->UpdateSizes( sizes );
+    updateSizesAfterRouterEvent( m_router->GetCurrentLayer(), m_endSnapPoint );
 
     // Changing the track width can affect the placement, so call the
     // move routine without changing the destination
@@ -3454,8 +3794,8 @@ void ROUTER_TOOL::UpdateMessagePanel()
 
             NETINFO_ITEM* netA = static_cast<NETINFO_ITEM*>( nets[0] );
             NETINFO_ITEM* netB = static_cast<NETINFO_ITEM*>( nets[1] );
-            wxASSERT( netA );
-            wxASSERT( netB );
+            wxCHECK2( netA, return );
+            wxCHECK2( netB, return );
 
             description = wxString::Format( _( "Routing Diff Pair: %s" ),
                                             netA->GetNetname() + wxT( ", " ) + netB->GetNetname() );
@@ -3596,7 +3936,8 @@ void ROUTER_TOOL::setTransitions()
     Go( &ROUTER_TOOL::CycleRouterMode,        PCB_ACTIONS::cycleRouterMode.MakeEvent() );
     Go( &ROUTER_TOOL::InlineDrag,             PCB_ACTIONS::routerInlineDrag.MakeEvent() );
     Go( &ROUTER_TOOL::InlineBreakTrack,       PCB_ACTIONS::breakTrack.MakeEvent() );
-
+    Go( &ROUTER_TOOL::SpreadTracks,           PCB_ACTIONS::routerSpreadTracks.MakeEvent() );
+    
     Go( &ROUTER_TOOL::onViaCommand,           ACT_PlaceThroughVia.MakeEvent() );
     Go( &ROUTER_TOOL::onViaCommand,           ACT_PlaceBlindVia.MakeEvent() );
     Go( &ROUTER_TOOL::onViaCommand,           ACT_PlaceMicroVia.MakeEvent() );

@@ -81,7 +81,7 @@ EDA_SHAPE::EDA_SHAPE( const SHAPE& aShape ) :
         m_stroke( 0, LINE_STYLE::DEFAULT, COLOR4D::UNSPECIFIED ),
         m_startEnding(),
         m_endEnding(),
-        m_fill(),
+        m_fill( FILL_T::NO_FILL ),
         m_hatchingDirty( true ),
         m_rectangleHeight( 0 ),
         m_rectangleWidth( 0 ),
@@ -133,7 +133,12 @@ EDA_SHAPE::EDA_SHAPE( const SHAPE& aShape ) :
     {
         auto arc = static_cast<const SHAPE_ARC&>( aShape );
         m_shape = SHAPE_T::ARC;
-        SetArcGeometry( arc.GetP0(), arc.GetArcMid(), arc.GetP1() );
+
+        if( arc.IsClockwise() )
+            SetArcGeometry( arc.GetP0(), arc.GetArcMid(), arc.GetP1() );
+        else
+            SetArcGeometry( arc.GetP1(), arc.GetArcMid(), arc.GetP0() );
+
         SetWidth( arc.GetWidth() );
         break;
     }
@@ -351,7 +356,9 @@ void EDA_SHAPE::Serialize( google::protobuf::Any &aContainer, const EDA_IU_SCALE
 {
     kiapi::common::types::GraphicShape shape;
     Serialize( shape, aScale );
-    aContainer.PackFrom( shape );
+
+    if( !aContainer.PackFrom( shape ) )
+        wxFAIL_MSG( wxT( "Failed to pack EDA_SHAPE" ) );
 }
 
 
@@ -484,15 +491,15 @@ wxString EDA_SHAPE::ShowShape() const
     {
         switch( m_shape )
         {
-        case SHAPE_T::SEGMENT: return _( "Line" );
-        case SHAPE_T::RECTANGLE: return _( "Rect" );
-        case SHAPE_T::ARC: return _( "Arc" );
-        case SHAPE_T::CIRCLE: return _( "Circle" );
-        case SHAPE_T::BEZIER: return _( "Bezier Curve" );
-        case SHAPE_T::POLY: return _( "Polygon" );
-        case SHAPE_T::ELLIPSE: return _( "Ellipse" );
+        case SHAPE_T::SEGMENT:     return _( "Line" );
+        case SHAPE_T::RECTANGLE:   return _( "Rect" );
+        case SHAPE_T::ARC:         return _( "Arc" );
+        case SHAPE_T::CIRCLE:      return _( "Circle" );
+        case SHAPE_T::BEZIER:      return _( "Bezier Curve" );
+        case SHAPE_T::POLY:        return _( "Polygon" );
+        case SHAPE_T::ELLIPSE:     return _( "Ellipse" );
         case SHAPE_T::ELLIPSE_ARC: return _( "Elliptical Arc" );
-        default: return wxT( "??" );
+        default:                   return wxT( "??" );
         }
     }
 }
@@ -502,15 +509,15 @@ wxString EDA_SHAPE::SHAPE_T_asString() const
 {
     switch( m_shape )
     {
-    case SHAPE_T::SEGMENT:   return wxS( "S_SEGMENT" );
-    case SHAPE_T::RECTANGLE: return wxS( "S_RECT" );
-    case SHAPE_T::ARC:       return wxS( "S_ARC" );
-    case SHAPE_T::CIRCLE:    return wxS( "S_CIRCLE" );
-    case SHAPE_T::POLY:      return wxS( "S_POLYGON" );
-    case SHAPE_T::BEZIER:    return wxS( "S_CURVE" );
-    case SHAPE_T::ELLIPSE: return wxS( "S_ELLIPSE" );
+    case SHAPE_T::SEGMENT:     return wxS( "S_SEGMENT" );
+    case SHAPE_T::RECTANGLE:   return wxS( "S_RECT" );
+    case SHAPE_T::ARC:         return wxS( "S_ARC" );
+    case SHAPE_T::CIRCLE:      return wxS( "S_CIRCLE" );
+    case SHAPE_T::POLY:        return wxS( "S_POLYGON" );
+    case SHAPE_T::BEZIER:      return wxS( "S_CURVE" );
+    case SHAPE_T::ELLIPSE:     return wxS( "S_ELLIPSE" );
     case SHAPE_T::ELLIPSE_ARC: return wxS( "S_ELLIPSE_ARC" );
-    case SHAPE_T::UNDEFINED: return wxS( "UNDEFINED" );
+    case SHAPE_T::UNDEFINED:   return wxS( "UNDEFINED" );
     }
 
     return wxEmptyString;  // Just to quiet GCC.
@@ -559,7 +566,8 @@ double EDA_SHAPE::GetLength() const
         return GetRadius() * GetArcAngle().AsRadians();
 
     case SHAPE_T::ELLIPSE:
-    case SHAPE_T::ELLIPSE_ARC: return buildShapeEllipse().GetLength();
+    case SHAPE_T::ELLIPSE_ARC:
+        return buildShapeEllipse().GetLength();
 
     default:
         UNIMPLEMENTED_FOR( SHAPE_T_asString() );
@@ -672,11 +680,13 @@ bool EDA_SHAPE::IsClosed() const
     {
     case SHAPE_T::CIRCLE:
     case SHAPE_T::RECTANGLE:
-    case SHAPE_T::ELLIPSE: return true;
+    case SHAPE_T::ELLIPSE:
+        return true;
 
     case SHAPE_T::ARC:
     case SHAPE_T::SEGMENT:
-    case SHAPE_T::ELLIPSE_ARC: return false;
+    case SHAPE_T::ELLIPSE_ARC:
+        return false;
 
     case SHAPE_T::POLY:
         if( GetPolyShape().IsEmpty() )
@@ -798,10 +808,32 @@ void EDA_SHAPE::UpdateHatching() const
 
     switch( m_shape )
     {
+    case SHAPE_T::SEGMENT: return;
+
     case SHAPE_T::ARC:
-    case SHAPE_T::SEGMENT:
+    {
+        SHAPE_ARC        arc( GetStart(), GetArcMid(), GetEnd(), 0 );
+        SHAPE_LINE_CHAIN chain = arc.ConvertToPolyline( getMaxError() );
+        chain.Append( getCenter() );
+        chain.SetClosed( true );
+        shapeBuffer.AddOutline( chain );
+        break;
+    }
+
     case SHAPE_T::BEZIER:
-    case SHAPE_T::ELLIPSE_ARC: return;
+    {
+        BEZIER_POLY           converter( GetStart(), GetBezierC1(), GetBezierC2(), GetEnd() );
+        std::vector<VECTOR2I> points;
+        converter.GetPoly( points, getMaxError() );
+
+        if( points.size() < 3 )
+            return;
+
+        SHAPE_LINE_CHAIN chain( points );
+        chain.SetClosed( true );
+        shapeBuffer.AddOutline( chain );
+        break;
+    }
 
     case SHAPE_T::RECTANGLE:
         {
@@ -836,8 +868,8 @@ void EDA_SHAPE::UpdateHatching() const
         break;
 
     case SHAPE_T::ELLIPSE:
+    case SHAPE_T::ELLIPSE_ARC:
     {
-        // Hatching only applies to closed, fillable shapes.
         SHAPE_ELLIPSE    e = buildShapeEllipse();
         SHAPE_LINE_CHAIN chain = e.ConvertToPolyline( getMaxError() );
         chain.SetClosed( true );
@@ -1169,7 +1201,10 @@ void EDA_SHAPE::flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
         MIRROR( m_end, aCentre, aFlipDirection );
         MIRROR( m_arcCenter, aCentre, aFlipDirection );
 
+        // Keep the arc direction.  The line endings stay with their points.
         std::swap( m_start, m_end );
+        std::swap( m_startEnding, m_endEnding );
+        m_endsSwapped = true;
         break;
 
     case SHAPE_T::POLY:
@@ -1190,6 +1225,87 @@ void EDA_SHAPE::flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
         m_ellipse.Mirror( aCentre, aFlipDirection );
         recalcEllipseArcEndpoints();
         break;
+
+    default:
+        UNIMPLEMENTED_FOR( SHAPE_T_asString() );
+        break;
+    }
+
+    m_hatchingDirty = true;
+}
+
+
+void EDA_SHAPE::mirror( const SEG& aAxis )
+{
+    switch( m_shape )
+    {
+    case SHAPE_T::SEGMENT:
+    case SHAPE_T::CIRCLE:
+        m_start = aAxis.ReflectPoint( m_start );
+        m_end = aAxis.ReflectPoint( m_end );
+        break;
+
+    case SHAPE_T::RECTANGLE:
+        if( aAxis.A.x == aAxis.B.x || aAxis.A.y == aAxis.B.y )
+        {
+            // An axis-aligned rectangle stays a rectangle.
+            m_start = aAxis.ReflectPoint( m_start );
+            m_end = aAxis.ReflectPoint( m_end );
+        }
+        else
+        {
+            // Convert non-cardinally-mirrored rect to a polygon.
+            ROUNDRECT rr( SHAPE_RECT( GetStart(), GetRectangleWidth(), GetRectangleHeight() ), m_cornerRadius );
+            SetShape( SHAPE_T::POLY );
+            rr.TransformToPolygon( GetPolyShape(), getMaxError() );
+            GetPolyShape().Mirror( aAxis );
+        }
+
+        break;
+
+    case SHAPE_T::ARC:
+    {
+        const VECTOR2I start = aAxis.ReflectPoint( m_start );
+
+        SetArcGeometry( start, aAxis.ReflectPoint( GetArcMid() ), aAxis.ReflectPoint( m_end ) );
+
+        // SetArcGeometry() swaps the ends of a reversed arc.  The line endings stay with their points.
+        if( m_start != start )
+            std::swap( m_startEnding, m_endEnding );
+
+        break;
+    }
+
+    case SHAPE_T::POLY:
+        GetPolyShape().Mirror( aAxis );
+        break;
+
+    case SHAPE_T::BEZIER:
+        m_start = aAxis.ReflectPoint( m_start );
+        m_end = aAxis.ReflectPoint( m_end );
+        m_bezierC1 = aAxis.ReflectPoint( m_bezierC1 );
+        m_bezierC2 = aAxis.ReflectPoint( m_bezierC2 );
+
+        RebuildBezierToSegmentsPointsList( getMaxError() );
+        break;
+
+    case SHAPE_T::ELLIPSE:
+    case SHAPE_T::ELLIPSE_ARC:
+    {
+        const EDA_ANGLE axisAngle = EDA_ANGLE( aAxis.B - aAxis.A );
+        const EDA_ANGLE oldStart = m_ellipse.StartAngle;
+
+        m_ellipse.Center = aAxis.ReflectPoint( m_ellipse.Center );
+        m_ellipse.Rotation = m_ellipse.Rotation.Reflect( axisAngle );
+        m_ellipse.Rotation.Normalize();
+
+        // The mirrored parameterisation runs the other way round.
+        m_ellipse.StartAngle = -m_ellipse.EndAngle;
+        m_ellipse.EndAngle = -oldStart;
+
+        recalcEllipseArcEndpoints();
+        break;
+    }
 
     default:
         UNIMPLEMENTED_FOR( SHAPE_T_asString() );
@@ -1230,8 +1346,10 @@ const std::vector<VECTOR2I> EDA_SHAPE::buildBezierToSegmentsPointsList( int aMax
 SHAPE_ELLIPSE EDA_SHAPE::buildShapeEllipse() const
 {
     if( m_shape == SHAPE_T::ELLIPSE_ARC )
+    {
         return SHAPE_ELLIPSE( m_ellipse.Center, m_ellipse.MajorRadius, m_ellipse.MinorRadius, m_ellipse.Rotation,
                               m_ellipse.StartAngle, m_ellipse.EndAngle );
+    }
 
     return SHAPE_ELLIPSE( m_ellipse.Center, m_ellipse.MajorRadius, m_ellipse.MinorRadius, m_ellipse.Rotation );
 }
@@ -1296,7 +1414,8 @@ VECTOR2I EDA_SHAPE::getCenter() const
         return getBoundingBox().Centre();
 
     case SHAPE_T::ELLIPSE:
-    case SHAPE_T::ELLIPSE_ARC: return m_ellipse.Center;
+    case SHAPE_T::ELLIPSE_ARC:
+        return m_ellipse.Center;
 
     default:
         UNIMPLEMENTED_FOR( SHAPE_T_asString() );
@@ -1401,6 +1520,21 @@ void EDA_SHAPE::SetCachedArcData( const VECTOR2I& aStart, const VECTOR2I& aMid,
 }
 
 
+void EDA_SHAPE::SetArcOrSegment( const VECTOR2I& aStart, const VECTOR2I& aMid, const VECTOR2I& aEnd )
+{
+    if( IsStraightArc( aStart, aMid, aEnd ) )
+    {
+        SetShape( SHAPE_T::SEGMENT );
+        SetStart( aStart );
+        SetEnd( aEnd );
+    }
+    else
+    {
+        SetArcGeometry( aStart, aMid, aEnd );
+    }
+}
+
+
 void EDA_SHAPE::SetArcGeometry( const VECTOR2I& aStart, const VECTOR2I& aMid, const VECTOR2I& aEnd )
 {
     m_arcMidData = {};
@@ -1429,6 +1563,8 @@ void EDA_SHAPE::SetArcGeometry( const VECTOR2I& aStart, const VECTOR2I& aMid, co
     // m_arcMidData structure in order to ensure we get the calculated variant, not the cached.
     // The cache is keyed on the stored ends, so it must follow any swap or GetArcMid never hits it
     SetCachedArcData( m_start, aMid, m_end, m_arcCenter );
+
+    m_hatchingDirty = true;
 }
 
 
@@ -1621,7 +1757,8 @@ const BOX2I EDA_SHAPE::getBoundingBox() const
         break;
 
     case SHAPE_T::ELLIPSE:
-    case SHAPE_T::ELLIPSE_ARC: bbox = buildShapeEllipse().BBox( 0 ); break;
+    case SHAPE_T::ELLIPSE_ARC:
+        bbox = buildShapeEllipse().BBox( 0 ); break;
 
     case SHAPE_T::POLY:
         if( GetPolyShape().IsEmpty() )
@@ -1670,6 +1807,9 @@ bool EDA_SHAPE::hitTest( const VECTOR2I& aPosition, int aAccuracy ) const
     if( GetWidth() > 0 )
         maxdist += GetWidth() / 2.0;
 
+    if( IsHatchedFill() && GetHatching().Collide( aPosition, maxdist ) )
+        return true;
+
     switch( m_shape )
     {
     case SHAPE_T::CIRCLE:
@@ -1680,9 +1820,6 @@ bool EDA_SHAPE::hitTest( const VECTOR2I& aPosition, int aAccuracy ) const
         if( IsFilledForHitTesting() )
             return dist <= radius + maxdist;          // Filled circle hit-test
         else if( abs( radius - dist ) <= maxdist )    // Ring hit-test
-            return true;
-
-        if( IsHatchedFill() && GetHatching().Collide( aPosition, maxdist ) )
             return true;
 
         return false;
@@ -1786,9 +1923,6 @@ bool EDA_SHAPE::hitTest( const VECTOR2I& aPosition, int aAccuracy ) const
             }
         }
 
-        if( IsHatchedFill() && GetHatching().Collide( aPosition, maxdist ) )
-            return true;
-
         return false;
 
     case SHAPE_T::POLY:
@@ -1814,9 +1948,6 @@ bool EDA_SHAPE::hitTest( const VECTOR2I& aPosition, int aAccuracy ) const
             if( GetPolyShape().CollideEdge( aPosition, nullptr, maxdist ) )
                 return true;
 
-            if( IsHatchedFill() && GetHatching().Collide( aPosition, maxdist ) )
-                return true;
-
             return false;
         }
 
@@ -1839,9 +1970,6 @@ bool EDA_SHAPE::hitTest( const VECTOR2I& aPosition, int aAccuracy ) const
             if( static_cast<double>( e.SquaredDistance( aPosition, true ) ) <= maxdistSq )
                 return true;
         }
-
-        if( IsHatchedFill() && GetHatching().Collide( aPosition, maxdist ) )
-            return true;
 
         return false;
     }
@@ -2051,22 +2179,24 @@ bool EDA_SHAPE::hitTest( const BOX2I& aRect, bool aContained, int aAccuracy ) co
 
     case SHAPE_T::ELLIPSE:
     case SHAPE_T::ELLIPSE_ARC:
-    {
         if( aContained )
+        {
             return rect.Contains( bbox );
+        }
+        else
+        {
+            if( !rect.Intersects( bbox ) )
+                return false;
 
-        if( !rect.Intersects( bbox ) )
-            return false;
+            SHAPE_ELLIPSE e = buildShapeEllipse();
 
-        SHAPE_ELLIPSE e = buildShapeEllipse();
+            const int              tessError = std::max( 1, aAccuracy / 2 );
+            const SHAPE_LINE_CHAIN chain = e.ConvertToPolyline( tessError );
 
-        const int              tessError = std::max( 1, aAccuracy / 2 );
-        const SHAPE_LINE_CHAIN chain = e.ConvertToPolyline( tessError );
-
-        // Account for the width of the line
-        rect.Inflate( GetWidth() / 2 );
-        return checkOutline( chain );
-    }
+            // Account for the width of the line
+            rect.Inflate( GetWidth() / 2 );
+            return checkOutline( chain );
+        }
 
     default:
         UNIMPLEMENTED_FOR( SHAPE_T_asString() );
@@ -2325,10 +2455,13 @@ std::vector<SHAPE*> EDA_SHAPE::MakeEffectiveShapesForStroking( int aLineWidth ) 
 
         case SHAPE_T::SEGMENT:
         case SHAPE_T::ARC:
-        case SHAPE_T::POLY: return makeShortenedBodyShapes( aLineWidth, true );
+        case SHAPE_T::POLY:
+        case SHAPE_T::ELLIPSE_ARC:
+            return makeShortenedBodyShapes( aLineWidth, true );
 
         // Other shapes have no body shortening; fall through to the standard cases.
-        default: break;
+        default:
+            break;
         }
     }
 
@@ -2337,12 +2470,15 @@ std::vector<SHAPE*> EDA_SHAPE::MakeEffectiveShapesForStroking( int aLineWidth ) 
     // Stroke() has no Bezier primitive, so it gets the flattened polyline.  One chain, not
     // loose segments, or the pattern restarts at every vertex.  This case goes away if
     // Bezier ever becomes a SHAPE of its own.
-    case SHAPE_T::BEZIER: return { new SHAPE_LINE_CHAIN( buildBezierToSegmentsPointsList( getMaxError() ) ) };
+    case SHAPE_T::BEZIER:
+        return { new SHAPE_LINE_CHAIN( buildBezierToSegmentsPointsList( getMaxError() ) ) };
 
     case SHAPE_T::ELLIPSE:
-    case SHAPE_T::ELLIPSE_ARC: return { new SHAPE_ELLIPSE( buildShapeEllipse() ) };
+    case SHAPE_T::ELLIPSE_ARC:
+        return { new SHAPE_ELLIPSE( buildShapeEllipse() ) };
 
-    default: return MakeEffectiveShapes( true );
+    default:
+        return MakeEffectiveShapes( true );
     }
 }
 
@@ -2449,7 +2585,6 @@ std::vector<SHAPE*> EDA_SHAPE::makeEffectiveShapes( bool aEdgeOnly, bool aLineCh
     }
 
     case SHAPE_T::POLY:
-    {
         if( GetPolyShape().OutlineCount() == 0 )    // malformed/empty polygon
             break;
 
@@ -2471,7 +2606,7 @@ std::vector<SHAPE*> EDA_SHAPE::makeEffectiveShapes( bool aEdgeOnly, bool aLineCh
                     effectiveShapes.emplace_back( new SHAPE_SEGMENT( l.CSegment( jj ), width ) );
             }
         }
-    }
+
         break;
 
         case SHAPE_T::ELLIPSE:
@@ -2650,8 +2785,8 @@ std::vector<SHAPE*> EDA_SHAPE::makeShortenedBodyShapes( int aLineWidth, bool aEd
 
             for( size_t ii = 1; ii < pts.size(); ++ii )
             {
-                effectiveShapes.emplace_back(
-                        new SHAPE_SEGMENT( VECTOR2I( pts[ii - 1] ), VECTOR2I( pts[ii] ), width ) );
+                effectiveShapes.emplace_back( new SHAPE_SEGMENT( VECTOR2I( pts[ii - 1] ), VECTOR2I( pts[ii] ),
+                                                                 width ) );
             }
 
             break;
@@ -2675,20 +2810,36 @@ std::vector<SHAPE*> EDA_SHAPE::makeShortenedBodyShapes( int aLineWidth, bool aEd
 
                 std::vector<VECTOR2I> pts;
 
-                if( !GetShortenedBodyPolyPoints( outline, ii, pts, aLineWidth ) )
-                    continue;
+                if( GetShortenedBodyPolyPoints( outline, ii, pts, aLineWidth ) )
+                {
+                    for( size_t jj = 1; jj < pts.size(); ++jj )
+                        effectiveShapes.emplace_back( new SHAPE_SEGMENT( pts[jj - 1], pts[jj], width ) );
 
-                for( size_t jj = 1; jj < pts.size(); ++jj )
-                    effectiveShapes.emplace_back( new SHAPE_SEGMENT( pts[jj - 1], pts[jj], width ) );
-
-                if( outline.IsClosed() )
-                    effectiveShapes.emplace_back( new SHAPE_SEGMENT( pts.back(), pts.front(), width ) );
+                    if( outline.IsClosed() )
+                        effectiveShapes.emplace_back( new SHAPE_SEGMENT( pts.back(), pts.front(), width ) );
+                }
             }
 
             break;
         }
 
-        default: effectiveShapes = makeEffectiveShapes( aEdgeOnly ); break;
+        case SHAPE_T::ELLIPSE_ARC:
+        {
+            SHAPE_LINE_CHAIN      chain = buildShapeEllipse().ConvertToPolyline( getMaxError() );
+            std::vector<VECTOR2I> pts;
+
+            if( GetShortenedBodyPolyPoints( chain, 0, pts, width ) )
+            {
+                for( size_t jj = 1; jj < pts.size(); ++jj )
+                    effectiveShapes.emplace_back( new SHAPE_SEGMENT( pts[jj - 1], pts[jj], width ) );
+            }
+
+            break;
+        }
+
+        default:
+            effectiveShapes = makeEffectiveShapes( aEdgeOnly );
+            break;
         }
     }
 
@@ -2898,7 +3049,27 @@ void EDA_SHAPE::TransformWithLineEndingsToPolygon( SHAPE_POLY_SET& aBuffer, int 
             break;
         }
 
-        default: TransformShapeToPolygon( aBuffer, aClearance, aError, aErrorLoc, ignoreLineWidth ); break;
+        case SHAPE_T::ELLIPSE:
+        case SHAPE_T::ELLIPSE_ARC:
+        {
+            SHAPE_LINE_CHAIN      chain = buildShapeEllipse().ConvertToPolyline( getMaxError() );
+            std::vector<VECTOR2I> pts;
+
+            if( GetShortenedBodyPolyPoints( chain, 0, pts, width ) )
+            {
+                for( size_t jj = 1; jj < pts.size(); ++jj )
+                    TransformOvalToPolygon( aBuffer, pts[jj - 1], pts[jj], width, aError, aErrorLoc );
+
+                if( chain.IsClosed() )
+                    TransformOvalToPolygon( aBuffer, pts.back(), pts.front(), width, aError, aErrorLoc );
+            }
+
+            break;
+        }
+
+        default:
+            TransformShapeToPolygon( aBuffer, aClearance, aError, aErrorLoc, ignoreLineWidth );
+            break;
         }
     }
 
@@ -3095,7 +3266,8 @@ bool EDA_SHAPE::continueEdit( const VECTOR2I& aPosition )
     case SHAPE_T::SEGMENT:
     case SHAPE_T::CIRCLE:
     case SHAPE_T::RECTANGLE:
-    case SHAPE_T::ELLIPSE: return false;
+    case SHAPE_T::ELLIPSE:
+        return false;
 
     case SHAPE_T::BEZIER:
         if( m_editState == 3 )
@@ -3134,7 +3306,9 @@ void EDA_SHAPE::calcEdit( const VECTOR2I& aPosition )
     {
     case SHAPE_T::SEGMENT:
     case SHAPE_T::CIRCLE:
-    case SHAPE_T::RECTANGLE: SetEnd( aPosition ); break;
+    case SHAPE_T::RECTANGLE:
+        SetEnd( aPosition );
+        break;
 
     case SHAPE_T::BEZIER:
     {
@@ -3152,9 +3326,11 @@ void EDA_SHAPE::calcEdit( const VECTOR2I& aPosition )
             SetEnd( aPosition );
             break;
 
-        case 2: SetBezierC1( aPosition ); break;
+        case 2: SetBezierC1( aPosition );
+            break;
 
-        case 3: SetBezierC2( aPosition ); break;
+        case 3: SetBezierC2( aPosition );
+            break;
         }
 
         RebuildBezierToSegmentsPointsList( getMaxError() );
@@ -3175,7 +3351,9 @@ void EDA_SHAPE::calcEdit( const VECTOR2I& aPosition )
 
         switch( m_editState )
         {
-        case 0: SetArcGeometry( aPosition, aPosition, aPosition ); return;
+        case 0:
+            SetArcGeometry( aPosition, aPosition, aPosition );
+            return;
 
         case 1:
             m_end = aPosition;
@@ -3203,6 +3381,7 @@ void EDA_SHAPE::calcEdit( const VECTOR2I& aPosition )
 
             if( ratio != 0 )
                 radius = std::max( sqrt( sq( radius ) * ratio ), sqrt( chordAfter ) / 2 );
+
             break;
         }
 
@@ -3214,7 +3393,12 @@ void EDA_SHAPE::calcEdit( const VECTOR2I& aPosition )
             break;
         }
 
-        case 5: SetArcGeometry( GetStart(), aPosition, GetEnd() ); return;
+        case 5:
+            // A straight arc has no center, so hold the last valid geometry
+            if( !IsStraightArc( GetStart(), aPosition, GetEnd() ) )
+                SetArcGeometry( GetStart(), aPosition, GetEnd() );
+
+            return;
         }
 
         // Calculate center based on start, end, and radius
@@ -3629,7 +3813,9 @@ void EDA_SHAPE::TransformShapeToPolygon( SHAPE_POLY_SET& aBuffer, int aClearance
         TransformArcToPolygon( aBuffer, GetStart(), GetArcMid(), GetEnd(), width, aError, aErrorLoc );
         break;
 
-    case SHAPE_T::SEGMENT: TransformOvalToPolygon( aBuffer, GetStart(), GetEnd(), width, aError, aErrorLoc ); break;
+    case SHAPE_T::SEGMENT:
+        TransformOvalToPolygon( aBuffer, GetStart(), GetEnd(), width, aError, aErrorLoc );
+        break;
 
     case SHAPE_T::POLY:
     {
@@ -3731,7 +3917,9 @@ void EDA_SHAPE::TransformShapeToPolygon( SHAPE_POLY_SET& aBuffer, int aClearance
         break;
     }
 
-    default: UNIMPLEMENTED_FOR( SHAPE_T_asString() ); break;
+    default:
+        UNIMPLEMENTED_FOR( SHAPE_T_asString() );
+        break;
     }
 
     if( IsHatchedFill() && includeFill )
@@ -3772,7 +3960,8 @@ bool EDA_SHAPE::operator==( const EDA_SHAPE& aOther ) const
     if( m_fill != aOther.m_fill )
         return false;
 
-    if( m_stroke.GetWidth() != aOther.m_stroke.GetWidth() )
+    // Effective width, so pcbnew's clamped -1 sentinel equals 0
+    if( GetWidth() != aOther.GetWidth() )
         return false;
 
     if( m_stroke.GetLineStyle() != aOther.m_stroke.GetLineStyle() )
@@ -3977,51 +4166,46 @@ void EDA_SHAPE::GetEndingTangents( EDA_ANGLE& aStartTangent, EDA_ANGLE& aEndTang
         break;
     }
 
+    case SHAPE_T::ELLIPSE_ARC:
+    {
+        // The shortening is deliberately left out of the angle, as it is for a circular arc.
+
+        // An ellipse tangent is not its radius turned by a quarter turn, so differentiate the
+        // parameterisation the body is drawn from. That body always runs the increasing way.
+        const double cosRot = std::cos( m_ellipse.Rotation.AsRadians() );
+        const double sinRot = std::sin( m_ellipse.Rotation.AsRadians() );
+
+        auto outwardTangent = [&]( const EDA_ANGLE& aTheta, double aSign )
+        {
+            const double dx = -m_ellipse.MajorRadius * std::sin( aTheta.AsRadians() ) * aSign;
+            const double dy = m_ellipse.MinorRadius * std::cos( aTheta.AsRadians() ) * aSign;
+
+            return EDA_ANGLE( VECTOR2D( dx * cosRot - dy * sinRot, dx * sinRot + dy * cosRot ) );
+        };
+
+        aStartTangent = outwardTangent( m_ellipse.StartAngle, -1.0 );
+        aEndTangent = outwardTangent( m_ellipse.EndAngle, 1.0 );
+
+        break;
+    }
+
     case SHAPE_T::ARC:
     {
+        // Don't factor in the shortening.  If I have a cardinal-section arc, then I expect my arrowhead
+        // to be cardinally rotated.  Having the arrow be on the tangent of the arc at the back of the
+        // arrowhead looks prettier, but can be misleading as to intent.
+
         SHAPE_ARC arc( GetStart(), GetArcMid(), GetEnd(), 0 );
-        double    radius = arc.GetRadius();
-        EDA_ANGLE startRadius = arc.GetStartAngle();
-        EDA_ANGLE endRadius = arc.GetEndAngle();
-        bool      cw = arc.GetCentralAngle() < ANGLE_0;
 
-        // Offset tangent angle by half the shortening depth for better visual alignment.
-        if( aLineWidth > 0 && radius > 0 )
+        if( arc.GetCentralAngle() < ANGLE_0 )
         {
-            int startDepth = m_startEnding.GetCurveOrientationDepth( aLineWidth );
-
-            if( startDepth > 0 )
-            {
-                EDA_ANGLE offset( RAD2DEG( ( startDepth / 2.0 ) / radius ), DEGREES_T );
-
-                if( cw )
-                    startRadius -= offset;
-                else
-                    startRadius += offset;
-            }
-
-            int endDepth = m_endEnding.GetCurveOrientationDepth( aLineWidth );
-
-            if( endDepth > 0 )
-            {
-                EDA_ANGLE offset( RAD2DEG( ( endDepth / 2.0 ) / radius ), DEGREES_T );
-
-                if( cw )
-                    endRadius += offset;
-                else
-                    endRadius -= offset;
-            }
-        }
-
-        if( cw )
-        {
-            aStartTangent = startRadius + ANGLE_90;
-            aEndTangent = endRadius - ANGLE_90;
+            aStartTangent = arc.GetStartAngle() + ANGLE_90;
+            aEndTangent = arc.GetEndAngle() - ANGLE_90;
         }
         else
         {
-            aStartTangent = startRadius - ANGLE_90;
-            aEndTangent = endRadius + ANGLE_90;
+            aStartTangent = arc.GetStartAngle() - ANGLE_90;
+            aEndTangent = arc.GetEndAngle() + ANGLE_90;
         }
 
         break;
@@ -4029,67 +4213,73 @@ void EDA_SHAPE::GetEndingTangents( EDA_ANGLE& aStartTangent, EDA_ANGLE& aEndTang
 
     case SHAPE_T::BEZIER:
     {
-        // Tangent = (original endpoint - shortened endpoint) so that the
-        // end shape aligns with the visible curve endpoint.
+        // Tangent = (original endpoint - shortened endpoint) so that the end shape aligns with the visible
+        // curve endpoint.
+        //
+        // Does this make more sense here then in the arc case?  Possibly.
+
         const BEZIER<double>          sourceCurve{ VECTOR2D( m_start ), VECTOR2D( m_bezierC1 ), VECTOR2D( m_bezierC2 ),
-                                          VECTOR2D( m_end ) };
+                                                   VECTOR2D( m_end ) };
         std::optional<double>         totalLength;
         std::optional<BEZIER<double>> shortened = ShortenedBezierCurve( aLineWidth );
         const std::vector<VECTOR2I>&  bpts = GetBezierPoints();
 
-        auto fallbackStartTangent = [&]() -> EDA_ANGLE
-        {
-            if( GetStart() != GetBezierC1() )
-                return EDA_ANGLE( GetStart() - GetBezierC1() );
+        auto fallbackStartTangent =
+                [&]() -> EDA_ANGLE
+                {
+                    if( GetStart() != GetBezierC1() )
+                        return EDA_ANGLE( GetStart() - GetBezierC1() );
 
-            if( bpts.size() >= 2 )
-                return EDA_ANGLE( bpts.front() - bpts[1] );
+                    if( bpts.size() >= 2 )
+                        return EDA_ANGLE( bpts.front() - bpts[1] );
 
-            return ANGLE_0;
-        };
+                    return ANGLE_0;
+                };
 
-        auto fallbackEndTangent = [&]() -> EDA_ANGLE
-        {
-            if( GetEnd() != GetBezierC2() )
-                return EDA_ANGLE( GetEnd() - GetBezierC2() );
+        auto fallbackEndTangent =
+                [&]() -> EDA_ANGLE
+                {
+                    if( GetEnd() != GetBezierC2() )
+                        return EDA_ANGLE( GetEnd() - GetBezierC2() );
 
-            if( bpts.size() >= 2 )
-                return EDA_ANGLE( bpts.back() - bpts[bpts.size() - 2] );
+                    if( bpts.size() >= 2 )
+                        return EDA_ANGLE( bpts.back() - bpts[bpts.size() - 2] );
 
-            return ANGLE_0;
-        };
+                    return ANGLE_0;
+                };
 
-        auto openArrowFlexTangent = [&]( const LINE_ENDING& aEnding, bool aStart ) -> std::optional<EDA_ANGLE>
-        {
-            if( aEnding.GetStyle() != LINE_ENDING_STYLE::ARROW_OPEN )
-                return std::nullopt;
+        auto openArrowFlexTangent =
+                [&]( const LINE_ENDING& aEnding, bool aStart ) -> std::optional<EDA_ANGLE>
+                {
+                    if( aEnding.GetStyle() != LINE_ENDING_STYLE::ARROW_OPEN )
+                        return std::nullopt;
 
-            int depth = aEnding.GetCurveOrientationDepth( aLineWidth );
+                    int depth = aEnding.GetCurveOrientationDepth( aLineWidth );
 
-            if( depth <= 0 )
-                return std::nullopt;
+                    if( depth <= 0 )
+                        return std::nullopt;
 
-            if( !totalLength )
-                totalLength = bezierLength( sourceCurve, 0.0, 1.0 );
+                    if( !totalLength )
+                        totalLength = bezierLength( sourceCurve, 0.0, 1.0 );
 
-            if( *totalLength <= 0.0 )
-                return std::nullopt;
+                    if( *totalLength <= 0.0 )
+                        return std::nullopt;
 
-            double distanceFromStart = std::min<double>( depth, *totalLength );
+                    double distanceFromStart = std::min<double>( depth, *totalLength );
 
-            if( !aStart )
-                distanceFromStart = *totalLength - distanceFromStart;
+                    if( !aStart )
+                        distanceFromStart = *totalLength - distanceFromStart;
 
-            double   t = findBezierTAtLength( sourceCurve, distanceFromStart, *totalLength );
-            VECTOR2D sample = sourceCurve.PointAt( t );
-            VECTOR2D endpoint = aStart ? VECTOR2D( GetStart() ) : VECTOR2D( GetEnd() );
-            VECTOR2D delta = endpoint - sample;
+                    double   t = findBezierTAtLength( sourceCurve, distanceFromStart, *totalLength );
+                    VECTOR2D sample = sourceCurve.PointAt( t );
+                    VECTOR2D endpoint = aStart ? VECTOR2D( GetStart() ) : VECTOR2D( GetEnd() );
+                    VECTOR2D delta = endpoint - sample;
 
-            if( delta.EuclideanNorm() <= 0.0 )
-                return std::nullopt;
+                    if( delta.EuclideanNorm() <= 0.0 )
+                        return std::nullopt;
 
-            return EDA_ANGLE( delta );
-        };
+                    return EDA_ANGLE( delta );
+                };
 
         if( shortened )
         {
@@ -4155,6 +4345,7 @@ bool EDA_SHAPE::GetLineEndingEndpoints( VECTOR2I& aStartPoint, VECTOR2I& aEndPoi
     {
     case SHAPE_T::SEGMENT:
     case SHAPE_T::ARC:
+    case SHAPE_T::ELLIPSE_ARC:
         aStartPoint = GetStart();
         aEndPoint = GetEnd();
         return true;
@@ -4188,7 +4379,8 @@ bool EDA_SHAPE::GetLineEndingEndpoints( VECTOR2I& aStartPoint, VECTOR2I& aEndPoi
         return true;
     }
 
-    default: return false;
+    default:
+        return false;
     }
 }
 
@@ -4353,8 +4545,11 @@ std::optional<BEZIER<double>> EDA_SHAPE::ShortenedBezierCurve( int aLineWidth ) 
 
     BEZIER<double> curve{ VECTOR2D( m_start ), VECTOR2D( m_bezierC1 ), VECTOR2D( m_bezierC2 ), VECTOR2D( m_end ) };
 
-    int startDepth = m_startEnding.GetShortenDepth( aLineWidth );
-    int endDepth = m_endEnding.GetShortenDepth( aLineWidth );
+    if( IsClosed() )
+        return curve;
+
+    int startDepth = GetStartEnding().GetShortenDepth( aLineWidth );
+    int endDepth = GetEndEnding().GetShortenDepth( aLineWidth );
 
     if( startDepth <= 0 && endDepth <= 0 )
         return curve;
@@ -4413,45 +4608,36 @@ bool EDA_SHAPE::ShortenPolyForEndings( VECTOR2D& aFirst, VECTOR2D& aLast, const 
         return false;
     }
 
-    if( startDepth > 0 && startSegLen <= startDepth )
-    {
-        aLast = aFirst;
-        return false;
-    }
-
-    if( endDepth > 0 && endSegLen <= endDepth )
-    {
-        aLast = aFirst;
-        return false;
-    }
-
     if( startDepth > 0 )
     {
         VECTOR2D dir = aSecond - aFirst;
 
-        if( startSegLen > 0 )
+        if( startSegLen > startDepth )
             aFirst = aFirst + dir * ( startDepth / startSegLen );
+        else
+            aFirst = aSecond;
     }
 
     if( endDepth > 0 )
     {
         VECTOR2D dir = aLast - aPenultimate;
 
-        if( endSegLen > 0 )
+        if( endSegLen > endDepth )
             aLast = aLast - dir * ( endDepth / endSegLen );
+        else
+            aLast = aPenultimate;
     }
 
     return true;
 }
 
 
-bool EDA_SHAPE::ShortenBodyPolyPoints( std::vector<VECTOR2I>& aPoints, bool aClosed, int aOutlineIdx,
-                                       int aLineWidth ) const
+bool EDA_SHAPE::ShortenBodyPolyPoints( std::vector<VECTOR2I>& aPoints, int aOutlineIdx, int aLineWidth ) const
 {
     if( aPoints.size() < 2 )
         return false;
 
-    if( aClosed || aOutlineIdx != 0 )
+    if( IsClosed() || aOutlineIdx != 0 )
         return true;
 
     VECTOR2D first = aPoints.front();
@@ -4484,7 +4670,7 @@ bool EDA_SHAPE::GetShortenedBodyPolyPoints( const SHAPE_LINE_CHAIN& aOutline, in
     for( const VECTOR2I& pt : aOutline.CPoints() )
         aPoints.emplace_back( pt );
 
-    return ShortenBodyPolyPoints( aPoints, aOutline.IsClosed(), aOutlineIdx, aLineWidth );
+    return ShortenBodyPolyPoints( aPoints, aOutlineIdx, aLineWidth );
 }
 
 
@@ -4700,11 +4886,13 @@ static struct EDA_SHAPE_DESC
 
         propMgr.AddProperty( new PROPERTY<EDA_SHAPE, int>( _HKI( "Line Width" ),
                     &EDA_SHAPE::SetWidth, &EDA_SHAPE::GetWidth, PROPERTY_DISPLAY::PT_SIZE ),
-                    shapeProps ).SetIsCopyable();
+                    shapeProps )
+                .SetIsCopyable();
 
         propMgr.AddProperty( new PROPERTY_ENUM<EDA_SHAPE, LINE_STYLE>( _HKI( "Line Style" ),
                     &EDA_SHAPE::SetLineStyle, &EDA_SHAPE::GetLineStyle ),
-                    shapeProps ).SetIsCopyable();
+                    shapeProps )
+                .SetIsCopyable();
 
         propMgr.AddProperty( new PROPERTY<EDA_SHAPE, COLOR4D>( _HKI( "Line Color" ),
                     &EDA_SHAPE::SetLineColor, &EDA_SHAPE::GetLineColor ),
@@ -4768,7 +4956,8 @@ static struct EDA_SHAPE_DESC
         propMgr.AddProperty( new PROPERTY_ENUM<EDA_SHAPE, UI_FILL_MODE>( _HKI( "Fill" ),
                     &EDA_SHAPE::SetFillModeProp, &EDA_SHAPE::GetFillModeProp ),
                     shapeProps )
-                .SetAvailableFunc( fillAvailable ).SetIsCopyable();
+                .SetAvailableFunc( fillAvailable )
+                .SetIsCopyable();
 
         propMgr.AddProperty( new PROPERTY<EDA_SHAPE, COLOR4D>( _HKI( "Fill Color" ),
                     &EDA_SHAPE::SetFillColor, &EDA_SHAPE::GetFillColor ),

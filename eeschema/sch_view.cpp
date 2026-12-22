@@ -40,6 +40,18 @@
 #include "sch_view.h"
 
 
+void ApplySchLayerOrder( KIGFX::VIEW& aView )
+{
+    for( int i = 0; i < (int) std::size( SCH_LAYER_ORDER ); ++i )
+    {
+        wxASSERT( SCH_LAYER_ORDER[i] < KIGFX::VIEW::VIEW_MAX_LAYERS );
+        aView.SetLayerOrder( SCH_LAYER_ORDER[i], i, false );
+    }
+
+    aView.SortOrderedLayers();
+}
+
+
 namespace KIGFX {
 
 
@@ -47,6 +59,7 @@ SCH_VIEW::SCH_VIEW( SCH_BASE_FRAME* aFrame ) :
     VIEW()
 {
     m_frame = aFrame;
+    ApplySchLayerOrder( *this );
 }
 
 
@@ -131,16 +144,8 @@ void SCH_VIEW::DisplaySheet( const SCH_SCREEN *aScreen )
                                                   &aScreen->Schematic()->Project(),
                                                   &aScreen->GetTitleBlock(),
                                                   aScreen->Schematic()->GetProperties() ) );
-    m_drawingSheet->SetPageNumber( TO_UTF8( aScreen->GetPageNumber() ) );
-    m_drawingSheet->SetSheetCount( aScreen->GetPageCount() );
-    m_drawingSheet->SetFileName( TO_UTF8( aScreen->GetFileName() ) );
     m_drawingSheet->SetColorLayer( LAYER_SCHEMATIC_DRAWINGSHEET );
     m_drawingSheet->SetPageBorderColorLayer( LAYER_SCHEMATIC_PAGE_LIMITS );
-
-    wxString currentVariant = aScreen->Schematic()->GetCurrentVariant();
-    wxString variantDesc = aScreen->Schematic()->GetVariantDescription( currentVariant );
-    m_drawingSheet->SetVariantName( TO_UTF8( currentVariant ) );
-    m_drawingSheet->SetVariantDesc( TO_UTF8( variantDesc ) );
 
     if( m_frame && m_frame->IsType( FRAME_SCH ) )
     {
@@ -156,9 +161,14 @@ void SCH_VIEW::DisplaySheet( const SCH_SCREEN *aScreen )
     }
     else
     {
+        m_drawingSheet->SetPageNumber( TO_UTF8( aScreen->GetPageNumber() ) );
+        m_drawingSheet->SetSheetCount( aScreen->GetPageCount() );
+        m_drawingSheet->SetFileName( TO_UTF8( aScreen->GetFileName() ) );
         m_drawingSheet->SetIsFirstPage( aScreen->GetVirtualPageNumber() == 1 );
         m_drawingSheet->SetSheetName( "" );
         m_drawingSheet->SetSheetPath( "" );
+        m_drawingSheet->SetVariantName( "" );
+        m_drawingSheet->SetVariantDesc( "" );
     }
 
     Add( m_drawingSheet.get() );
@@ -194,12 +204,20 @@ void SCH_VIEW::DisplaySheet( const SCH_SCREEN *aScreen )
 
                             if( m_drawingSheet && aDep == m_drawingSheet.get() )
                             {
-                                Update( m_drawingSheet.get(), KIGFX::REPAINT );
+                                RefreshDrawingSheetPageInfo();
                                 return;
                             }
 
                             if( aDep->IsSCH_ITEM() )
-                                Update( aDep, KIGFX::REPAINT );
+                            {
+                                if( SCH_TEXT* text = dynamic_cast<SCH_TEXT*>( aDep ) )
+                                {
+                                    text->ClearRenderCache();
+                                    text->ClearBoundingBoxCache();
+                                }
+
+                                Update( aDep, KIGFX::GEOMETRY | KIGFX::REPAINT );
+                            }
                         } );
             }
         }
@@ -229,6 +247,12 @@ void SCH_VIEW::syncDrawingSheetToCurrentSheet( SCH_EDIT_FRAME* aFrame )
     m_drawingSheet->SetIsFirstPage( aFrame->GetCurrentSheet().GetVirtualPageNumber() == 1 );
     m_drawingSheet->SetSheetName( TO_UTF8( aFrame->GetScreenDesc() ) );
     m_drawingSheet->SetSheetPath( TO_UTF8( aFrame->GetFullScreenDesc() ) );
+
+    wxString currentVariant = aFrame->Schematic().GetCurrentVariant();
+    wxString variantDesc = aFrame->Schematic().GetVariantDescription( currentVariant );
+
+    m_drawingSheet->SetVariantName( TO_UTF8( currentVariant ) );
+    m_drawingSheet->SetVariantDesc( TO_UTF8( variantDesc ) );
 }
 
 

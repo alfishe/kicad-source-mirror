@@ -136,10 +136,38 @@ void WriteXmlFile( ODB_TREE_WRITER& aWriter, const char* aName, wxXmlDocument& a
 }
 
 
-double CopperWeightOz( int aThickness )
+/**
+ * Convert copper thickness from internal units to millimeters.
+ */
+double CopperThicknessMm( int aThicknessIu )
 {
-    double thicknessMm = static_cast<double>( aThickness ) / pcbIUScale.mmToIU( 1.0 );
-    return thicknessMm / 0.035;
+    return static_cast<double>( aThicknessIu ) / pcbIUScale.mmToIU( 1.0 );
+}
+
+
+/**
+ * Copper weight in ounces per square foot, the unit named by the stackup.xml attribute
+ * CopperWeight_oz_ft2
+ */
+double CopperWeightOz( int aThicknessIu )
+{
+    return CopperThicknessMm( aThicknessIu ) / 0.035;
+}
+
+
+/**
+ * The value of the .copper_weight layer attribute.
+ *
+ * um for metric output and oz/ft2 for imperial output
+ *
+ * See "How Measurements Are Stored" in the ODB++ Design Format Specification.
+ */
+double CopperWeightValue( const ODB_FORMAT& aFormat, int aThicknessIu )
+{
+    if( aFormat.m_unitsStr == "MM" )
+        return CopperThicknessMm( aThicknessIu ) * 1000.0;
+
+    return CopperWeightOz( aThicknessIu );
 }
 } // namespace
 
@@ -1473,6 +1501,7 @@ void ODB_LAYER_ENTITY::InitDrillData()
     wxCHECK_RET( m_layer.m_drillSpan.has_value(), "Drill matrix row has no span" );
     const DRILL_SPAN& matchedSpan = *m_layer.m_drillSpan;
     const FAB_DRILL_MODEL& model = m_plugin->GetFabDrillModel();
+    const DRILL_SYMBOL_PROFILE& profile = m_board->GetDesignSettings().GetDrillSymbolProfile();
 
     if( !m_layerItems.empty() )
     {
@@ -1507,10 +1536,13 @@ void ODB_LAYER_ENTITY::InitDrillData()
                     continue;
 
                 m_tools.value().AddDrillTool( m_plugin->GetFormat(),
-                                               padIsNPTH ? wxT( "NON_PLATED" ) : wxT( "PLATED" ),
-                                               std::min( pad->GetDrillSizeX(), pad->GetDrillSizeY() ),
-                                               !padIsNPTH && GetFabPadRole( *pad ) == FAB_PAD_ROLE::PRESSFIT
-                                                       ? wxT( "PRESS_FIT" ) : wxT( "STANDARD" ) );
+                                              padIsNPTH ? wxT( "NON_PLATED" ) : wxT( "PLATED" ),
+                                              std::min( pad->GetDrillSize().x, pad->GetDrillSize().y ),
+                                              !padIsNPTH && GetFabPadRole( *pad ) == FAB_PAD_ROLE::PRESSFIT
+                                                      ? wxT( "PRESS_FIT" ) : wxT( "STANDARD" ),
+                                              profile.ToleranceFor( padIsNPTH,
+                                                                    std::min( pad->GetDrillSize().x,
+                                                                              pad->GetDrillSize().y ) ) );
 
                 m_layerItems[pad->GetNetCode()].push_back( item );
             }
@@ -1535,19 +1567,21 @@ void ODB_LAYER_ENTITY::InitDrillData()
                 {
                     m_tools.value().AddDrillTool( m_plugin->GetFormat(), wxT( "NON_PLATED" ),
                                                    operation->m_Diameter,
-                                                   wxT( "BLIND" ) );
+                                                   wxT( "BLIND" ), profile.ToleranceFor( *operation ) );
                 }
                 else if( isNonPlatedLayer )
                 {
                     m_tools.value().AddDrillTool( m_plugin->GetFormat(), wxT( "NON_PLATED" ),
-                                                   operation->m_Diameter );
+                                                   operation->m_Diameter, wxT( "STANDARD" ),
+                                                   profile.ToleranceFor( *operation ) );
                 }
                 else
                 {
                     m_tools.value().AddDrillTool( m_plugin->GetFormat(), wxT( "VIA" ),
                                                    operation->m_Diameter,
                                                    via->GetViaType() == VIATYPE::MICROVIA ? wxT( "LASER" )
-                                                                                        : wxT( "STANDARD" ) );
+                                                                                        : wxT( "STANDARD" ),
+                                                   profile.ToleranceFor( *operation ) );
                 }
 
                 m_layerItems[via->GetNetCode()].push_back( item );
@@ -1576,7 +1610,8 @@ void ODB_LAYER_ENTITY::InitDrillData()
                 if( typeLabel == wxT( "PLATED" ) && GetFabPadRole( *pad ) == FAB_PAD_ROLE::PRESSFIT )
                     type2 = wxT( "PRESS_FIT" );
 
-                m_tools.value().AddDrillTool( m_plugin->GetFormat(), typeLabel, drillSize, type2 );
+                m_tools.value().AddDrillTool( m_plugin->GetFormat(), typeLabel, drillSize, type2,
+                                              profile.ToleranceFor( *operation ) );
 
                 m_layerItems[pad->GetNetCode()].push_back( item );
             }
@@ -1705,7 +1740,10 @@ void ODB_LAYER_ENTITY::GenAttrList( ODB_TREE_WRITER& writer )
 
         if( stackupItem->GetType() == BS_ITEM_TYPE_COPPER )
         {
-            ost << ".copper_weight=" << ODB::Double2String( m_plugin->GetFormat(), CopperWeightOz( thickness ) )
+            const double copperWeight = CopperWeightValue( m_plugin->GetFormat(), thickness );
+
+            ost << ".copper_weight="
+                << ODB::Double2String( m_plugin->GetFormat(), copperWeight )
                 << std::endl;
         }
 
@@ -1782,7 +1820,7 @@ void ODB_STEP_ENTITY::InitEdaData()
         ++j;
 
         const EDA_DATA::PACKAGE& eda_pkg =
-                m_edaData.GetPackage( hash_fp_item( fp_pkg.get(), HASH_POS | REL_COORD ) );
+                m_edaData.GetPackage( hash_fp_item( fp_pkg.get(), HASH_POS | RELATIVE_TO_PARENT_COORDS ) );
 
         bool hasCourtyard = std::any_of( fp->GraphicalItems().begin(), fp->GraphicalItems().end(),
                                          []( const BOARD_ITEM* item )
@@ -1803,22 +1841,28 @@ void ODB_STEP_ENTITY::InitEdaData()
                 comp = &iter->second->InitComponentData( fp, eda_pkg );
         }
 
-        for( int i = 0; i < (int) fp->Pads().size(); ++i )
+        // AddPackage() skips apertures, so this counts pins to stay aligned with the PIN records
+        size_t pinIndex = 0;
+
+        for( PAD* pad : fp->Pads() )
         {
-            PAD*           pad = fp->Pads()[i];
+            if( IsAperture( *pad ) )
+                continue;
+
+            const size_t   pinNum = pinIndex++;
             EDA_DATA::NET& eda_net = m_edaData.GetNet( pad->GetNetCode() );
 
             EDA_DATA::SUB_NET_TOEPRINT& subnet = eda_net.AddSubnet<EDA_DATA::SUB_NET_TOEPRINT>(
                     &m_edaData,
                     fp->IsFlipped() ? EDA_DATA::SUB_NET_TOEPRINT::SIDE::BOTTOM : EDA_DATA::SUB_NET_TOEPRINT::SIDE::TOP,
-                    comp ? comp->m_index : 0, comp ? comp->m_toeprints.size() : i );
+                    comp ? comp->m_index : 0, pinNum );
 
             m_plugin->GetPadSubnetMap().emplace( pad, &subnet );
 
             if( !comp )
                 continue;
 
-            const std::shared_ptr<EDA_DATA::PIN> pin = eda_pkg.GetEdaPkgPin( i );
+            const std::shared_ptr<EDA_DATA::PIN> pin = eda_pkg.GetEdaPkgPin( pinNum );
             const EDA_DATA::PIN&                 pin_ref = *pin;
             auto&                                toep = comp->m_toeprints.emplace_back( pin_ref );
 

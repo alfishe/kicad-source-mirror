@@ -11,6 +11,7 @@
 #include <diff_merge/pcb_differ.h>
 #include <kicadopenapi_util.h>
 #include <kiway.h>
+#include <kiway_player.h>
 #include <local_history.h>
 #include <pcb_track.h>
 #include <pgm_base.h>

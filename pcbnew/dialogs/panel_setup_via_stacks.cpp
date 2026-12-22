@@ -21,9 +21,12 @@
 
 #include <wx/textdlg.h>
 
+#include <bitmaps.h>
 #include <confirm.h>
+#include <grid_tricks.h>
 #include <board.h>
 #include <pcb_edit_frame.h>
+#include <widgets/std_bitmap_button.h>
 #include <widgets/wx_grid.h>
 
 #include <dialogs/panel_setup_via_stacks.h>
@@ -45,10 +48,37 @@ PANEL_SETUP_VIA_STACKS::PANEL_SETUP_VIA_STACKS( wxWindow* aParentWindow, PCB_EDI
     // Only the name is editable in place, the rest needs the dialog.
     m_grid->EnableEditing( true );
 
+    // No add handler: a paste past the last row would otherwise open onAdd's dialogs once per row.
+    m_grid->PushEventHandler( new GRID_TRICKS( m_grid ) );
+    m_grid->SetSelectionMode( wxGrid::wxGridSelectionModes::wxGridSelectRows );
+
+    m_addButton->SetBitmap( KiBitmapBundle( BITMAPS::small_plus ) );
+    m_editButton->SetBitmap( KiBitmapBundle( BITMAPS::small_edit ) );
+    m_removeButton->SetBitmap( KiBitmapBundle( BITMAPS::small_trash ) );
+
     m_grid->Bind( wxEVT_GRID_CELL_CHANGED, &PANEL_SETUP_VIA_STACKS::onCellChanged, this );
     m_addButton->Bind( wxEVT_BUTTON, &PANEL_SETUP_VIA_STACKS::onAdd, this );
     m_editButton->Bind( wxEVT_BUTTON, &PANEL_SETUP_VIA_STACKS::onEdit, this );
     m_removeButton->Bind( wxEVT_BUTTON, &PANEL_SETUP_VIA_STACKS::onRemove, this );
+
+    sizeColumns();
+}
+
+
+void PANEL_SETUP_VIA_STACKS::sizeColumns()
+{
+    for( int col = 0; col < m_grid->GetNumberCols(); ++col )
+    {
+        m_grid->SetColMinimalWidth( col, m_grid->GetVisibleWidth( col, true, false ) );
+        m_grid->SetColSize( col, m_grid->GetVisibleWidth( col, true, true, true ) );
+    }
+}
+
+
+PANEL_SETUP_VIA_STACKS::~PANEL_SETUP_VIA_STACKS()
+{
+    // Delete the GRID_TRICKS.
+    m_grid->PopEventHandler( true );
 }
 
 
@@ -87,6 +117,8 @@ void PANEL_SETUP_VIA_STACKS::rebuildGrid()
 
     if( !m_presets.empty() && cursor >= 0 )
         m_grid->SetGridCursor( std::min( cursor, (int) m_presets.size() - 1 ), 0 );
+
+    sizeColumns();
 }
 
 

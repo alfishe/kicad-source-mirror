@@ -205,7 +205,11 @@ bool KIPLATFORM::IO::FlushToDisk( FILE* aFp )
     if( fd < 0 )
         return false;
 
-    return fsync( fd ) == 0;
+    if( fsync( fd ) == 0 )
+        return true;
+
+    // Filesystems that cannot sync (FUSE, 9p, pipes) are not a save failure
+    return errno == EINVAL || errno == ENOTSUP;
 }
 
 

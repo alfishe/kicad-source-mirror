@@ -32,6 +32,7 @@ enum class FOOTPRINT_RENAME_CHECK
     OK,
     UNCHANGED,   ///< the same name: nothing to do
     EMPTY,       ///< refused: a footprint must have a name
+    ILLEGAL,     ///< refused: characters a footprint name may not contain
     EXISTS       ///< another footprint of the library has the name: renaming overwrites it
 };
 

@@ -131,15 +131,6 @@ public:
 
     /**
      */
-    std::vector<BOARD_ITEM*> DrawSpecificationStackup( const VECTOR2I& origin, PCB_LAYER_ID aLayer,
-                                                       bool aDrawNow, VECTOR2I* tablesize );
-
-    /**
-     */
-    int PlaceStackup( const TOOL_EVENT& aEvent );
-
-    /**
-     */
     int PlaceTuningPattern( const TOOL_EVENT& aEvent );
 
     /**
@@ -213,6 +204,11 @@ public:
      * place the image in the editor.
      */
     int PlaceReferenceImage( const TOOL_EVENT& aEvent );
+
+    /**
+     * Trace a placed reference image into filled graphics and replace it with them.
+     */
+    int ConvertImageToOutlines( const TOOL_EVENT& aEvent );
 
     /**
      * Place a reference 0D point
@@ -312,7 +308,7 @@ private:
     /**
      * Snap a tool event's position the way a click is snapped.
      *
-     * A hotkey start carries the raw mouse position, which becomes the first point of a managed shape.
+     * A hotkey start carries the raw mouse position, which becomes the first point of the new shape.
      */
     VECTOR2I snapEventPosition( const TOOL_EVENT& aEvent );
 

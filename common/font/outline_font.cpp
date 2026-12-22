@@ -24,6 +24,7 @@
 #include <bezier_curves.h>
 #include <geometry/shape_poly_set.h>
 #include <font/fontconfig.h>
+#include <font/glyph_types.h>
 #include <font/outline_font.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -168,6 +169,26 @@ void OUTLINE_FONT::SelectCharmap( FT_Face aFace )
 
     // Otherwise fall back to the Unicode charmap (e.g. a CJK-only font with no Basic Latin).
     FT_Select_Charmap( aFace, FT_ENCODING_UNICODE );
+}
+
+
+double OUTLINE_FONT::GetTextSizeForCellHeight( double aCellHeight ) const
+{
+    double emPerCell = 1.0;
+
+    if( m_face && m_face->units_per_EM > 0 )
+    {
+        const TT_OS2* os2 = static_cast<const TT_OS2*>( FT_Get_Sfnt_Table( m_face, FT_SFNT_OS2 ) );
+        double        cellUnits = m_face->ascender - m_face->descender;
+
+        if( os2 && os2->usWinAscent + os2->usWinDescent > 0 )
+            cellUnits = os2->usWinAscent + os2->usWinDescent;
+
+        if( cellUnits > 0 )
+            emPerCell = m_face->units_per_EM / cellUnits;
+    }
+
+    return aCellHeight * emPerCell / m_outlineFontSizeCompensation;
 }
 
 

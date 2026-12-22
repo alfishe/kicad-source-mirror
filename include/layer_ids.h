@@ -341,6 +341,15 @@ enum GAL_LAYER_ID: int
     LAYER_CONSTRAINT_WELL,          ///< Fully constrained.
     LAYER_CONSTRAINT_OVER,          ///< Over-constrained / conflicting.
 
+    /** Router preview clearance shadow, drawn behind board copper */
+    LAYER_ROUTER_PREVIEW_SHADOW,
+
+    /** Router preview collision marker, drawn above all board items */
+    LAYER_ROUTER_PREVIEW_COLLISION,
+
+    /// Opacity slider for items outside the entered group
+    LAYER_OUTSIDE_GROUP_OPACITY,
+
     /// Virtual layers for stacking zones and tracks on a given copper layer.
     LAYER_ZONE_START,
     LAYER_ZONE_END = LAYER_ZONE_START + PCB_LAYER_ID_COUNT,
@@ -645,6 +654,38 @@ enum LAYER_3D_ID : int
         LAYER_3D_OFF_BOARD_SILK,
         LAYER_3D_PLATED_BARRELS,
 
+        // Inner copper layers are appended here to keep existing enum values stable.
+        LAYER_3D_COPPER_INNER_1,
+        LAYER_3D_COPPER_INNER_2,
+        LAYER_3D_COPPER_INNER_3,
+        LAYER_3D_COPPER_INNER_4,
+        LAYER_3D_COPPER_INNER_5,
+        LAYER_3D_COPPER_INNER_6,
+        LAYER_3D_COPPER_INNER_7,
+        LAYER_3D_COPPER_INNER_8,
+        LAYER_3D_COPPER_INNER_9,
+        LAYER_3D_COPPER_INNER_10,
+        LAYER_3D_COPPER_INNER_11,
+        LAYER_3D_COPPER_INNER_12,
+        LAYER_3D_COPPER_INNER_13,
+        LAYER_3D_COPPER_INNER_14,
+        LAYER_3D_COPPER_INNER_15,
+        LAYER_3D_COPPER_INNER_16,
+        LAYER_3D_COPPER_INNER_17,
+        LAYER_3D_COPPER_INNER_18,
+        LAYER_3D_COPPER_INNER_19,
+        LAYER_3D_COPPER_INNER_20,
+        LAYER_3D_COPPER_INNER_21,
+        LAYER_3D_COPPER_INNER_22,
+        LAYER_3D_COPPER_INNER_23,
+        LAYER_3D_COPPER_INNER_24,
+        LAYER_3D_COPPER_INNER_25,
+        LAYER_3D_COPPER_INNER_26,
+        LAYER_3D_COPPER_INNER_27,
+        LAYER_3D_COPPER_INNER_28,
+        LAYER_3D_COPPER_INNER_29,
+        LAYER_3D_COPPER_INNER_30,
+
         LAYER_3D_END
 };
 
@@ -658,6 +699,26 @@ enum LAYER_3D_ID : int
  * @param aLayer is a valid layer ID.
  */
 KICOMMON_API wxString LayerName( int aLayer );
+
+/**
+ * Return the characters that a layer name may not contain.
+ *
+ * Plot file names are built from layer names, so the file system's rules apply.
+ */
+KICOMMON_API wxString ForbiddenLayerNameChars();
+
+/**
+ * Return a message explaining why \a aName cannot be a layer name, empty if it can.
+ *
+ * Uniqueness is not checked here, that depends on the other layers of the board.
+ */
+KICOMMON_API wxString LayerNameError( const wxString& aName );
+
+/**
+ * Return \a aName with anything a layer name may not contain replaced, so the result can be
+ * used as a layer name. An empty name stays empty.
+ */
+KICOMMON_API wxString SanitizeLayerName( const wxString& aName );
 
 
 // Some elements do not have yet a visibility control
@@ -786,6 +847,19 @@ inline bool IsUserLayer( PCB_LAYER_ID aLayerId )
 {
     return aLayerId == Dwgs_User || aLayerId == Cmts_User || aLayerId == Eco1_User
            || aLayerId == Eco2_User || ( aLayerId >= User_1 && !IsCopperLayer( aLayerId ) );
+}
+
+
+/**
+ * Test whether a layer is one of the numbered user layers, User.1 to User.45.
+ *
+ * @param aLayerId = Layer to test
+ * @return true if aLayer is a numbered user layer. Unlike IsUserLayer() this leaves out the
+ *         drawing, comment and ECO layers, which carry documentation of their own.
+ */
+inline bool IsUserDefinedLayer( PCB_LAYER_ID aLayerId )
+{
+    return aLayerId >= User_1 && aLayerId <= User_45 && !IsCopperLayer( aLayerId );
 }
 
 

@@ -1129,7 +1129,7 @@ static KOPENAPI_RESULT h_pcb_silk_fit( KOPENAPI_CONTEXT& aCtx, const nlohmann::j
 
     // the silkscreen's resolution: the board's minimum text height and stroke (DRC), or stricter
     const double minHeight = std::max( mmOf( ds.m_MinSilkTextHeight ), aArgs.value( "min_text_height_mm", 0.0 ) );
-    const double minStroke = std::max( mmOf( ds.m_MinSilkTextThickness ), aArgs.value( "min_stroke_mm", 0.0 ) );
+    const double minStroke = std::max( mmOf( ds.m_MinSilkLineWidth ), aArgs.value( "min_stroke_mm", 0.0 ) );
     double       minScale = thickness > 0 ? minStroke / thickness : 0.0;
 
     if( isText )

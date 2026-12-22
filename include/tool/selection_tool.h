@@ -81,8 +81,18 @@ public:
 
     SELECTION& GetSelection() { return selection(); }
 
+    /**
+     * Stop a long press menu that has been armed but not yet opened.
+     *
+     * For clicks another tool takes before the selection tool sees them, where its
+     * own click handling never gets to stop the timer.
+     */
+    void StopDisambiguation() { m_disambiguateTimer.Stop(); }
+
     virtual void EnterGroup() {}
     virtual void ExitGroup( bool aSelectGroup = false ) {}
+
+    SELECTION_MODE GetSelectionMode() const { return m_selectionMode; }
 
 protected:
     /**
@@ -123,8 +133,7 @@ protected:
      * @param aHighlightMode should be either SELECTED or BRIGHTENED
      * @param aGroup is the group to remove the item from.
      */
-    virtual void unhighlight( EDA_ITEM* aItem, int aHighlightMode,
-                              SELECTION* aGroup = nullptr ) = 0;
+    virtual void unhighlight( EDA_ITEM* aItem, int aHighlightMode, SELECTION* aGroup = nullptr ) = 0;
 
     /**
      * Set the configuration of m_additive, m_subtractive, m_exclusive_or, m_skip_heuristics
@@ -148,7 +157,7 @@ protected:
     bool            m_additive;          ///< Items should be added to sel (instead of replacing).
     bool            m_subtractive;       ///< Items should be removed from selection.
     bool            m_exclusive_or;      ///< Items' selection state should be toggled.
-    bool            m_multiple;          ///< Multiple selection mode is active.
+    bool            m_inSelectMultiple;  ///< A selection box is being dragged out.
 
     /// Show disambiguation menu for all items under the cursor rather than trying to narrow
     /// them down first using heuristics.
@@ -162,4 +171,6 @@ protected:
     wxTimer         m_disambiguateTimer; ///< Timer to show the disambiguate menu.
 
     VECTOR2I        m_originalCursor;    ///< Location of original cursor when starting click.
+
+    SELECTION_MODE m_selectionMode; ///< Shape the selection box is dragged out as.
 };

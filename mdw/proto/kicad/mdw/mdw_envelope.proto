@@ -1,0 +1,108 @@
+/*
+ * This program source code file is part of KiCad, a free EDA CAD application.
+ *
+ * Copyright (C) 2026 KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/*
+ * The backend channel envelope. The client spawns a backend executable and
+ * speaks this protocol over nng REQ/REP (control) and a reversed REQ/REP
+ * (events). Dispatch is method-per-message through this envelope's
+ * google.protobuf.Any payload, as in the API_HANDLER model, so there are no
+ * proto service blocks.
+ *
+ * STABILITY. This protocol is version 1 and is stable. A client and a backend work together when their majors match.
+ * A minor adds requests, fields or enum values and never changes or removes one. A peer ignores a field it does not
+ * know and answers a request it does not know with WE_NOT_SUPPORTED.
+ *
+ * EVOLUTION, from version 1 on.
+ * A field or enum number is never reused; a removed one is listed as reserved with its name.
+ * A new request is a new message and a minor bump.
+ * A field added to a request keeps the old behavior when absent, and its sender checks that the peer's minor knows
+ * it before relying on it.
+ * A reader takes an enum number it does not know as that enum's documented fallback; a new enum documents one, and it
+ * is the restrictive reading.
+ * A backend manifest names enum values without their prefix, and a reader skips an entry whose name it does not know.
+ * A new field's emptiness never selects a behavior; a mode is an enum or a bool of its own. Existing fields keep their
+ * documented defaults for filters, scope, revisions, snapshots and pagination, and a reply leaves a field empty when it
+ * has no value. Documented request fields that still choose what a write does through field presence or an empty value,
+ * as their declarations specify, include CheckinRequest.base_revision_id, TransitionLifecycleRequest.revision_id,
+ * ReleaseRevisionRequest.base_revision_id, requested_label and member_digest, CreateBaselineRequest.revision_id and
+ * requested_label, PlacedPart.part and owner_facts, MaterializeSharedLibrariesRequest.pin, ConflictResolution.merged
+ * and whole_file_of, UnlockRequest.expected and Hello.author. ItemRef.source, PartMember.revision_id and BomLine.unit
+ * default by being empty. An empty CheckinRequest.local_path or CheckoutRequest.local_path is undeclared, and a
+ * working-copy backend takes it as the file in its own tree.
+ * New text meant for the user is display text and is never parsed. ProgressNotice.phase keeps its documented tokens.
+ */
+
+syntax = "proto3";
+
+package kicad.mdw;
+
+import "google/protobuf/any.proto";
+import "google/protobuf/descriptor.proto";
+import "kicad/mdw/types.proto";
+
+/*
+ * The capability group a backend request belongs to, so a client can tell from the request type whether the backend
+ * offers it. A request without the option, as in backend_base.proto, is always allowed.
+ */
+extend google.protobuf.MessageOptions
+{
+  kicad.mdw.CapabilityGroup capability_group = 50001;
+}
+
+/*
+ * A request from the client to the backend on the control channel. channel_token is
+ * the per-spawn secret echoed in every envelope both directions. request_id
+ * ties CancelRequest to an in-flight call.
+ */
+message MdwRequest
+{
+  string              channel_token = 1;
+  string              request_id    = 2;
+
+  google.protobuf.Any payload       = 3;
+}
+
+message MdwResponse
+{
+  string                         channel_token = 1;
+  string                         request_id    = 2;
+
+  // The single error channel for the backend call, WE_OK on success. Reply
+  // payloads carry no error field of their own and may be empty on error.
+  kicad.mdw.WorkspaceError error         = 3;
+
+  google.protobuf.Any            payload       = 4;
+}
+
+/*
+ * Event-channel message (backend to client), pushed as a REQ and ACKed per
+ * message. Delivery is authoritative for lock and lifecycle tracking, so the
+ * channel is reliable REQ/REP rather than lossy pub/sub.
+ */
+message PublishEvent
+{
+  string                         channel_token = 1;
+  kicad.mdw.EventEnvelope  event         = 2;
+}
+
+message PublishEventAck
+{
+  string channel_token = 1;
+  uint64 seq           = 2;
+}

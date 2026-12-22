@@ -89,11 +89,11 @@ void EMBEDDED_FILES_GRID_TRICKS::doPopupSelection( wxCommandEvent& event )
 
 
 PANEL_EMBEDDED_FILES::PANEL_EMBEDDED_FILES( wxWindow* aParent, EMBEDDED_FILES* aFiles, int aFlags,
-                                            std::vector<const EMBEDDED_FILES*> aInheritedFiles ) :
+                                            const std::vector<EMBEDDED_FILES*>& aInheritedFiles ) :
         PANEL_EMBEDDED_FILES_BASE( aParent ),
         m_files( aFiles ),
         m_localFiles( new EMBEDDED_FILES() ),
-        m_inheritedFiles( std::move( aInheritedFiles ) )
+        m_inheritedFiles( aInheritedFiles )
 {
     m_files_grid->SetUseNativeColLabels();
 
@@ -182,19 +182,20 @@ bool PANEL_EMBEDDED_FILES::TransferDataToWindow()
         ii++;
     }
 
-    m_cbEmbedFonts->SetValue( m_files->GetAreFontsEmbedded() );
+    m_cbEmbedFonts->SetValue( files()->GetAreFontsEmbedded() );
     return true;
 }
 
 
 bool PANEL_EMBEDDED_FILES::TransferDataFromWindow()
 {
+    EMBEDDED_FILES*     target = files();
     std::optional<bool> deleteReferences;
 
     auto confirmDelete =
             [&]() -> bool
             {
-                if( EDA_ITEM* parent = dynamic_cast<EDA_ITEM*>( m_files ) )
+                if( EDA_ITEM* parent = dynamic_cast<EDA_ITEM*>( target ) )
                 {
                     if( parent->Type() == PCB_T )
                     {
@@ -212,11 +213,11 @@ bool PANEL_EMBEDDED_FILES::TransferDataFromWindow()
                 return false;
             };
 
-    for( const auto& [name, file] : m_files->EmbeddedFileMap() )
+    for( const auto& [name, file] : target->EmbeddedFileMap() )
     {
         if( !m_localFiles->HasFile( name ) )
         {
-            m_files->RunOnNestedEmbeddedFiles(
+            target->RunOnNestedEmbeddedFiles(
                     [&]( EMBEDDED_FILES* nested_files )
                     {
                         if( nested_files->HasFile( name ) )
@@ -237,9 +238,9 @@ bool PANEL_EMBEDDED_FILES::TransferDataFromWindow()
     // Share the payloads instead of moving them out of m_localFiles.  PAGED_DIALOG commits on
     // both page change and OK, so a destructive commit would wipe every embedded file on the
     // second pass.
-    m_files->AssignSharedFrom( *m_localFiles, m_inheritedFileNames );
+    target->AssignSharedFrom( *m_localFiles, m_inheritedFileNames );
 
-    m_files->SetAreFontsEmbedded( m_cbEmbedFonts->IsChecked() );
+    target->SetAreFontsEmbedded( m_cbEmbedFonts->IsChecked() );
 
     return true;
 }
@@ -272,7 +273,7 @@ void PANEL_EMBEDDED_FILES::onFontEmbedClick( wxCommandEvent& event )
 
     if( m_cbEmbedFonts->IsChecked() )
     {
-        std::set<KIFONT::OUTLINE_FONT*> fonts = m_files->GetFonts();
+        std::set<KIFONT::OUTLINE_FONT*> fonts = files()->GetFonts();
 
         for( KIFONT::OUTLINE_FONT* font : fonts )
         {
@@ -443,7 +444,11 @@ void PANEL_EMBEDDED_FILES::onDeleteEmbeddedFile( wxCommandEvent& event )
 
 void PANEL_EMBEDDED_FILES::onExportFiles( wxCommandEvent& event )
 {
-    wxDirDialog dirDialog( this, _( "Select a directory to export files" ) );
+#ifdef __WXMAC__
+    wxDirDialog dirDialog( this, _( "Select Export Folder" ) );
+#else
+    wxDirDialog dirDialog( this, _( "Select Export Directory" ) );
+#endif
 
     if( dirDialog.ShowModal() != wxID_OK )
         return;

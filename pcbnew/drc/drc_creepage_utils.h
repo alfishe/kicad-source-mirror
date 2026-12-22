@@ -279,6 +279,8 @@ public:
     virtual ~CREEP_SHAPE() {}
 
     virtual int       GetRadius() const { return 0; };
+    /// Radius around GetPos() that encloses all of the shape's copper.
+    virtual int       GetBoundingRadius() const { return GetRadius(); };
     virtual EDA_ANGLE GetStartAngle() const { return EDA_ANGLE( 0 ); };
     virtual EDA_ANGLE GetEndAngle() const { return EDA_ANGLE( 0 ); };
     virtual VECTOR2I  GetStartPoint() const { return VECTOR2I( 0, 0 ); };
@@ -538,6 +540,7 @@ public:
         return angle;
     }
 
+    int    GetBoundingRadius() const override { return GetRadius() + m_width / 2; }
     double GetWidth() const { return m_width; };
     void   SetWidth( double aW ) { m_width = aW; };
 
@@ -869,11 +872,11 @@ public:
                         const std::set<int>* aRelevantNets = nullptr );
 
     /**
-     * Remove every node and connection added after the given prefix sizes, then rebuild the node
-     * lookup set from the surviving prefix. Used to reuse a graph across solves without leaking
+     * Remove every node, connection and shape added after the given prefix sizes, then rebuild the
+     * node lookup set from the surviving prefix. Used to reuse a graph across solves without leaking
      * stale per-solve nodes into FindNode/AddNode lookups.
      */
-    void TruncateToPrefix( size_t aNodeCount, size_t aConnectionCount );
+    void TruncateToPrefix( size_t aNodeCount, size_t aConnectionCount, size_t aShapeCount );
 
     std::shared_ptr<GRAPH_NODE> AddNetElements( int aNetCode, PCB_LAYER_ID aLayer, int aMaxCreepage );
 

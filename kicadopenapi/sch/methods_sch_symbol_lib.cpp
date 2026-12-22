@@ -208,7 +208,7 @@ static KOPENAPI_RESULT h_sch_symbol_lib_update( KOPENAPI_CONTEXT& aCtx, const nl
     options.m_ResetAlternatePins = aArgs.value( "reset_alternate_pins", change );
     options.m_ResetCustomPower = aArgs.value( "reset_custom_power", false );
     options.m_ResetPinMapOverrides = aArgs.value( "reset_pin_map_overrides", change );
-    options.m_AutoplaceNewFields = aArgs.value( "autoplace_fields", true );
+    options.m_AutoplaceFields = aArgs.value( "autoplace_fields", true );
 
     if( aArgs.contains( "fields" ) )
     {
@@ -367,7 +367,7 @@ KOPENAPI_REGISTER( "sch_symbol_lib_update",
                         "reset_alternate_pins":{"type":"boolean"},
                         "reset_custom_power":{"type":"boolean","default":false},
                         "reset_pin_map_overrides":{"type":"boolean"},
-                        "autoplace_fields":{"type":"boolean","default":true},
+                        "autoplace_fields":{"type":"boolean","default":true,"description":"place again the fields of symbols whose fields are autoplaced, when reset_field_positions is false"},
                         "override_locks":{"type":"boolean","default":false},
                         "dry_run":{"type":"boolean","default":false}}})json"_json, 100 ),
                    false, h_sch_symbol_lib_update );

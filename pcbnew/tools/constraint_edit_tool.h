@@ -86,13 +86,13 @@ public:
     /// Re-solve the clusters of @p aShapes after a whole-shape edit, folded into that edit's undo.
     void SolveAfterMove( const std::vector<PCB_SHAPE*>& aShapes );
 
-    /// Re-solve after a panel or dialog edit holding @p aShapes fixed so typed values survive
+    /// Re-solve after a panel or dialog edit holding @p aItems fixed so typed values survive
     /// Only their constrained neighbors move folded into the same undo
-    void SolveAfterEdit( const std::vector<PCB_SHAPE*>& aShapes );
+    void SolveAfterEdit( const std::vector<BOARD_ITEM*>& aItems );
 
-    /// Re-diagnose and refresh the overlay and info bar after the caller re-solves @p aShapes
+    /// Re-diagnose and refresh the overlay and info bar after the caller re-solves @p aItems
     /// into its own commit for example a live move drag solving each tick
-    void DiagnoseAfterMove( const std::vector<PCB_SHAPE*>& aShapes );
+    void DiagnoseAfterMove( const std::vector<BOARD_ITEM*>& aItems );
 
     /// Intent entry points for the constraints panel, so it never mutates the board or the selection
     /// itself -- the tool stays the single owner of constraint edit/remove/highlight + refresh.
@@ -168,8 +168,9 @@ private:
     /// hover acquisition reuses the last solve instead of re-solving on every mouse move.
     const BOARD_CONSTRAINT_DIAGNOSTICS& ensureDiagnosis();
 
-    /// The shapes referenced by any constraint, the hover-hit candidate set (cached per model).
-    const std::vector<PCB_SHAPE*>& hoverCandidates();
+    /// The ids of the shapes referenced by any constraint, the hover-hit candidate set (cached per
+    /// model). A cached pointer would dangle when a shape is freed.
+    const std::vector<KIID>& hoverCandidates();
 
     /// Push an already-computed diagnosis into every shown view, so a caller that already solved
     /// does not solve again.
@@ -202,7 +203,7 @@ private:
     /// own cluster instead of every cluster on the board.
     BOARD_CONSTRAINT_DIAGNOSER                   m_diagnoser;
     bool                                         m_diagDirty = true;
-    std::optional<std::vector<PCB_SHAPE*>>       m_hoverCandidates;  ///< Constrained shapes, per model.
+    std::optional<std::vector<KIID>>             m_hoverCandidateIds; ///< Constrained shape ids, per model.
 
     /// Last value and driving choice per constraint type this session so same type runs keep one size
     /// Keyed by type so length and angle values never mix cleared on tool Reset

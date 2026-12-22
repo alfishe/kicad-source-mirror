@@ -25,6 +25,7 @@
 #include <json_common.h>
 #include <kicommon.h>
 #include <map>
+#include <optional>
 #include <settings/json_settings.h>
 #include <lseq.h>
 #include <lset.h>
@@ -194,7 +195,8 @@ public:
 
     const std::string& GetType() const { return m_type; };
 
-    const std::map<wxString, wxString>& GetVarOverrides() const { return m_varOverrides; }
+    /// The text variable overrides, including the live variant name when the job has one
+    std::map<wxString, wxString> GetVarOverrides() const;
 
     void SetVarOverrides( const std::map<wxString, wxString>& aVarOverrides )
     {
@@ -255,7 +257,20 @@ public:
 
     wxString ResolveOutputPath( const wxString& aPath, bool aPathIsDirectory, PROJECT* aProject ) const;
 
+    /**
+     * Complete a resolved file output path that names a folder, either by a trailing separator or by
+     * being an existing directory, with a default file name.
+     *
+     * @return aPath unchanged when it already names a file.
+     */
+    static wxString AppendDefaultFileName( const wxString& aPath, const wxString& aDefaultName );
+
     bool GetOutputPathIsDirectory() const { return m_outputPathIsDirectory; }
+
+    bool TextVarOverrideResolver( wxString* aToken ) const;
+
+    /// The variant this job exports, or nothing when the job has no variant setting
+    virtual std::optional<wxString> GetVariantName() const { return std::nullopt; }
 
 protected:
     std::string                  m_type;

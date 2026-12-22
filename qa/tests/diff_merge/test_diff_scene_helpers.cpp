@@ -29,6 +29,7 @@
 #include <diff_merge/kicad_merge_engine.h>
 
 #include <algorithm>
+#include <map>
 
 
 using namespace KICAD_DIFF;
@@ -55,6 +56,101 @@ BOOST_AUTO_TEST_CASE( PaintOrderIsExhaustiveAndUnique )
 
     std::set<CATEGORY> seen( PAINT_ORDER.begin(), PAINT_ORDER.end() );
     BOOST_CHECK_EQUAL( seen.size(), CATEGORY_COUNT );
+}
+
+
+// SplitSceneBySide ------------------------------------------------------------
+
+// Each change is marked on the half whose document has the item, and the halves share one fit area
+BOOST_AUTO_TEST_CASE( SplitSceneBySideKeepsEachHalfToItsOwnDocument )
+{
+    DIFF_SCENE scene;
+    scene.docKind = DOC_KIND::SCH;
+    scene.documentBBox = BOX2I( VECTOR2I( 0, 0 ), VECTOR2I( 100, 100 ) );
+
+    SCENE_SHAPE added;
+    added.label = wxS( "a" );
+    scene.addedShapes.push_back( added );
+    SCENE_SHAPE removed;
+    removed.label = wxS( "r" );
+    scene.removedShapes.push_back( removed );
+    SCENE_SHAPE modified;
+    modified.label = wxS( "m" );
+    scene.modifiedShapes.push_back( modified );
+    SCENE_SHAPE conflict;
+    conflict.label = wxS( "c" );
+    scene.conflictShapes.push_back( conflict );
+
+    DOCUMENT_SEGMENT before;
+    before.start = VECTOR2I( 0, 0 );
+    before.end = VECTOR2I( 10, 0 );
+    scene.referenceGeometry.segments.push_back( before );
+
+    DOCUMENT_CIRCLE after;
+    after.center = VECTOR2I( 5, 5 );
+    after.radius = 2;
+    scene.comparisonGeometry.circles.push_back( after );
+
+    const BOX2I         olderBox( VECTOR2I( 50, 50 ), VECTOR2I( 10, 10 ) );
+    SIDE_BY_SIDE_SCENES sides = SplitSceneBySide( scene,
+                                                  [&]( const KIID_PATH& ) -> std::optional<BOX2I>
+                                                  {
+                                                      return olderBox;
+                                                  } );
+
+    BOOST_CHECK( sides.reference.addedShapes.empty() );
+    BOOST_CHECK_EQUAL( sides.reference.removedShapes.size(), 1u );
+    BOOST_REQUIRE_EQUAL( sides.reference.modifiedShapes.size(), 1u );
+    BOOST_CHECK( sides.reference.modifiedShapes.front().bbox == olderBox );
+    BOOST_CHECK( sides.reference.conflictShapes.empty() );
+    BOOST_CHECK_EQUAL( sides.reference.referenceGeometry.segments.size(), 1u );
+    BOOST_CHECK( sides.reference.comparisonGeometry.Empty() );
+
+    BOOST_REQUIRE_EQUAL( sides.comparison.addedShapes.size(), 1u );
+    BOOST_REQUIRE_EQUAL( sides.comparison.removedShapes.size(), 1u );
+    BOOST_REQUIRE_EQUAL( sides.comparison.modifiedShapes.size(), 1u );
+    BOOST_REQUIRE_EQUAL( sides.comparison.conflictShapes.size(), 1u );
+    BOOST_CHECK( sides.comparison.referenceGeometry.Empty() );
+    BOOST_CHECK_EQUAL( sides.comparison.comparisonGeometry.circles.size(), 1u );
+
+    BOOST_CHECK( sides.reference.docKind == DOC_KIND::SCH );
+    BOOST_CHECK( sides.comparison.docKind == DOC_KIND::SCH );
+    BOOST_CHECK( sides.reference.documentBBox == scene.documentBBox );
+    BOOST_CHECK( sides.comparison.documentBBox == scene.documentBBox );
+}
+
+
+// Two segments of one net change apart, and the net is one merged box on each half
+BOOST_AUTO_TEST_CASE( SplitSceneBySideSpansEverySegmentOfANet )
+{
+    DOCUMENT_DIFF              diff;
+    std::map<KIID_PATH, BOX2I> older;
+
+    for( int x : { 0, 1000 } )
+    {
+        ITEM_CHANGE change;
+        change.id.push_back( KIID() );
+        change.typeName = wxS( "PCB_TRACK" );
+        change.refdes = wxS( "GND" );
+        change.kind = CHANGE_KIND::MODIFIED;
+        change.bbox = BOX2I( VECTOR2I( x, 0 ), VECTOR2I( 10, 10 ) );
+        older[change.id] = BOX2I( VECTOR2I( x, 500 ), VECTOR2I( 10, 10 ) );
+        diff.changes.push_back( change );
+    }
+
+    DIFF_SCENE scene = BuildScene( diff, DIFF_COLOR_THEME() );
+    BOOST_REQUIRE_EQUAL( scene.modifiedShapes.size(), 1u );
+
+    SIDE_BY_SIDE_SCENES sides = SplitSceneBySide( scene,
+                                                  [&]( const KIID_PATH& aChange ) -> std::optional<BOX2I>
+                                                  {
+                                                      return older.at( aChange );
+                                                  } );
+
+    BOOST_REQUIRE_EQUAL( sides.reference.modifiedShapes.size(), 1u );
+
+    for( const auto& [change, box] : older )
+        BOOST_CHECK( sides.reference.modifiedShapes.front().bbox.Contains( box ) );
 }
 
 
@@ -234,6 +330,64 @@ BOOST_AUTO_TEST_CASE( HighlightedBBoxUnionsMultipleMatches )
 
 
 // CollectChangeBBoxes -------------------------------------------------------
+
+BOOST_AUTO_TEST_CASE( BuildChangeColorsSidesEachKind )
+{
+    DOCUMENT_DIFF diff;
+
+    ITEM_CHANGE added;
+    added.id = KIID_PATH( wxS( "/11111111-1111-1111-1111-111111111111" ) );
+    added.kind = CHANGE_KIND::ADDED;
+
+    ITEM_CHANGE removed;
+    removed.id = KIID_PATH( wxS( "/22222222-2222-2222-2222-222222222222" ) );
+    removed.kind = CHANGE_KIND::REMOVED;
+
+    ITEM_CHANGE modified;
+    modified.id = KIID_PATH( wxS( "/33333333-3333-3333-3333-333333333333" ) );
+    modified.kind = CHANGE_KIND::MODIFIED;
+
+    diff.changes = { added, removed, modified };
+
+    const DIFF_COLOR_THEME theme;
+    const CHANGE_COLORS    colors = BuildChangeColors( diff, theme );
+
+    // Added lands on the newer side only.
+    BOOST_CHECK_EQUAL( colors.reference.count( added.id.back() ), 0 );
+    BOOST_CHECK_EQUAL( colors.comparison.at( added.id.back() ), theme.added );
+
+    BOOST_CHECK_EQUAL( colors.reference.at( removed.id.back() ), theme.removed );
+    BOOST_CHECK_EQUAL( colors.comparison.at( removed.id.back() ), theme.removed );
+
+    BOOST_CHECK_EQUAL( colors.reference.at( modified.id.back() ), theme.modified );
+    BOOST_CHECK_EQUAL( colors.comparison.at( modified.id.back() ), theme.modified );
+
+    BOOST_CHECK_EQUAL( colors.categories.size(), 3 );
+}
+
+
+BOOST_AUTO_TEST_CASE( BuildChangeColorsRecursesIntoChildren )
+{
+    DOCUMENT_DIFF diff;
+
+    ITEM_CHANGE footprint;
+    footprint.id = KIID_PATH( wxS( "/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" ) );
+    footprint.kind = CHANGE_KIND::MODIFIED;
+
+    ITEM_CHANGE pad;
+    pad.id = KIID_PATH( wxS( "/bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb" ) );
+    pad.kind = CHANGE_KIND::ADDED;
+
+    footprint.children = { pad };
+    diff.changes = { footprint };
+
+    const DIFF_COLOR_THEME theme;
+    const CHANGE_COLORS    colors = BuildChangeColors( diff, theme );
+
+    BOOST_CHECK_EQUAL( colors.comparison.at( footprint.id.back() ), theme.modified );
+    BOOST_CHECK_EQUAL( colors.comparison.at( pad.id.back() ), theme.added );
+}
+
 
 BOOST_AUTO_TEST_CASE( CollectChangeBBoxesFlatList )
 {

@@ -321,10 +321,10 @@ KOPENAPI_RESULT h_pcb_repeat_layout( KOPENAPI_CONTEXT& aCtx, const nlohmann::jso
         for( FOOTPRINT* fp : ref->m_components )
         {
             if( str( fp->GetReference() ) == anchor )
-                options.m_anchorFp = fp;
+                options.m_anchor = fp->m_Uuid;
         }
 
-        if( !options.m_anchorFp )
+        if( options.m_anchor == niluuid )
             return KOPENAPI_RESULT::Error( 400, "anchor: '" + anchor + "' is no footprint of the reference area "
                                                 + refsJson( ref->m_components ).dump() );
     }

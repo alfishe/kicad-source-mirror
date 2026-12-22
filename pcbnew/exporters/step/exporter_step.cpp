@@ -26,6 +26,7 @@
 #include <bezier_curves.h>
 #include <convert_basic_shapes_to_polygon.h>
 #include <footprint.h>
+#include <pcb_3d_body.h>
 #include <pcb_textbox.h>
 #include <pcb_table.h>
 #include <pcb_tablecell.h>
@@ -50,7 +51,7 @@
 #include <new>                        // std::bad_alloc
 #include <Message.hxx>                // OpenCascade messenger
 #include <Message_PrinterOStream.hxx> // OpenCascade output messenger
-#include <Standard_Failure.hxx>       // In open cascade
+#include <occ_failure_message.h>
 
 #include <Standard_Version.hxx>
 
@@ -99,7 +100,10 @@ protected:
         msg += wxT( "\n" );
 #endif
 
-        m_reporter->Report( msg, getSeverity( theGravity ) );
+        // A probe on this thread decides the severity once it knows whether the alternate loaded
+        REPORTER* reporter = STEP_PROBE_REPORTER::s_active ? STEP_PROBE_REPORTER::s_active : m_reporter;
+
+        reporter->Report( msg, getSeverity( theGravity ) );
     }
 
 private:
@@ -597,10 +601,10 @@ bool EXPORTER_STEP::buildFootprint3DShapes( FOOTPRINT* aFootprint, const VECTOR2
         wxString baseName =
                 fp_model.m_Filename.AfterLast( '/' ).AfterLast( '\\' ).BeforeLast( '.' );
 
-        std::vector<wxString> altFilenames;
+        std::vector<std::pair<wxString, wxString>> altFilenames;
 
         // Add embedded files to alternative filenames
-        if( fp_model.m_Filename.StartsWith( FILEEXT::KiCadUriPrefix + "://" ) )
+        if( m_params.m_SubstModels && fp_model.m_Filename.StartsWith( FILEEXT::KiCadUriPrefix + "://" ) )
         {
             for( const EMBEDDED_FILES* filesPtr : embeddedFilesStack )
             {
@@ -608,7 +612,13 @@ bool EXPORTER_STEP::buildFootprint3DShapes( FOOTPRINT* aFootprint, const VECTOR2
 
                 for( auto& [fname, file] : map )
                 {
-                    if( fname.BeforeLast( '.' ) == baseName )
+                    wxString stem = fname.BeforeLast( '.' );
+                    wxString lowerName = fname.Lower();
+
+                    if( lowerName.EndsWith( wxS( ".step.gz" ) ) || lowerName.EndsWith( wxS( ".stp.gz" ) ) )
+                        stem = stem.BeforeLast( '.' );
+
+                    if( stem == baseName )
                     {
                         wxFileName temp_file = filesPtr->GetTemporaryFileName( fname );
 
@@ -620,7 +630,8 @@ bool EXPORTER_STEP::buildFootprint3DShapes( FOOTPRINT* aFootprint, const VECTOR2
                         if( mainPath == altPath )
                             continue;
 
-                        altFilenames.emplace_back( altPath );
+                        // Match on the embedded name since cache files keep only the model extension
+                        altFilenames.emplace_back( fname.Mid( baseName.length() + 1 ), altPath );
                     }
                 }
             }
@@ -648,15 +659,16 @@ bool EXPORTER_STEP::buildFootprint3DShapes( FOOTPRINT* aFootprint, const VECTOR2
             m_reporter->Report( wxString::Format( _( "Could not add 3D model for %s.\n"
                                                      "OpenCASCADE error: %s\n" ),
                                                   aFootprint->GetReference(),
-                                                  e.GetMessageString() ),
+                                                  OccFailureMessage( e ) ),
                                 RPT_SEVERITY_WARNING );
         }
 
     }
 
-    if( aFootprint->HasExtrudedBody() && aFootprint->GetExtrudedBody()->m_show )
+    if( aFootprint->HasBody() && aFootprint->GetBody()->GetExtruded()->m_show )
     {
-        const EXTRUDED_3D_BODY* body = aFootprint->GetExtrudedBody();
+        const PCB_3D_BODY* bodyItem = aFootprint->GetBody();
+        const EXTRUDED_3D_BODY* body = bodyItem->GetExtruded();
         SHAPE_POLY_SET          outline;
 
         if( GetExtrusionOutline( aFootprint, outline ) && outline.OutlineCount() > 0 )
@@ -688,12 +700,12 @@ bool EXPORTER_STEP::buildFootprint3DShapes( FOOTPRINT* aFootprint, const VECTOR2
             {
                 m_reporter->Report( wxString::Format( _( "Could not add extruded body for %s.\n"
                                                          "OpenCASCADE error: %s\n" ),
-                                                      aFootprint->GetReference(), e.GetMessageString() ),
+                                                      aFootprint->GetReference(), OccFailureMessage( e ) ),
                                     RPT_SEVERITY_WARNING );
             }
 
             // Add metallic pin extrusions for through-hole pads
-            if( body->m_standoff > 0 )
+            if( standoff > 0 )
             {
                 try
                 {
@@ -703,7 +715,7 @@ bool EXPORTER_STEP::buildFootprint3DShapes( FOOTPRINT* aFootprint, const VECTOR2
                 {
                     m_reporter->Report( wxString::Format( _( "Could not add extruded pins for %s.\n"
                                                              "OpenCASCADE error: %s\n" ),
-                                                          aFootprint->GetReference(), e.GetMessageString() ),
+                                                          aFootprint->GetReference(), OccFailureMessage( e ) ),
                                         RPT_SEVERITY_WARNING );
                 }
             }
@@ -711,6 +723,15 @@ bool EXPORTER_STEP::buildFootprint3DShapes( FOOTPRINT* aFootprint, const VECTOR2
     }
 
     return hasdata;
+}
+
+
+bool EXPORTER_STEP::IsViaHoleOpen( const PCB_VIA& aVia, bool aFillAllVias )
+{
+    if( aFillAllVias )
+        return false;
+
+    return aVia.ResolveFillingMode() != FILLING_MODE::FILLED && aVia.ResolveCappingMode() != CAPPING_MODE::CAPPED;
 }
 
 
@@ -764,7 +785,8 @@ bool EXPORTER_STEP::buildTrack3DShape( PCB_TRACK* aTrack, const VECTOR2D& aOrigi
         }
 
         // Use the drill shape directly. holePoly is shrunk to fit the copper barrel.
-        if( m_layersToExport.Contains( F_SilkS ) || m_layersToExport.Contains( B_SilkS ) )
+        if( ( m_layersToExport.Contains( F_SilkS ) || m_layersToExport.Contains( B_SilkS ) )
+            && IsViaHoleOpen( *via, m_params.m_FillAllVias ) )
         {
             SHAPE_POLY_SET silkHole;
             holeShape->TransformToPolygon( silkHole, via->GetMaxError(), ERROR_INSIDE );
@@ -1186,6 +1208,7 @@ bool EXPORTER_STEP::buildGraphic3DShape( BOARD_ITEM* aItem, const VECTOR2D& aOri
 
     case PCB_TABLE_T:
     case PCB_DRILL_CHART_T:
+    case PCB_STACKUP_TABLE_T:
     {
         PCB_TABLE* table = static_cast<PCB_TABLE*>( aItem );
 
@@ -1370,6 +1393,8 @@ bool EXPORTER_STEP::buildBoard3DShapes()
                 // Clip to board outline
                 poly.BooleanIntersection( pcbOutlinesNoArcs );
 
+                poly.SimplifyOutlines( pcbIUScale.mmToIU( 0.00005 ) );
+
                 m_pcbModel->AddPolygonShapes( &poly, pcblayer, origin, netname );
             }
         }
@@ -1407,6 +1432,10 @@ bool EXPORTER_STEP::Export()
         };
 
         ~SCOPED_PRINTER() { Message::DefaultMessenger()->RemovePrinter( m_handle ); }
+
+        // No copying or it can lead to double or early-removal of the printer.
+        SCOPED_PRINTER( const SCOPED_PRINTER& ) = delete;
+        SCOPED_PRINTER& operator=( const SCOPED_PRINTER& ) = delete;
     };
 
     Message::DefaultMessenger()->RemovePrinters( STANDARD_TYPE( Message_PrinterOStream ) );
@@ -1507,7 +1536,7 @@ bool EXPORTER_STEP::Export()
     }
     catch( const Standard_Failure& e )
     {
-        wxString errorMsg = e.GetMessageString();
+        wxString errorMsg = OccFailureMessage( e );
         m_reporter->Report( wxString::Format( _( "\nOpenCASCADE error: %s\n" ), errorMsg ),
                             RPT_SEVERITY_ERROR );
 

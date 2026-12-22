@@ -273,7 +273,7 @@ void CONSTRAINT_EDIT_TOOL::refreshDiagnostics()
     // Called when the model changed, so the cached diagnosis is stale.  A bare re-render (hover) uses
     // renderConstraintViews() directly and keeps the cache.
     m_diagDirty = true;
-    m_hoverCandidates.reset();   // the constrained-shape set may have changed too
+    m_hoverCandidateIds.reset(); // the constrained-shape set may have changed too
     renderConstraintViews();
 }
 
@@ -328,43 +328,12 @@ const BOARD_CONSTRAINT_DIAGNOSTICS& CONSTRAINT_EDIT_TOOL::ensureDiagnosis()
 }
 
 
-const std::vector<PCB_SHAPE*>& CONSTRAINT_EDIT_TOOL::hoverCandidates()
+const std::vector<KIID>& CONSTRAINT_EDIT_TOOL::hoverCandidates()
 {
-    if( m_hoverCandidates )
-        return *m_hoverCandidates;
+    if( !m_hoverCandidateIds )
+        m_hoverCandidateIds = ConstrainedShapeIds( board() );
 
-    std::set<KIID>          ids;
-    std::vector<PCB_SHAPE*> shapes;
-
-    auto collect =
-            [&]( const CONSTRAINTS& aConstraints )
-            {
-                for( PCB_CONSTRAINT* c : aConstraints )
-                {
-                    for( const CONSTRAINT_MEMBER& m : c->GetMembers() )
-                    {
-                        if( ids.insert( m.m_item ).second )
-                        {
-                            if( PCB_SHAPE* shape =
-                                        dynamic_cast<PCB_SHAPE*>( board()->ResolveItem( m.m_item, true ) ) )
-                            {
-                                shapes.push_back( shape );
-                            }
-                        }
-                    }
-                }
-            };
-
-    if( board() )
-    {
-        collect( board()->Constraints() );
-
-        for( FOOTPRINT* footprint : board()->Footprints() )
-            collect( footprint->Constraints() );
-    }
-
-    m_hoverCandidates = std::move( shapes );
-    return *m_hoverCandidates;
+    return *m_hoverCandidateIds;
 }
 
 
@@ -402,7 +371,7 @@ int CONSTRAINT_EDIT_TOOL::onHoverMotion( const TOOL_EVENT& aEvent )
         }
     }
 
-    std::optional<KIID> hit = NearestConstrainedShape( hoverCandidates(), cursor, KiROUND( tol ) );
+    std::optional<KIID> hit = NearestConstrainedShape( board(), hoverCandidates(), cursor, KiROUND( tol ) );
 
     // Only the hover filter changed, not the model, so redraw just the overlay from the cached
     // diagnosis -- the panel (its row selection) and the info bar are left untouched.
@@ -727,19 +696,19 @@ void CONSTRAINT_EDIT_TOOL::SolveAfterMove( const std::vector<PCB_SHAPE*>& aShape
     if( !commit.Empty() )
         commit.Push( _( "Apply Geometric Constraint" ), APPEND_UNDO );
 
-    DiagnoseAfterMove( aShapes );
+    DiagnoseAfterMove( { aShapes.begin(), aShapes.end() } );
 }
 
 
-void CONSTRAINT_EDIT_TOOL::SolveAfterEdit( const std::vector<PCB_SHAPE*>& aShapes )
+void CONSTRAINT_EDIT_TOOL::SolveAfterEdit( const std::vector<BOARD_ITEM*>& aItems )
 {
-    if( aShapes.empty() || !board() || !BoardHasConstraints( board() ) )
+    if( aItems.empty() || !board() || !BoardHasConstraints( board() ) )
         return;
 
     BOARD_COMMIT            commit( this );
     std::vector<PCB_SHAPE*> modified;
 
-    ReSolveShapeClustersHoldingEdited( board(), aShapes, &modified,
+    ReSolveShapeClustersHoldingEdited( board(), aItems, &modified,
                                        [&]( BOARD_ITEM* aItem )
                                        {
                                            commit.Modify( aItem );
@@ -748,13 +717,13 @@ void CONSTRAINT_EDIT_TOOL::SolveAfterEdit( const std::vector<PCB_SHAPE*>& aShape
     if( !commit.Empty() )
         commit.Push( _( "Apply Geometric Constraint" ), APPEND_UNDO );
 
-    DiagnoseAfterMove( aShapes );
+    DiagnoseAfterMove( aItems );
 }
 
 
-void CONSTRAINT_EDIT_TOOL::DiagnoseAfterMove( const std::vector<PCB_SHAPE*>& aShapes )
+void CONSTRAINT_EDIT_TOOL::DiagnoseAfterMove( const std::vector<BOARD_ITEM*>& aItems )
 {
-    if( aShapes.empty() || !board() || !BoardHasConstraints( board() ) )
+    if( aItems.empty() || !board() || !BoardHasConstraints( board() ) )
         return;
 
     // Diagnose once and use it for both the views and the warning below, so a transform does not
@@ -765,10 +734,10 @@ void CONSTRAINT_EDIT_TOOL::DiagnoseAfterMove( const std::vector<PCB_SHAPE*>& aSh
     applyDiagnostics( diag );
 
     // If the edit left a moved shape's constraint unsatisfiable, say so even when the overlay is off.
-    bool overConstrained = std::ranges::any_of( aShapes,
-            [&]( const PCB_SHAPE* aShape )
+    bool overConstrained = std::ranges::any_of( aItems,
+            [&]( const BOARD_ITEM* aItem )
             {
-                auto it = diag.shapeStates.find( aShape->m_Uuid );
+                auto it = diag.shapeStates.find( aItem->m_Uuid );
                 return it != diag.shapeStates.end() && it->second == CONSTRAINT_STATE::OVER_CONSTRAINED;
             } );
 
@@ -1160,6 +1129,7 @@ int CONSTRAINT_EDIT_TOOL::pickShapeConstraint( PCB_CONSTRAINT_TYPE aType, const 
     picker->SetCursor( KICURSOR::BULLSEYE );
     picker->SetSnapping( true );
     picker->ClearHandlers();
+    frame()->SetStatusText( ConstraintSelectionHint( aType ) );
 
     picker->SetClickHandler(
             [&]( const VECTOR2D& aPoint ) -> bool
@@ -1228,6 +1198,7 @@ int CONSTRAINT_EDIT_TOOL::pickShapeConstraint( PCB_CONSTRAINT_TYPE aType, const 
             [&]( const int& )
             {
                 done = true;
+                frame()->SetStatusText( wxEmptyString );
             } );
 
     m_toolMgr->RunAction( ACTIONS::pickerTool, &aEvent );
@@ -1264,6 +1235,7 @@ int CONSTRAINT_EDIT_TOOL::pickLinearConstraint( PCB_CONSTRAINT_TYPE aType, const
     picker->SetCursor( KICURSOR::BULLSEYE );
     picker->SetSnapping( true );
     picker->ClearHandlers();
+    frame()->SetStatusText( ConstraintSelectionHint( aType ) );
 
     auto commitPointPair = [&]()
     {
@@ -1353,6 +1325,7 @@ int CONSTRAINT_EDIT_TOOL::pickLinearConstraint( PCB_CONSTRAINT_TYPE aType, const
             [&]( const int& )
             {
                 done = true;
+                frame()->SetStatusText( wxEmptyString );
             } );
 
     m_toolMgr->RunAction( ACTIONS::pickerTool, &aEvent );
@@ -1403,6 +1376,7 @@ int CONSTRAINT_EDIT_TOOL::AddPointConstraint( const TOOL_EVENT& aEvent )
     picker->SetCursor( KICURSOR::BULLSEYE );
     picker->SetSnapping( true );
     picker->ClearHandlers();
+    frame()->SetStatusText( ConstraintSelectionHint( type ) );
 
     picker->SetClickHandler(
             [&]( const VECTOR2D& aPoint ) -> bool
@@ -1503,6 +1477,7 @@ int CONSTRAINT_EDIT_TOOL::AddPointConstraint( const TOOL_EVENT& aEvent )
             [&]( const int& aFinalState )
             {
                 done = true;
+                frame()->SetStatusText( wxEmptyString );
             } );
 
     m_toolMgr->RunAction( ACTIONS::pickerTool, &aEvent );

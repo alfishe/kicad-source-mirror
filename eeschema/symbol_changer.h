@@ -62,8 +62,9 @@ struct SYMBOL_CHANGE_OPTIONS
     bool m_ResetCustomPower = false;
     bool m_ResetPinMapOverrides = false;
 
-    /// Autoplace fields of new library fields when positions reset (the editor's autoplace setting)
-    bool m_AutoplaceNewFields = false;
+    /// Autoplace the fields of autoplaced symbols whose field positions are not reset (the
+    /// editor's autoplace setting)
+    bool m_AutoplaceFields = false;
 };
 
 

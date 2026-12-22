@@ -32,6 +32,10 @@
 #include <api/board/board.pb.h>
 #include <api/board/board_commands.pb.h>
 #include <api/board/board_rules.pb.h>
+#include <api/board/board_types.pb.h>
+#include <api/common/commands/annotation_commands.pb.h>
+#include <api/internal/annotation.pb.h>
+#include <api/schematic/schematic_types.pb.h>
 #include <pcb_field.h>
 
 
@@ -43,16 +47,16 @@ public:
     {
     }
 
-    bool Create( wxString* aError )
+    bool Create( wxString* aError, const wxString& aRulesName = wxS( "api_kitchen_sink.kicad_dru" ) )
     {
         wxString   testDataDir = wxString::FromUTF8( KI_TEST::GetPcbnewTestDataDir() );
         wxFileName srcPcb( testDataDir, wxS( "api_kitchen_sink.kicad_pcb" ) );
         wxFileName srcPro( testDataDir, wxS( "api_kitchen_sink.kicad_pro" ) );
-        wxFileName srcDru( testDataDir, wxS( "api_kitchen_sink.kicad_dru" ) );
+        wxFileName srcDru( testDataDir + wxFileName::GetPathSeparator() + aRulesName );
 
         wxFileName dstPcb( m_tempRoot.PathStr(), srcPcb.GetFullName() );
         wxFileName dstPro( m_tempRoot.PathStr(), srcPro.GetFullName() );
-        wxFileName dstDru( m_tempRoot.PathStr(), srcDru.GetFullName() );
+        wxFileName dstDru( m_tempRoot.PathStr(), wxS( "api_kitchen_sink.kicad_dru" ) );
 
         if( !wxCopyFile( srcPcb.GetFullPath(), dstPcb.GetFullPath(), true )
             || !wxCopyFile( srcPro.GetFullPath(), dstPro.GetFullPath(), true )
@@ -179,6 +183,29 @@ BOOST_FIXTURE_TEST_CASE( OpenSingleBoard, API_SERVER_E2E_FIXTURE )
                            "GetItems failed: " + Client().LastError() );
 
     BOOST_CHECK_GT( footprintCount, 0 );
+}
+
+
+// An unset page_size must be refused because mapping it asserts, and a debug server blocks on the assert
+BOOST_FIXTURE_TEST_CASE( SetPageSettingsRequiresPageSize, API_SERVER_E2E_FIXTURE )
+{
+    BOOST_REQUIRE_MESSAGE( Start(), LastError() );
+
+    kiapi::common::types::DocumentSpecifier document;
+    wxFileName boardPath( wxString::FromUTF8( KI_TEST::GetPcbnewTestDataDir() ), wxS( "api_kitchen_sink.kicad_pcb" ) );
+
+    BOOST_REQUIRE_MESSAGE( Client().OpenDocument( boardPath.GetFullPath(), &document ),
+                           "OpenDocument failed: " + Client().LastError() );
+
+    kiapi::common::commands::SetPageSettings request;
+    request.mutable_document()->CopyFrom( document );
+    request.mutable_page_settings()->set_orientation( kiapi::common::types::PO_PORTRAIT );
+
+    kiapi::common::ApiResponse response;
+    BOOST_REQUIRE_MESSAGE( Client().SendCommand( request, &response ),
+                           "SetPageSettings failed to send: " + Client().LastError() );
+    BOOST_CHECK( response.status().status() == kiapi::common::AS_BAD_REQUEST );
+    BOOST_CHECK_EQUAL( response.status().error_message(), "SetPageSettings requires page_size" );
 }
 
 
@@ -535,6 +562,70 @@ BOOST_FIXTURE_TEST_CASE( SetCustomDesignRules_RoundTripSingleRule, API_SERVER_E2
 }
 
 
+BOOST_FIXTURE_TEST_CASE( SetCustomDesignRules_RoundTripIsLossless, API_SERVER_E2E_FIXTURE )
+{
+    BOOST_REQUIRE_MESSAGE( Start(), LastError() );
+
+    TEMP_KITCHEN_SINK_COPY fixtureCopy;
+    wxString               copyError;
+
+    BOOST_REQUIRE_MESSAGE( fixtureCopy.Create( &copyError, wxS( "issue25846/custom_rules.kicad_dru" ) ),
+                           copyError );
+
+    kiapi::common::types::DocumentSpecifier document;
+
+    BOOST_REQUIRE_MESSAGE( Client().OpenDocument( fixtureCopy.BoardPath(), &document ),
+                           "OpenDocument failed: " + Client().LastError() );
+
+    kiapi::board::commands::CustomRulesResponse getResponse;
+    wxString                                    error;
+
+    BOOST_REQUIRE_MESSAGE( SendGetCustomDesignRules( Client(), document, &getResponse, &error ),
+                           "GetCustomDesignRules failed: " + error );
+    BOOST_REQUIRE( getResponse.status() == kiapi::board::commands::CRS_VALID );
+    BOOST_REQUIRE_GT( getResponse.rules_size(), 0 );
+
+    bool sawReturnPath = false;
+
+    for( const kiapi::board::CustomRule& rule : getResponse.rules() )
+    {
+        for( const kiapi::board::CustomRuleConstraint& constraint : rule.constraints() )
+        {
+            if( constraint.type() != kiapi::board::CRCT_NET_CHAIN_RETURN_PATH )
+                continue;
+
+            sawReturnPath = true;
+            BOOST_CHECK_EQUAL( constraint.return_path().reference_layer(), "B.Cu" );
+            BOOST_CHECK_EQUAL( constraint.return_path().reference_net(), "GND" );
+        }
+    }
+
+    BOOST_CHECK( sawReturnPath );
+
+    kiapi::board::commands::SetCustomDesignRules setRequest;
+    *setRequest.mutable_board() = document;
+    setRequest.mutable_rules()->CopyFrom( getResponse.rules() );
+
+    kiapi::common::ApiResponse setApiResponse;
+
+    BOOST_REQUIRE_MESSAGE( Client().SendCommand( setRequest, &setApiResponse ),
+                           "SetCustomDesignRules failed to send: " + Client().LastError() );
+    BOOST_REQUIRE_MESSAGE( setApiResponse.status().status() == kiapi::common::AS_OK,
+                           setApiResponse.status().error_message() );
+
+    kiapi::board::commands::CustomRulesResponse setResponse;
+    BOOST_REQUIRE( setApiResponse.message().UnpackTo( &setResponse ) );
+    BOOST_REQUIRE( setResponse.status() == kiapi::board::commands::CRS_VALID );
+    BOOST_REQUIRE_EQUAL( setResponse.rules_size(), getResponse.rules_size() );
+
+    for( int ii = 0; ii < getResponse.rules_size(); ++ii )
+    {
+        BOOST_CHECK_MESSAGE( setResponse.rules( ii ).SerializeAsString() == getResponse.rules( ii ).SerializeAsString(),
+                             getResponse.rules( ii ).name() << " changed in the round trip" );
+    }
+}
+
+
 BOOST_FIXTURE_TEST_CASE( OpenProjectWithBoardAndSchematic, API_SERVER_E2E_FIXTURE )
 {
     BOOST_REQUIRE_MESSAGE( Start(), LastError() );
@@ -582,10 +673,9 @@ BOOST_FIXTURE_TEST_CASE( OpenProjectWithBoardAndSchematic, API_SERVER_E2E_FIXTUR
 
     kiapi::common::types::DocumentSpecifier otherBoardDoc;
 
-    BOOST_REQUIRE_MESSAGE(
-            !Client().OpenDocument( otherDataDir + wxS( "api_kitchen_sink.kicad_pcb" ),
-                                    kiapi::common::types::DOCTYPE_PCB, &otherBoardDoc ),
-            "OpenDocument for a different-project board should have failed" );
+    BOOST_REQUIRE_MESSAGE( !Client().OpenDocument( otherDataDir + wxS( "api_kitchen_sink.kicad_pcb" ),
+                                                   kiapi::common::types::DOCTYPE_PCB, &otherBoardDoc ),
+                           "OpenDocument for a different-project board should have failed" );
 
     BOOST_CHECK( Client().LastError().Contains( wxS( "already open" ) ) );
 }
@@ -611,7 +701,7 @@ BOOST_FIXTURE_TEST_CASE( CreateDocument, API_SERVER_E2E_FIXTURE )
 
             BOOST_CHECK( document.type() == aType );
             BOOST_CHECK( document.project().name() == projectWithExt.GetName() );
-            BOOST_CHECK( document.project().path() == projectWithExt.GetPath( true ) );
+            BOOST_CHECK( document.project().path() == projectWithExt.GetPath( wxPATH_GET_SEPARATOR | wxPATH_GET_VOLUME ) );
 
             kiapi::common::ApiResponse response;
             kiapi::common::commands::GetDocumentModifiedState state;
@@ -664,6 +754,7 @@ BOOST_FIXTURE_TEST_CASE( CreateDocumentRejectsUnsavedModifications, API_SERVER_E
 
             SetPageSettings modify;
             modify.mutable_document()->CopyFrom( existingDoc );
+            modify.mutable_page_settings()->set_page_size( kiapi::common::types::PS_A4 );
             modify.mutable_page_settings()->set_orientation( kiapi::common::types::PO_PORTRAIT );
             kiapi::common::ApiResponse response;
             BOOST_CHECK( Client().SendCommand( modify, &response ) );
@@ -712,83 +803,83 @@ BOOST_FIXTURE_TEST_CASE( SaveDocumentAs, API_SERVER_E2E_FIXTURE )
     BOOST_REQUIRE_MESSAGE( Start(), LastError() );
 
     auto test =
-        [&]( kiapi::common::types::DocumentType aType, const wxString& aSourcePath,
-             const wxString& aSourceName, const wxString& aDocumentExt )
-        {
-            KI_TEST::SCOPED_TEMP_DIR tempDir( "kicad_api_e2e_saveas" );
+            [&]( kiapi::common::types::DocumentType aType, const wxString& aSourcePath,
+                 const wxString& aSourceName, const wxString& aDocumentExt )
+            {
+                KI_TEST::SCOPED_TEMP_DIR tempDir( "kicad_api_e2e_saveas" );
 
-            wxString sourceCopy = tempDir.ChildPathStr( aSourceName );
-            BOOST_REQUIRE( wxCopyFile( aSourcePath, sourceCopy, true ) );
+                wxString sourceCopy = tempDir.ChildPathStr( aSourceName );
+                BOOST_REQUIRE( wxCopyFile( aSourcePath, sourceCopy, true ) );
 
-            kiapi::common::types::DocumentSpecifier document;
+                kiapi::common::types::DocumentSpecifier document;
 
-            BOOST_REQUIRE_MESSAGE( Client().OpenDocument( sourceCopy, aType, &document ),
-                                   "OpenDocument failed: " + Client().LastError() );
+                BOOST_REQUIRE_MESSAGE( Client().OpenDocument( sourceCopy, aType, &document ),
+                                       "OpenDocument failed: " + Client().LastError() );
 
-            wxFileName newDocFile( tempDir.ChildPathStr( "renamed" + aDocumentExt ) );
-            wxFileName newProjectFile( tempDir.ChildPathStr( "renamed.kicad_pro" ) );
+                wxFileName newDocFile( tempDir.ChildPathStr( "renamed" + aDocumentExt ) );
+                wxFileName newProjectFile( tempDir.ChildPathStr( "renamed.kicad_pro" ) );
 
-            kiapi::common::commands::SaveDocumentAs saveAs;
-            saveAs.mutable_document()->CopyFrom( document );
-            saveAs.set_path( tempDir.ChildPathStr( "renamed" ).ToStdString() );
+                kiapi::common::commands::SaveDocumentAs saveAs;
+                saveAs.mutable_document()->CopyFrom( document );
+                saveAs.set_path( tempDir.ChildPathStr( "renamed" ).ToStdString() );
 
-            kiapi::common::ApiResponse response;
-            BOOST_REQUIRE_MESSAGE( Client().SendCommand( saveAs, &response ),
-                                   "SaveDocumentAs failed to send: " + Client().LastError() );
-            BOOST_REQUIRE( response.status().status() == kiapi::common::AS_OK );
+                kiapi::common::ApiResponse response;
+                BOOST_REQUIRE_MESSAGE( Client().SendCommand( saveAs, &response ),
+                                       "SaveDocumentAs failed to send: " + Client().LastError() );
+                BOOST_REQUIRE( response.status().status() == kiapi::common::AS_OK );
 
-            BOOST_CHECK( newDocFile.FileExists() );
-            BOOST_CHECK( newProjectFile.FileExists() );
+                BOOST_CHECK( newDocFile.FileExists() );
+                BOOST_CHECK( newProjectFile.FileExists() );
 
-            kiapi::common::commands::GetOpenDocuments openDocs;
-            openDocs.set_type( aType );
-            BOOST_REQUIRE( Client().SendCommand( openDocs, &response ) );
+                kiapi::common::commands::GetOpenDocuments openDocs;
+                openDocs.set_type( aType );
+                BOOST_REQUIRE( Client().SendCommand( openDocs, &response ) );
 
-            kiapi::common::commands::GetOpenDocumentsResponse docsResponse;
-            BOOST_REQUIRE( response.message().UnpackTo( &docsResponse ) );
-            BOOST_REQUIRE_EQUAL( docsResponse.documents_size(), 1 );
+                kiapi::common::commands::GetOpenDocumentsResponse docsResponse;
+                BOOST_REQUIRE( response.message().UnpackTo( &docsResponse ) );
+                BOOST_REQUIRE_EQUAL( docsResponse.documents_size(), 1 );
 
-            kiapi::common::types::DocumentSpecifier renamedDoc = docsResponse.documents( 0 );
+                kiapi::common::types::DocumentSpecifier renamedDoc = docsResponse.documents( 0 );
 
-            // TODO(JE) clean up
-            // pcb reports the project directory without a trailing separator, schematic via
-            // PackProject which uses GetProjectPath() including the separator
-            wxString expectedProjectPath = ( aType == kiapi::common::types::DOCTYPE_PCB )
+                // TODO(JE) clean up
+                // pcb reports the project directory without a trailing separator, schematic via
+                // PackProject which uses GetProjectPath() including the separator
+                wxString expectedProjectPath = ( aType == kiapi::common::types::DOCTYPE_PCB )
                                                    ? newProjectFile.GetPath()
-                                                   : newProjectFile.GetPath( true );
+                                                   : newProjectFile.GetPath( wxPATH_GET_SEPARATOR | wxPATH_GET_VOLUME );
 
-            BOOST_CHECK_EQUAL( renamedDoc.project().path(), expectedProjectPath.ToStdString() );
-            BOOST_CHECK_EQUAL( renamedDoc.project().name(), newProjectFile.GetName().ToStdString() );
+                BOOST_CHECK_EQUAL( renamedDoc.project().path(), expectedProjectPath.ToStdString() );
+                BOOST_CHECK_EQUAL( renamedDoc.project().name(), newProjectFile.GetName().ToStdString() );
 
-            if( aType == kiapi::common::types::DOCTYPE_PCB )
-                BOOST_CHECK_EQUAL( renamedDoc.board_filename(), newDocFile.GetFullName().ToStdString() );
+                if( aType == kiapi::common::types::DOCTYPE_PCB )
+                    BOOST_CHECK_EQUAL( renamedDoc.board_filename(), newDocFile.GetFullName().ToStdString() );
 
-            // The old specifier must now be rejected: the document identity has changed
-            kiapi::common::commands::GetDocumentModifiedState stateQuery;
-            stateQuery.mutable_document()->CopyFrom( document );
-            BOOST_CHECK( Client().SendCommand( stateQuery, &response ) );
-            BOOST_CHECK( response.status().status() != kiapi::common::AS_OK );
+                // The old specifier must now be rejected: the document identity has changed
+                kiapi::common::commands::GetDocumentModifiedState stateQuery;
+                stateQuery.mutable_document()->CopyFrom( document );
+                BOOST_CHECK( Client().SendCommand( stateQuery, &response ) );
+                BOOST_CHECK( response.status().status() != kiapi::common::AS_OK );
 
-            // The new specifier works, and saving to the new location succeeds
-            stateQuery.mutable_document()->CopyFrom( renamedDoc );
-            BOOST_CHECK( Client().SendCommand( stateQuery, &response ) );
-            BOOST_REQUIRE( response.status().status() == kiapi::common::AS_OK );
+                // The new specifier works, and saving to the new location succeeds
+                stateQuery.mutable_document()->CopyFrom( renamedDoc );
+                BOOST_CHECK( Client().SendCommand( stateQuery, &response ) );
+                BOOST_REQUIRE( response.status().status() == kiapi::common::AS_OK );
 
-            kiapi::common::commands::GetDocumentModifiedStateResponse state;
-            BOOST_REQUIRE( response.message().UnpackTo( &state ) );
-            BOOST_CHECK( state.state() == kiapi::common::commands::DocumentModifiedState::DMS_UNMODIFIED );
+                kiapi::common::commands::GetDocumentModifiedStateResponse state;
+                BOOST_REQUIRE( response.message().UnpackTo( &state ) );
+                BOOST_CHECK( state.state() == kiapi::common::commands::DocumentModifiedState::DMS_UNMODIFIED );
 
-            kiapi::common::commands::SaveDocument save;
-            save.mutable_document()->CopyFrom( renamedDoc );
-            BOOST_CHECK( Client().SendCommand( save, &response ) );
-            BOOST_CHECK( response.status().status() == kiapi::common::AS_OK );
+                kiapi::common::commands::SaveDocument save;
+                save.mutable_document()->CopyFrom( renamedDoc );
+                BOOST_CHECK( Client().SendCommand( save, &response ) );
+                BOOST_CHECK( response.status().status() == kiapi::common::AS_OK );
 
-            // Closing with the new specifier must succeed; the server's bookkeeping follows the rename
-            kiapi::common::ApiStatusCode closeStatus = kiapi::common::AS_UNKNOWN;
-            BOOST_REQUIRE_MESSAGE( Client().CloseDocument( &renamedDoc, &closeStatus ),
-                                   "CloseDocument after SaveAs failed: " + Client().LastError() );
-            BOOST_CHECK_EQUAL( closeStatus, kiapi::common::AS_OK );
-        };
+                // Closing with the new specifier must succeed; the server's bookkeeping follows the rename
+                kiapi::common::ApiStatusCode closeStatus = kiapi::common::AS_UNKNOWN;
+                BOOST_REQUIRE_MESSAGE( Client().CloseDocument( &renamedDoc, &closeStatus ),
+                                       "CloseDocument after SaveAs failed: " + Client().LastError() );
+                BOOST_CHECK_EQUAL( closeStatus, kiapi::common::AS_OK );
+            };
 
     struct SaveAsCase
     {
@@ -893,6 +984,179 @@ BOOST_FIXTURE_TEST_CASE( SaveDocumentAsSwitchesProject, API_SERVER_E2E_FIXTURE )
     BOOST_CHECK( Client().LastError().Contains( wxS( "already open" ) ) );
 
     Client().CloseAllDocuments();
+}
+
+
+BOOST_FIXTURE_TEST_CASE( AnnotationRoundTrip, API_SERVER_E2E_FIXTURE )
+{
+    BOOST_REQUIRE_MESSAGE( Start(), LastError() );
+
+    KI_TEST::SCOPED_TEMP_DIR tempDir( "kicad_api_annotation" );
+
+    const wxString sourceDir = wxString::FromUTF8( KI_TEST::GetTestDataRootDir() ) + wxS( "cli/basic_test/" );
+
+    const wxString fixtureFiles[] = { wxS( "basic_test.kicad_pro" ),
+                                      wxS( "basic_test.kicad_sch" ),
+                                      wxS( "basic_test.kicad_pcb" ) };
+
+    for( const wxString& name : fixtureFiles )
+    {
+        wxFileName destination( tempDir.PathStr(), name );
+        BOOST_REQUIRE( wxCopyFile( sourceDir + name, destination.GetFullPath(), true ) );
+    }
+
+    wxFileName schFile( tempDir.PathStr(), wxS( "basic_test.kicad_sch" ) );
+    wxFileName pcbFile( tempDir.PathStr(), wxS( "basic_test.kicad_pcb" ) );
+
+    kiapi::common::types::DocumentSpecifier schematic;
+    kiapi::common::types::DocumentSpecifier board;
+
+    BOOST_REQUIRE_MESSAGE(
+            Client().OpenDocument( schFile.GetFullPath(), kiapi::common::types::DOCTYPE_SCHEMATIC, &schematic ),
+            "OpenDocument(schematic) failed: " + Client().LastError() );
+    BOOST_REQUIRE_MESSAGE( Client().OpenDocument( pcbFile.GetFullPath(), kiapi::common::types::DOCTYPE_PCB, &board ),
+                           "OpenDocument(board) failed: " + Client().LastError() );
+
+    kiapi::common::ApiResponse response;
+
+    kiapi::common::commands::UpdateBoardFromSchematic forward;
+    *forward.mutable_board() = board;
+    *forward.mutable_schematic() = schematic;
+    forward.mutable_settings()->set_match_mode( kiapi::common::commands::AMM_UUID );
+
+    forward.mutable_settings()->set_dry_run( true );
+    BOOST_REQUIRE_MESSAGE( Client().SendCommand( forward, &response ),
+                           "forward dry run failed to send: " + Client().LastError() );
+    BOOST_REQUIRE_EQUAL( response.status().status(), kiapi::common::AS_OK );
+
+    kiapi::common::commands::ForwardAnnotationResponse forwardResponse;
+    BOOST_REQUIRE( response.message().UnpackTo( &forwardResponse ) );
+    BOOST_CHECK( !forwardResponse.report().empty() );
+
+    forward.mutable_settings()->set_dry_run( false );
+    BOOST_REQUIRE_MESSAGE( Client().SendCommand( forward, &response ),
+                           "forward failed to send: " + Client().LastError() );
+    BOOST_REQUIRE_EQUAL( response.status().status(), kiapi::common::AS_OK );
+
+    kiapi::common::commands::GetItems getFootprints;
+    *getFootprints.mutable_header()->mutable_document() = board;
+    getFootprints.add_types( kiapi::common::types::KOT_PCB_FOOTPRINT );
+    BOOST_REQUIRE( Client().SendCommand( getFootprints, &response ) );
+    BOOST_REQUIRE_EQUAL( response.status().status(), kiapi::common::AS_OK );
+
+    kiapi::common::commands::GetItemsResponse footprintItems;
+    BOOST_REQUIRE( response.message().UnpackTo( &footprintItems ) );
+    BOOST_REQUIRE_GT( footprintItems.items_size(), 0 );
+
+    kiapi::board::types::FootprintInstance footprint;
+    BOOST_REQUIRE( footprintItems.items( 0 ).UnpackTo( &footprint ) );
+
+    const std::string footprintRef = footprint.reference_field().text().text().text();
+    BOOST_REQUIRE( !footprintRef.empty() );
+
+    footprint.mutable_value_field()->mutable_text()->mutable_text()->set_text( "CHANGED" );
+
+    kiapi::common::commands::UpdateItems updateFootprint;
+    *updateFootprint.mutable_header()->mutable_document() = board;
+    BOOST_REQUIRE( updateFootprint.add_items()->PackFrom( footprint ) );
+    BOOST_REQUIRE( Client().SendCommand( updateFootprint, &response ) );
+    BOOST_REQUIRE_EQUAL( response.status().status(), kiapi::common::AS_OK );
+
+    kiapi::common::commands::UpdateItemsResponse updateResponse;
+    BOOST_REQUIRE( response.message().UnpackTo( &updateResponse ) );
+    BOOST_REQUIRE_EQUAL( updateResponse.updated_items_size(), 1 );
+    BOOST_CHECK_EQUAL( updateResponse.updated_items( 0 ).status().code(), kiapi::common::commands::ISC_OK );
+
+    auto footprintValue = [&]() -> std::string
+    {
+        kiapi::common::commands::GetItems request;
+        *request.mutable_header()->mutable_document() = board;
+        request.add_types( kiapi::common::types::KOT_PCB_FOOTPRINT );
+
+        kiapi::common::ApiResponse reply;
+        BOOST_REQUIRE( Client().SendCommand( request, &reply ) );
+
+        kiapi::common::commands::GetItemsResponse items;
+        BOOST_REQUIRE( reply.message().UnpackTo( &items ) );
+
+        for( const google::protobuf::Any& any : items.items() )
+        {
+            kiapi::board::types::FootprintInstance candidate;
+
+            if( any.UnpackTo( &candidate ) && candidate.reference_field().text().text().text() == footprintRef )
+            {
+                return candidate.value_field().text().text().text();
+            }
+        }
+
+        return {};
+    };
+
+    auto schematicValue = [&]() -> std::string
+    {
+        kiapi::common::commands::GetItems request;
+        *request.mutable_header()->mutable_document() = schematic;
+        request.add_types( kiapi::common::types::KOT_SCH_SYMBOL );
+
+        kiapi::common::ApiResponse reply;
+        BOOST_REQUIRE( Client().SendCommand( request, &reply ) );
+
+        kiapi::common::commands::GetItemsResponse items;
+        BOOST_REQUIRE( reply.message().UnpackTo( &items ) );
+
+        for( const google::protobuf::Any& any : items.items() )
+        {
+            kiapi::schematic::types::SchematicSymbolInstance candidate;
+
+            if( any.UnpackTo( &candidate ) && candidate.reference_field().text().text() == footprintRef )
+            {
+                return candidate.value_field().text().text();
+            }
+        }
+
+        return {};
+    };
+
+    BOOST_CHECK_NE( schematicValue(), "CHANGED" );
+
+    kiapi::common::commands::UpdateSchematicFromBoard back;
+    *back.mutable_schematic() = schematic;
+    *back.mutable_board() = board;
+    back.mutable_settings()->set_reference_mode( kiapi::common::commands::BARM_UPDATE_REFERENCES );
+    back.mutable_settings()->set_update_values( true );
+
+    back.mutable_settings()->set_dry_run( true );
+    BOOST_REQUIRE_MESSAGE( Client().SendCommand( back, &response ),
+                           "back dry run failed to send: " + Client().LastError() );
+    BOOST_REQUIRE_EQUAL( response.status().status(), kiapi::common::AS_OK );
+
+    kiapi::common::commands::BackAnnotationResponse backResponse;
+    BOOST_REQUIRE( response.message().UnpackTo( &backResponse ) );
+    BOOST_CHECK_GT( backResponse.change_count(), 0 );
+    BOOST_CHECK_NE( schematicValue(), "CHANGED" );
+
+    back.mutable_settings()->set_dry_run( false );
+    BOOST_REQUIRE_MESSAGE( Client().SendCommand( back, &response ), "back failed to send: " + Client().LastError() );
+    BOOST_REQUIRE_EQUAL( response.status().status(), kiapi::common::AS_OK );
+    BOOST_CHECK_EQUAL( schematicValue(), "CHANGED" );
+
+    BOOST_REQUIRE( Client().SaveDocument( board ) );
+    BOOST_REQUIRE( Client().SaveDocument( schematic ) );
+    BOOST_REQUIRE( Client().CloseAllDocuments() );
+
+    BOOST_REQUIRE_MESSAGE(
+            Client().OpenDocument( schFile.GetFullPath(), kiapi::common::types::DOCTYPE_SCHEMATIC, &schematic ),
+            "reopen schematic failed: " + Client().LastError() );
+    BOOST_REQUIRE_MESSAGE( Client().OpenDocument( pcbFile.GetFullPath(), kiapi::common::types::DOCTYPE_PCB, &board ),
+                           "reopen board failed: " + Client().LastError() );
+
+    BOOST_CHECK_EQUAL( schematicValue(), "CHANGED" );
+    BOOST_CHECK_EQUAL( footprintValue(), "CHANGED" );
+
+    kiapi::internal::GenerateNetlistRequest internalRequest;
+    *internalRequest.mutable_document() = board;
+    BOOST_REQUIRE( Client().SendCommand( internalRequest, &response ) );
+    BOOST_CHECK_EQUAL( response.status().status(), kiapi::common::AS_UNHANDLED );
 }
 
 BOOST_AUTO_TEST_SUITE_END()

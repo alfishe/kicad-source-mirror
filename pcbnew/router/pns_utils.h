@@ -19,8 +19,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#ifndef __PNS_UTILS_H
-#define __PNS_UTILS_H
+#pragma once
 
 #include <math/vector2d.h>
 #include <math/box2.h>
@@ -49,6 +48,8 @@ const SHAPE_LINE_CHAIN OctagonalHull( const VECTOR2I& aP0, const VECTOR2I& aSize
 const SHAPE_LINE_CHAIN SegmentHull( const SHAPE_SEGMENT& aSeg, int aClearance,
                                     int aWalkaroundThickness );
 
+bool SegmentHullUsesNormalBranch( const SHAPE_SEGMENT& aSeg, int aClearance );
+
 /**
  * Function ConvexHull()
  *
@@ -65,10 +66,9 @@ OPT_BOX2I ChangedArea( const ITEM* aItemA, const ITEM* aItemB );
 OPT_BOX2I ChangedArea( const LINE& aLineA, const LINE& aLineB );
 
 void HullIntersection( const SHAPE_LINE_CHAIN& hull, const SHAPE_LINE_CHAIN& line,
-                       SHAPE_LINE_CHAIN::INTERSECTIONS& ips );
+                       std::vector<SHAPE_LINE_CHAIN::INTERSECTION>& ips );
 
-const SHAPE_LINE_CHAIN BuildHullForPrimitiveShape( const SHAPE* aShape, int aClearance,
-                                                          int aWalkaroundThickness );
+const SHAPE_LINE_CHAIN BuildHullForPrimitiveShape( const SHAPE* aShape, int aClearance, int aWalkaroundThickness );
 
 void NodeStats( DEBUG_DECORATOR* aDbg, wxString aLabel, NODE *aNode );
 
@@ -88,8 +88,6 @@ const wxString Format( const MINOPTMAX<int> x );
 
 const SEG LongestCoveringSegment( const SEG& a, const SEG& b );
 
+bool commonParallelProjection( SEG p, SEG n, SEG &pClip, SEG& nClip );
 
 }
-
-
-#endif    // __PNS_UTILS_H

@@ -114,9 +114,9 @@ bool EXCELLON_WRITER::CreateDrillandMapFilesSet( const wxString& aPlotDirectory,
                     {
                         msg.Printf( _( "Failed to create file '%s'." ), fullFilename );
                         aReporter->Report( msg, RPT_SEVERITY_ERROR );
-                        success = false;
                     }
 
+                    success = false;
                     break;
                 }
                 else
@@ -152,18 +152,14 @@ bool EXCELLON_WRITER::CreateDrillandMapFilesSet( const wxString& aPlotDirectory,
                 catch( ... )     // Capture fmt::print exception on write issues
                 {
                     fclose( file );
-                    msg.Printf( _( "Failed to write file '%s'." ), fullFilename );
-                    aReporter->Report( msg, RPT_SEVERITY_ERROR );
-                    success = false;
-                }
 
-                if( wroteDrillFile && span.m_IsBackdrill && getHolesCount() > 0 )
-                {
-                    if( !writeBackdrillLayerPairFile( aPlotDirectory, aReporter, span ) )
+                    if( aReporter )
                     {
-                        success = false;
-                        break;
+                        msg.Printf( _( "Failed to write file '%s'." ), fullFilename );
+                        aReporter->Report( msg, RPT_SEVERITY_ERROR );
                     }
+
+                    success = false;
                 }
 
                 if( wroteDrillFile )
@@ -187,50 +183,52 @@ void EXCELLON_WRITER::writeHoleAttribute( HOLE_ATTRIBUTE aAttribute )
     // Hole attributes are comments (lines starting by ';') in the drill files
     // For tools (file header), they are similar to X2 apertures attributes.
     // for attributes added in coordinate list, they are just comments.
-    if( !m_minimalHeader )
+    if( m_minimalHeader )
+        return;
+
+    using APERTURE = GBR_APERTURE_METADATA;
+    APERTURE::GBR_APERTURE_ATTRIB function = APERTURE::GBR_APERTURE_ATTRIB_NONE;
+
+    switch( aAttribute )
     {
-        switch( aAttribute )
-        {
-        case HOLE_ATTRIBUTE::HOLE_VIA_THROUGH:
-            fmt::print( m_file, "{}", "; #@! TA.AperFunction,Plated,PTH,ViaDrill\n" );
-            break;
+    case HOLE_ATTRIBUTE::HOLE_VIA_THROUGH:
+    case HOLE_ATTRIBUTE::HOLE_VIA_BURIED:
+        function = APERTURE::GBR_APERTURE_ATTRIB_VIADRILL;
+        break;
 
-        case HOLE_ATTRIBUTE::HOLE_VIA_BURIED:
-            fmt::print( m_file, "{}", "; #@! TA.AperFunction,Plated,Buried,ViaDrill\n" );
-            break;
+    case HOLE_ATTRIBUTE::HOLE_VIA_BACKDRILL:
+    case HOLE_ATTRIBUTE::HOLE_PAD_BACKDRILL:
+        function = APERTURE::GBR_APERTURE_ATTRIB_BACKDRILL;
+        break;
 
-        case HOLE_ATTRIBUTE::HOLE_VIA_BACKDRILL:
-        case HOLE_ATTRIBUTE::HOLE_PAD_BACKDRILL:
-            fmt::print( m_file, "{}", "; #@! TA.AperFunction,NonPlated,BackDrill\n" );
-            break;
+    case HOLE_ATTRIBUTE::HOLE_PAD:
+        function = APERTURE::GBR_APERTURE_ATTRIB_CMP_DRILL;
+        break;
 
-        case HOLE_ATTRIBUTE::HOLE_PAD:
-        //case HOLE_ATTRIBUTE::HOLE_PAD_CASTELLATED:
-            fmt::print( m_file, "{}", "; #@! TA.AperFunction,Plated,PTH,ComponentDrill\n" );
-            break;
+    case HOLE_ATTRIBUTE::HOLE_MECHANICAL:
+        function = APERTURE::GBR_APERTURE_ATTRIB_MECHANICAL_DRILL;
+        break;
 
-        case HOLE_ATTRIBUTE::HOLE_PAD_CASTELLATED:
-            fmt::print( m_file, "{}", "; #@! TA.AperFunction,Plated,PTH,CastelletedDrill\n" );
-            break;
+    case HOLE_ATTRIBUTE::HOLE_PAD_CASTELLATED:
+        function = APERTURE::GBR_APERTURE_ATTRIB_CASTELLATEDDRILL;
+        break;
 
-        case HOLE_ATTRIBUTE::HOLE_PAD_PRESSFIT:
-            fmt::print( m_file, "{}", "; #@! TA.AperFunction,Plated,PTH,ComponentDrill,PressFit\n" );
-            break;
+    case HOLE_ATTRIBUTE::HOLE_PAD_PRESSFIT:
+        function = APERTURE::GBR_APERTURE_ATTRIB_PRESSFITDRILL;
+        break;
 
-        case HOLE_ATTRIBUTE::HOLE_MECHANICAL:
-            fmt::print( m_file, "{}", "; #@! TA.AperFunction,NonPlated,NPTH,ComponentDrill\n" );
-            break;
-
-        case HOLE_ATTRIBUTE::HOLE_UNKNOWN:
-            fmt::print( m_file, "{}", "; #@! TD\n" );
-            break;
-        }
+    case HOLE_ATTRIBUTE::HOLE_UNKNOWN:
+        fmt::print( m_file, "{}", "; #@! TD\n" );
+        return;
     }
+
+    // Plating is carried by TF.FileFunction, so the tool attribute is the bare function
+    fmt::print( m_file, "; #@! {}\n", APERTURE::GetAttributeName( function ) );
 }
 
 
 int EXCELLON_WRITER::createDrillFile( FILE* aFile, const DRILL_SPAN& aSpan,
-                                      TYPE_FILE aHolesType, bool aTagBackdrillHit )
+                                      TYPE_FILE aHolesType )
 {
     // if units are mm, the resolution is 0.001 mm (3 digits in mantissa)
     // if units are inches, the resolution is 0.1 mil (4 digits in mantissa)
@@ -326,7 +324,7 @@ int EXCELLON_WRITER::createDrillFile( FILE* aFile, const DRILL_SPAN& aSpan,
 
         xt = x0 * m_conversionUnits;
         yt = y0 * m_conversionUnits;
-        writeHoleComments( hole_descr, aTagBackdrillHit );
+        writeHoleComments( hole_descr );
         writeCoordinates( line, sizeof( line ), xt, yt );
 
         fmt::print( m_file, "{}", line );
@@ -385,7 +383,7 @@ int EXCELLON_WRITER::createDrillFile( FILE* aFile, const DRILL_SPAN& aSpan,
 
         xt = x0 * m_conversionUnits;
         yt = y0 * m_conversionUnits;
-        writeHoleComments( hole_descr, aTagBackdrillHit );
+        writeHoleComments( hole_descr );
 
         if( m_useRouteModeForOval )
             fmt::print( m_file, "{}", "G00" );    // Select the routing mode
@@ -651,77 +649,8 @@ void EXCELLON_WRITER::writeEXCELLONEndOfFile()
 }
 
 
-wxFileName EXCELLON_WRITER::getBackdrillLayerPairFileName( const DRILL_SPAN& aSpan ) const
+void EXCELLON_WRITER::writeHoleComments( const DRILL_OPERATION& aHole )
 {
-    wxFileName fn = m_pcb->GetFileName();
-    wxString   extend;
-
-    extend << wxT( "-" )
-           << wxString::FromUTF8( layerPairName( aSpan.Pair() ).c_str() )
-           << wxT( "-backdrill" );
-
-    fn.SetName( fn.GetName() + extend );
-    fn.SetExt( m_drillFileExtension );
-
-    return fn;
-}
-
-
-bool EXCELLON_WRITER::writeBackdrillLayerPairFile( const wxString& aPlotDirectory,
-                                                   REPORTER* aReporter, const DRILL_SPAN& aSpan )
-{
-    wxFileName fn = getBackdrillLayerPairFileName( aSpan );
-    fn.SetPath( aPlotDirectory );
-
-    wxString fullFilename = fn.GetFullPath();
-    FILE*    file = wxFopen( fullFilename, wxT( "w" ) );
-
-    if( file == nullptr )
-    {
-        if( aReporter )
-        {
-            wxString msg;
-            msg.Printf( _( "Failed to create file '%s'." ), fullFilename );
-            aReporter->Report( msg, RPT_SEVERITY_ERROR );
-        }
-
-        return false;
-    }
-    else if( aReporter )
-    {
-        wxString msg;
-        msg.Printf( _( "Created file '%s'" ), fullFilename );
-        aReporter->Report( msg, RPT_SEVERITY_ACTION );
-    }
-
-    try
-    {
-        createDrillFile( file, aSpan, TYPE_FILE::NPTH_FILE, true );
-    }
-    catch( ... )
-    {
-        fclose( file );
-
-        if( aReporter )
-        {
-            wxString msg;
-            msg.Printf( _( "Failed to write file '%s'." ), fullFilename );
-            aReporter->Report( msg, RPT_SEVERITY_ERROR );
-        }
-
-        return false;
-    }
-
-    AddCreatedFile( fullFilename );
-
-    return true;
-}
-
-void EXCELLON_WRITER::writeHoleComments( const DRILL_OPERATION& aHole, bool aTagBackdrillHit )
-{
-    if( aTagBackdrillHit && aHole.IsBackdrill() )
-        fmt::print( m_file, "{}", "; backdrill\n" );
-
     writePostMachiningComment( aHole.m_FrontPostMachining.m_Mode, aHole.m_FrontPostMachining.m_Size,
                                aHole.m_FrontPostMachining.m_Depth, aHole.m_FrontPostMachining.m_Angle,
                                wxT( "front" ) );
