@@ -17437,8 +17437,18 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 std::vector<size_t> secondTaken;
                 std::vector<nlohmann::json> secondAttempts;
 
+                // each route taken out goes back under its own budget, not under what the connection's tries left;
+                // the connection's next pick goes on with what it had left here
+                const auto connectionDeadline = tryDeadline;
+                const auto connectionWall = wallDeadline;
+                const auto pausedAt = clockNow();
+                const auto pausedWallAt = std::chrono::steady_clock::now();
+
                 for( size_t v : victims )
                 {
+                    if( ok && ripBudgetS > 0 )
+                        setDeadline( ripBudgetS );
+
                     if( ok && overTime() )
                         ok = false, failedAt = KopenapiJobCancelled() || plateauPassCut ? "stopped" : "time_budget";
 
@@ -17493,7 +17503,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                             secondRip.Push( _( "Rip up (API)" ) );
                             allTaken.insert( allTaken.end(), second->begin(), second->end() );
 
-                            ok = tryRoute( victim, again, againTries, false, true );
+                            ok = tryRoute( victim, again, againTries, false, true ) && gateNow( v, again );
 
                             for( size_t other : *second )
                             {
@@ -17506,7 +17516,11 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                                 nlohmann::json movedAttempt;
                                 int            movedTries = 0;
 
-                                ok = moved.from && moved.to && tryRoute( moved, movedAttempt, movedTries, false, true );
+                                if( ripBudgetS > 0 )
+                                    setDeadline( ripBudgetS );
+
+                                ok = moved.from && moved.to && tryRoute( moved, movedAttempt, movedTries, false, true )
+                                     && gateNow( other, movedAttempt );
                                 secondTaken.push_back( other );
                                 secondAttempts.push_back( std::move( movedAttempt ) );
                             }
@@ -17555,7 +17569,10 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     nlohmann::json attemptAgain;
                     int            triesAgain = 0;
 
-                    ok = tryRoute( again, attemptAgain, triesAgain, false, true );
+                    if( ripBudgetS > 0 )
+                        setDeadline( ripBudgetS );
+
+                    ok = tryRoute( again, attemptAgain, triesAgain, false, true ) && gateNow( k, attemptAgain );
                     cut.push_back( k );
 
                     if( !ok )
@@ -17656,6 +17673,14 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                     break;
                 }
+
+                if( connectionDeadline )
+                    tryDeadline = *connectionDeadline + ( clockNow() - pausedAt );
+
+                if( connectionWall )
+                    wallDeadline = *connectionWall + ( std::chrono::steady_clock::now() - pausedWallAt );
+
+                wallCapped = false;
 
                 // put everything back: the copper of those nets out, the copies in
                 BOARD_COMMIT undo( context->GetToolManager() );
@@ -28325,7 +28350,7 @@ KOPENAPI_REGISTER( "pcb_route",
                         "order":{"type":"string","enum":["short_first","power_first","dense_first"],"default":"short_first","description":"dense_first: connections at fine-pitch pads first (no track of the net as wide as the rules ask passes between the pad and its neighbour at the rules' clearance, or two of its vias do not fit side by side at the pitch)"},
                         "zones":{"type":"string","enum":["refill","keep"],"default":"refill","description":"refill: pour fills out while routing (they would block every crossing), refilled after; keep: routes must clear the fills"},
                         "clean_up":{"type":"boolean","default":true,"description":"after routing, each connection with vias or a detour (over 1.3 x the straight line) is routed again alone on a layer both ends are on, without moving anything; kept with fewer vias, or as many and 5 % shorter (a plan over the free space of those layers first: none, or no shorter, skips it); a detour over 1.6 x follows a plan through vias instead when that is a quarter shorter, a via counted as via_cost_mm (kept when a fifth shorter); clean_up: tried / skipped / kept / vias_removed / via_ways / vias_added / shortened_mm; rows cleaned"},
-                        "rip_up_budget_s":{"type":"number","default":30,"minimum":0,"description":"seconds the retry / rip-up pass gives one connection (its tries and the routes it took out going back), a gap between two pieces of a net as any other; spent: the rip-up fails and what it took out goes back; 0 no limit"},
+                        "rip_up_budget_s":{"type":"number","default":30,"minimum":0,"description":"seconds the retry / rip-up pass gives one connection's tries, and as much each route it took out to go back by, a gap between two pieces of a net as any other; one spent: the rip-up fails and what it took out goes back as it was; 0 no limit"},
                         "attempts":{"type":"boolean","default":false,"description":"pns: each row lists its tries (at most 40): kind, pass, layer, from, points (vias / corners), routed, ms; a failed one its reason, stopped_at_mm, toward_mm, via_room (stopped before a via: whether that via alone fits there), walls_in, the nearest blocker"},"stop_on_plateau_s":{"type":"number","default":0,"description":"pns: stop the call when no connection more was routed for this long (seconds; 0 never), as job_cancel does; while connections still wait for their first-pass try (first_pass_budget_s bounding it) or, failed there, for their turn in the retry pass (fewest tries first), it ends the turn of the one routing instead (budget stop_on_plateau_s); in the rip-up pass it ends that pass, and the passes after it (oracle, repair windows, gaps, clean_up) still run (each under its own budget) before the call stops: what is routed is kept; the answer says stopped_on_plateau, stop_reason in job_get"},"first_pass_budget_s":{"type":"number","default":30,"minimum":0,"description":"seconds the first pass gives one connection; spent: it is left to the retry / rip-up pass (row budget: first_pass_budget_s, profile budget.first_pass_left); 0 no limit"},
                         "budgets":{"type":"string","enum":["time","work"],"default":"time","description":"time: first_pass_budget_s, rip_up_budget_s and stop_on_plateau_s on the wall clock; work: counted in the router's work (its stop checks: each walkaround / shove step and try) at work_per_s a second, so the same board routes the same under any load (A/B comparisons), the wall clock only a hard cap at wall_cap_x times a budget (profile budget: mode, work, work_per_s, wall_caps)"},
                         "trace_attempt":{"type":"integer","minimum":0,"default":0,"description":"debug: trace the router's try of this number (1 = the first; the segments' attempt): trace {attempt, from, to, layer, mode, vias, fronts, board_tracks (the board's track order), board_tracks_hash, pns {events: the router's steps as text without addresses, file:line first, total, capped, other_threads}, pns_hash, routed, out}; two runs' traces show where they part"},

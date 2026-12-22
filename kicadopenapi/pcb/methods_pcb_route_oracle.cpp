@@ -4682,6 +4682,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             for( int n : spots[ranked[j].second].second )
                 netsThere.push_back( str( UnescapeString( board->FindNet( n )->GetNetname() ) ) );
 
+            std::sort( netsThere.begin(), netsThere.end() );   // by name: net codes follow the file
             hotAt.emplace_back( ranked[j].second.first * bin + bin / 2, ranked[j].second.second * bin + bin / 2 );
             hot.push_back( { { "at_mm", { ranked[j].second.first + 0.5, ranked[j].second.second + 0.5 } },
                              { "cells", ranked[j].first }, { "nets", netsThere } } );
