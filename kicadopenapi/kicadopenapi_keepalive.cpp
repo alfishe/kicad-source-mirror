@@ -204,6 +204,7 @@ void KopenapiCompute( const std::function<void()>& aWork )
     for( ;; )
     {
         loop->YieldFor( categories );
+        KopenapiServeCanvasCalls();
 
         std::unique_lock<std::mutex> lock( mutex );
 

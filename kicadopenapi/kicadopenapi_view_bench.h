@@ -374,6 +374,9 @@ inline KOPENAPI_RESULT KopenapiViewBenchmark( EDA_DRAW_PANEL_GAL* aCanvas, KOPEN
 
     KIGFX::RENDER_STATS::SetActive( &stats );
 
+    // Starts the drawing of a canvas that has not drawn yet
+    aCanvas->ForceRefresh();
+
     for( const std::string& name : scenarios )
     {
         std::vector<STEP> steps;

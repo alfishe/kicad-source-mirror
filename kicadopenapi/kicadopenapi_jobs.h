@@ -102,6 +102,10 @@ KICOMMON_API bool KopenapiJobHeld( uint64_t* aSerial = nullptr, std::string* aBy
 /// GUI and headless (kicadopenapi_service.cpp)
 KICOMMON_API void KopenapiServeQueuedCalls();
 
+/// @brief On the GUI main thread while a compute worker reads the documents: runs the queued calls
+/// that only touch what a canvas shows (KOPENAPI_REGISTRY::MarkCanvasCalls)
+KICOMMON_API void KopenapiServeCanvasCalls();
+
 /// @brief True on the thread API calls run on: the main thread in GUI, the owner strand headless
 KICOMMON_API bool KopenapiOnDispatchThread();
 

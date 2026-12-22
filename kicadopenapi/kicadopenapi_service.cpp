@@ -392,6 +392,13 @@ public:
         return handler;
     }
 
+    /// @brief Canvas calls: also run while a compute worker reads the documents
+    static MAIN_GATE_HANDLER& Canvas()
+    {
+        static MAIN_GATE_HANDLER handler;
+        return handler;
+    }
+
     /// @brief Jobs: never started inside another call
     static MAIN_GATE_HANDLER& Jobs()
     {
@@ -421,6 +428,12 @@ public:
     /// @brief On the dispatch thread: runs the calls queued now, none of what arrives meanwhile
     virtual void ServeQueuedCalls() = 0;
 
+    /// @brief A call that only touches what a canvas shows (KOPENAPI_REGISTRY::IsCanvasCall); any thread
+    virtual void QueueCanvasCall( DISPATCH_TASK aTask ) { QueueCall( std::move( aTask ) ); }
+
+    /// @brief On the dispatch thread: the queued canvas calls alone
+    virtual void ServeCanvasCalls() {}
+
     virtual bool OnDispatchThread() const = 0;
 };
 
@@ -433,18 +446,29 @@ public:
 
     void QueueJob( DISPATCH_TASK aTask ) override { queue( MAIN_GATE_HANDLER::Jobs(), std::move( aTask ) ); }
 
+    void QueueCanvasCall( DISPATCH_TASK aTask ) override
+    {
+        queue( MAIN_GATE_HANDLER::Canvas(), std::move( aTask ) );
+    }
+
     void ServeQueuedCalls() override
     {
-        MAIN_GATE_HANDLER& gate = MAIN_GATE_HANDLER::Get();
-
-        // one event per ProcessPendingEvents
-        for( int left = gate.Queued(); left > 0 && gate.Queued() > 0; --left )
-            gate.ProcessPendingEvents();
+        serve( MAIN_GATE_HANDLER::Get() );
+        serve( MAIN_GATE_HANDLER::Canvas() );
     }
+
+    void ServeCanvasCalls() override { serve( MAIN_GATE_HANDLER::Canvas() ); }
 
     bool OnDispatchThread() const override { return wxThread::IsMain(); }
 
 private:
+    static void serve( MAIN_GATE_HANDLER& aGate )
+    {
+        // one event per ProcessPendingEvents
+        for( int left = aGate.Queued(); left > 0 && aGate.Queued() > 0; --left )
+            aGate.ProcessPendingEvents();
+    }
+
     static void queue( MAIN_GATE_HANDLER& aGate, DISPATCH_TASK aTask )
     {
         auto* event = new wxThreadEvent();
@@ -581,6 +605,12 @@ void KopenapiServeQueuedCalls()
 }
 
 
+void KopenapiServeCanvasCalls()
+{
+    dispatch().ServeCanvasCalls();
+}
+
+
 bool KopenapiOnDispatchThread()
 {
     return dispatch().OnDispatchThread();
@@ -652,7 +682,10 @@ static KOPENAPI_RESULT runInMain( const std::shared_ptr<std::atomic<bool>>& aAli
                 }
             } );
 
-    dispatch().QueueCall( job );
+    if( KOPENAPI_REGISTRY::Get().IsCanvasCall( aMethod ) )
+        dispatch().QueueCanvasCall( job );
+    else
+        dispatch().QueueCall( job );
 
     if( aWaker )
         aWaker();

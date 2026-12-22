@@ -153,6 +153,17 @@ ROUTE_PLAN PlanRoute( const ROUTE_PLAN_REQUEST& aReq )
     if( L == 0 || aReq.trackWidth <= 0 )
         return finish();
 
+    // a cancel or a budget ends the grid's build too, not only the search
+    size_t polled = 0;
+
+    auto stopNow = [&]( size_t aEvery )
+    {
+        if( aReq.stop && ++polled % aEvery == 0 && aReq.stop() )
+            plan.stopped = true;
+
+        return plan.stopped;
+    };
+
     // The box: both ends with room around them for a detour, inside the board
     const VECTOR2I fromPos = aReq.fromPos.value_or( aReq.from->GetPosition() );
     BOX2I          region( fromPos, VECTOR2I( 0, 0 ) );
@@ -370,6 +381,9 @@ ROUTE_PLAN PlanRoute( const ROUTE_PLAN_REQUEST& aReq )
 
     for( FOOTPRINT* fp : board->Footprints() )
     {
+        if( stopNow( 1 ) )
+            return finish();
+
         if( !fp->GetBoundingBox( false ).Intersects( region ) )
             continue;
 
@@ -436,6 +450,9 @@ ROUTE_PLAN PlanRoute( const ROUTE_PLAN_REQUEST& aReq )
 
     for( PCB_TRACK* t : board->Tracks() )
     {
+        if( stopNow( 64 ) )
+            return finish();
+
         if( !t->GetBoundingBox().Intersects( region ) )
             continue;
 
@@ -492,6 +509,9 @@ ROUTE_PLAN PlanRoute( const ROUTE_PLAN_REQUEST& aReq )
 
     for( ZONE* zone : zones )
     {
+        if( stopNow( 1 ) )
+            return finish();
+
         if( !zone->GetBoundingBox().Intersects( region ) )
             continue;
 

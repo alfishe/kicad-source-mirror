@@ -259,6 +259,25 @@ bool KOPENAPI_REGISTRY::MarkConcurrentReads( std::initializer_list<const char*> 
 }
 
 
+bool KOPENAPI_REGISTRY::MarkCanvasCalls( std::initializer_list<const char*> aNames )
+{
+    KOPENAPI_REGISTRY& reg = Get();
+    std::lock_guard<std::mutex> lock( reg.m_mutex );
+
+    for( const char* name : aNames )
+        reg.m_canvasCalls.insert( name );
+
+    return true;
+}
+
+
+bool KOPENAPI_REGISTRY::IsCanvasCall( const std::string& aName ) const
+{
+    std::lock_guard<std::mutex> lock( m_mutex );
+    return m_canvasCalls.count( aName ) > 0 && m_editing.count( aName ) == 0;
+}
+
+
 bool KOPENAPI_REGISTRY::IsConcurrentRead( const std::string& aName ) const
 {
     std::lock_guard<std::mutex> lock( m_mutex );

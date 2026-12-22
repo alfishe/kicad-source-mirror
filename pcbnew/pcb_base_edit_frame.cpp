@@ -95,7 +95,10 @@ PCB_BASE_EDIT_FRAME::~PCB_BASE_EDIT_FRAME()
 
     Pgm().GetBackgroundJobMonitor().UnregisterStatusBar( static_cast<KISTATUSBAR*>( GetStatusBar() ) );
     CloseVertexEditor();
-    GetCanvas()->GetView()->Clear();
+
+    // a frame whose construction failed has no canvas
+    if( GetCanvas() )
+        GetCanvas()->GetView()->Clear();
 }
 
 

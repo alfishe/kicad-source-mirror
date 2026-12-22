@@ -68,8 +68,6 @@ bool PCB_VIEW::lodContextChanged()
     context.printing = settings->IsPrinting();
     context.forceShowFields = settings->m_ForceShowFieldsWhenFPSelected;
     context.padClearance = settings->m_PadClearance;
-    context.highlight = settings->IsHighlightEnabled();
-    context.highlightNets = settings->GetHighlightNetCodes();
 
     if( const PCBNEW_SETTINGS* cfg = pcbconfig() )
         context.trackClearance = static_cast<int>( cfg->m_Display.m_TrackClearance );

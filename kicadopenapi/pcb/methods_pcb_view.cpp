@@ -1590,25 +1590,26 @@ static int playMoves( EDA_3D_VIEWER_FRAME* aFrame, const std::vector<CAMERA_MOVE
 }
 
 
-/// @brief The assembly's box corners (board + every shown model) in the 3D viewer's world units
+/// @brief The corners of the boxes of the board and of every shown model in the 3D viewer's world units
 static std::vector<glm::vec4> assemblyCorners( EDA_3D_VIEWER_FRAME* aFrame, BOARD* aBoard )
 {
-    double lo[3], hi[3];
-
-    if( !aBoard || !KopenapiAssemblyBox( aBoard, lo, hi ) )
-        return {};
-
     std::vector<glm::vec4> corners;
 
-    for( int c = 0; c < 8; ++c )
+    if( !aBoard )
+        return corners;
+
+    for( const KOPENAPI_BOX3& box : KopenapiAssemblyBoxes( aBoard ) )
     {
-        const std::optional<SFVEC3F> w = boardToWorld( aFrame, aBoard, ( c & 1 ) ? hi[0] : lo[0],
-                                                       ( c & 2 ) ? hi[1] : lo[1], ( c & 4 ) ? hi[2] : lo[2] );
+        for( int c = 0; c < 8; ++c )
+        {
+            const std::optional<SFVEC3F> w = boardToWorld( aFrame, aBoard, ( c & 1 ) ? box.hi[0] : box.lo[0],
+                                                           ( c & 2 ) ? box.hi[1] : box.lo[1], ( c & 4 ) ? box.hi[2] : box.lo[2] );
 
-        if( !w )
-            return {};
+            if( !w )
+                return {};
 
-        corners.emplace_back( *w, 1.0f );
+            corners.emplace_back( *w, 1.0f );
+        }
     }
 
     return corners;
@@ -1628,10 +1629,50 @@ static double reach( CAMERA& aCamera, const std::vector<glm::vec4>& aCorners )
         if( std::abs( c.w ) < 1e-9 )
             continue;
 
+        // beside or behind the camera: far out of the view
+        if( c.w < 0 )
+        {
+            r = std::max( r, 4.0 );
+            continue;
+        }
+
         r = std::max( { r, std::abs( double( c.x / c.w ) ), std::abs( double( c.y / c.w ) ) } );
     }
 
     return r;
+}
+
+
+/// @brief The factor the zoom takes for the assembly to reach aMargin of the view; the camera's zoom stays as it was.
+/// In perspective the zoom moves the camera, a point's depth grows by the way it goes; without it the picture scales
+static double zoomFactor( CAMERA& aCamera, const std::vector<glm::vec4>& aCorners, double aMargin )
+{
+    if( aCorners.empty() )
+        return 1;
+
+    const float     zoom0 = aCamera.GetZoom();
+    const glm::mat4 pv = aCamera.GetProjectionMatrix() * aCamera.GetViewMatrix();
+
+    // the camera's distance: how much deeper one point lies with the zoom doubled (or halved, at the zoom's limit)
+    if( !aCamera.Zoom( 0.5f ) )
+        aCamera.Zoom( 2.0f );
+
+    const double    ratio = aCamera.GetZoom() / zoom0;
+    const glm::mat4 moved = aCamera.GetProjectionMatrix() * aCamera.GetViewMatrix();
+    const double    way = ( double( ( moved * aCorners.front() ).w ) - ( pv * aCorners.front() ).w ) / ( ratio - 1 );
+    aCamera.Zoom( aCamera.GetZoom() / zoom0 );
+
+    double factor = 0;
+
+    for( const glm::vec4& p : aCorners )
+    {
+        const glm::vec4 c = pv * p;
+        const double    out = std::max( std::abs( double( c.x ) ), std::abs( double( c.y ) ) ) / aMargin;
+
+        factor = std::max( factor, std::abs( way ) > 1e-6 ? 1 + ( out - c.w ) / way : out / c.w );
+    }
+
+    return factor > 0 ? factor : 1;
 }
 
 
@@ -1658,13 +1699,13 @@ static nlohmann::json fitTrajectory( EDA_3D_VIEWER_FRAME* aFrame, BOARD* aBoard,
     if( recorded )
         camera.SetCurWindowSize( wxSize( recW, recH ) );
 
-    double worst = reach( camera, corners );
+    const double margin = 0.94;
+    double       worst = zoomFactor( camera, corners, margin );
 
     // dry run (no painting), then back along the exact inverse steps; follow framing keeps the
     // reach at every moment: (time, zoom factor that brings it to the margin)
-    const double                                margin = 0.93;
     std::vector<std::pair<CAMERA_MOVE, double>> done;
-    FRAMING                                     need = { { 0.0, reach( camera, corners ) / margin } };
+    FRAMING                                     need = { { 0.0, worst } };
     double                                      t = 0;
 
     for( const CAMERA_MOVE& move : aMoves )
@@ -1675,8 +1716,9 @@ static nlohmann::json fitTrajectory( EDA_3D_VIEWER_FRAME* aFrame, BOARD* aBoard,
         {
             stepMove( camera, move, double( i - 1 ) / samples, double( i ) / samples );
             done.emplace_back( move, 1.0 / samples );
-            worst = std::max( worst, reach( camera, corners ) * zoom0 / camera.GetZoom() );   // at the start zoom
-            need.emplace_back( t + move.seconds * i / samples, reach( camera, corners ) / margin );
+            const double factor = zoomFactor( camera, corners, margin );
+            worst = std::max( worst, factor * camera.GetZoom() / zoom0 );   // from the start zoom
+            need.emplace_back( t + move.seconds * i / samples, factor );
         }
 
         t += move.seconds;
@@ -1744,8 +1786,8 @@ static nlohmann::json fitTrajectory( EDA_3D_VIEWER_FRAME* aFrame, BOARD* aBoard,
     }
 
     // a larger zoom value moves the camera away; the view shrinks with it
-    const double target = aFollow ? zoom0 * framingAt( *aFollow, 0 ) : zoom0 * worst / 0.94;
-    nlohmann::json info = { { "zoom_from", zoom0 }, { "zoom_to", target }, { "reach_at_start_zoom", worst },
+    const double target = aFollow ? zoom0 * framingAt( *aFollow, 0 ) : zoom0 * worst;
+    nlohmann::json info = { { "zoom_from", zoom0 }, { "zoom_to", target }, { "zoom_factor", worst },
                             { "reach_now", reachNow }, { "framing", aFollow ? "follow" : "path" },
                             { "framed_for", recorded ? "recording" : "window" } };
 

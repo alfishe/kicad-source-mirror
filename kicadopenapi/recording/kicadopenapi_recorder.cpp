@@ -398,6 +398,9 @@ public:
     {
         std::lock_guard<std::mutex> lock( m_mutex );
 
+        // stopped: the length of the file, not of the time since the start
+        const int64_t frames = m_finishing ? m_endIndex : currentIndex();
+
         return { { "recording", m_active && !m_finishing },
                  { "paused", m_paused },
                  { "path", m_settings.path.string() },
@@ -407,7 +410,7 @@ public:
                  { "size", { m_settings.width, m_settings.height } },
                  { "fps", m_settings.fps },
                  { "encoder", m_encoder ? m_encoder->Name() : "" },
-                 { "duration_s", double( std::max<int64_t>( currentIndex(), 0 ) ) / std::max( 1, m_settings.fps ) },
+                 { "duration_s", double( std::max<int64_t>( frames, 0 ) ) / std::max( 1, m_settings.fps ) },
                  { "frames_captured", m_captured },
                  { "frames_encoded", m_written },
                  { "frames_dropped", m_dropped },
@@ -1102,7 +1105,13 @@ private:
 
 void RECORD_TIMER::Notify()
 {
+    const auto t0 = std::chrono::steady_clock::now();
     m_recorder.Tick();
+
+    // A frame slower than the interval leaves the timer due again at once: a new interval from now lets
+    // the main loop take the calls that wait (record_stop among them)
+    if( IsRunning() && std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds( GetInterval() ) )
+        Start( GetInterval() );
 }
 
 

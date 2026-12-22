@@ -7,7 +7,10 @@
 #include <geometry/shape_poly_set.h>
 #include "kopenapi_model_warmup.h"
 
+#include <3d_cache/3d_cache.h>
 #include <3d_math.h>
+#include <plugins/3dapi/c3dmodel.h>
+#include <project_pcb.h>
 #include <3d_rendering/lead_clip.h>
 #include <pcb_field.h>
 #include <wx/filename.h>
@@ -960,7 +963,36 @@ KOPENAPI_REGISTER( "pcb_model_seat",
                    false, h_pcb_model_seat, 600 );
 
 
-bool KopenapiAssemblyBox( BOARD* aBoard, double aLo[3], double aHi[3] )
+/// @brief The box of a model OpenCascade does not read (VRML, X3D), from the mesh the 3D viewer shows
+static void boxFromMesh( BOARD* aBoard, const std::filesystem::path& aFile, const glm::mat4& aMatrix, KOPENAPI_MODEL_GEOMETRY& aGeometry )
+{
+    S3D_CACHE*      cache = aBoard->GetProject() ? PROJECT_PCB::Get3DCacheManager( aBoard->GetProject() ) : nullptr;
+    const S3DMODEL* model = cache ? cache->GetModel( wxString::FromUTF8( aFile.string() ), wxEmptyString, {} ) : nullptr;
+
+    if( !model )
+        return;
+
+    for( unsigned int m = 0; m < model->m_MeshesSize; ++m )
+    {
+        const SMESH& mesh = model->m_Meshes[m];
+
+        for( unsigned int v = 0; v < mesh.m_VertexSize; ++v )
+        {
+            const glm::vec4 p = aMatrix * glm::vec4( mesh.m_Positions[v], 1.0f );
+
+            for( int a = 0; a < 3; ++a )
+            {
+                aGeometry.min[a] = aGeometry.ok ? std::min( aGeometry.min[a], double( p[a] ) ) : p[a];
+                aGeometry.max[a] = aGeometry.ok ? std::max( aGeometry.max[a], double( p[a] ) ) : p[a];
+            }
+
+            aGeometry.ok = true;
+        }
+    }
+}
+
+
+std::vector<KOPENAPI_BOX3> KopenapiAssemblyBoxes( BOARD* aBoard )
 {
     const double thickness = aBoard->GetDesignSettings().GetBoardThickness() / pcbIUScale.IU_PER_MM;
     BOX2I        outline = aBoard->GetBoardEdgesBoundingBox();
@@ -968,12 +1000,9 @@ bool KopenapiAssemblyBox( BOARD* aBoard, double aLo[3], double aHi[3] )
     if( outline.GetWidth() <= 0 )
         outline = aBoard->GetBoundingBox();
 
-    aLo[0] = outline.GetLeft() / pcbIUScale.IU_PER_MM;
-    aLo[1] = outline.GetTop() / pcbIUScale.IU_PER_MM;
-    aLo[2] = -thickness;
-    aHi[0] = outline.GetRight() / pcbIUScale.IU_PER_MM;
-    aHi[1] = outline.GetBottom() / pcbIUScale.IU_PER_MM;
-    aHi[2] = 0;
+    std::vector<KOPENAPI_BOX3> out;
+    out.push_back( { { outline.GetLeft() / pcbIUScale.IU_PER_MM, outline.GetTop() / pcbIUScale.IU_PER_MM, -thickness },
+                     { outline.GetRight() / pcbIUScale.IU_PER_MM, outline.GetBottom() / pcbIUScale.IU_PER_MM, 0.0 } } );
 
     // every shown model, box only (cached)
     std::vector<std::tuple<FOOTPRINT*, std::filesystem::path, glm::mat4>> jobs;
@@ -1002,10 +1031,15 @@ bool KopenapiAssemblyBox( BOARD* aBoard, double aLo[3], double aHi[3] )
 
     for( size_t i = 0; i < jobs.size(); ++i )
     {
-        const KOPENAPI_MODEL_GEOMETRY& g = boxes[i];
+        KOPENAPI_MODEL_GEOMETRY& g = boxes[i];
+
+        if( !g.ok )
+            boxFromMesh( aBoard, std::get<1>( jobs[i] ), std::get<2>( jobs[i] ), g );
 
         if( !g.ok )
             continue;
+
+        KOPENAPI_BOX3 box{ { 1e9, 1e9, 1e9 }, { -1e9, -1e9, -1e9 } };
 
         for( int c = 0; c < 8; ++c )
         {
@@ -1014,13 +1048,15 @@ bool KopenapiAssemblyBox( BOARD* aBoard, double aLo[3], double aHi[3] )
 
             for( int a = 0; a < 3; ++a )
             {
-                aLo[a] = std::min( aLo[a], p[a] );
-                aHi[a] = std::max( aHi[a], p[a] );
+                box.lo[a] = std::min( box.lo[a], p[a] );
+                box.hi[a] = std::max( box.hi[a], p[a] );
             }
         }
+
+        out.push_back( box );
     }
 
-    return true;
+    return out;
 }
 
 
@@ -1073,8 +1109,11 @@ std::map<const FOOTPRINT*, double> KopenapiFootprintHeights( BOARD* aBoard, cons
 
     for( size_t i = 0; i < jobs.size(); ++i )
     {
-        const KOPENAPI_MODEL_GEOMETRY& g = boxes[i];
-        const FOOTPRINT*               fp = std::get<0>( jobs[i] );
+        KOPENAPI_MODEL_GEOMETRY& g = boxes[i];
+        const FOOTPRINT*         fp = std::get<0>( jobs[i] );
+
+        if( !g.ok )
+            boxFromMesh( aBoard, std::get<1>( jobs[i] ), std::get<2>( jobs[i] ), g );
 
         if( !g.ok )
             continue;

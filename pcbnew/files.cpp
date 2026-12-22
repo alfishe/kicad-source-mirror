@@ -1146,7 +1146,7 @@ bool PCB_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
 
     // Refresh the 3D view, if any
     if( EDA_3D_VIEWER_FRAME* our3DViewer = GetOur3DViewerFrame() )
-        our3DViewer->NewDisplay();
+        our3DViewer->NewDisplay( true );
 
 #if 0 && defined(DEBUG)
     // Output the board object tree to stdout, but please run from command prompt:

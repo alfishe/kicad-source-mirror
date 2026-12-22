@@ -8,6 +8,7 @@
 /// crossing another net - pads, tracks, vias, filled zones - within the clearance), and only then
 /// is the commit pushed (one undo step in the GUI).  dry_run reverts after measuring: geometry
 /// and metrics of what the router would do, for comparing variants.
+#include <hash.h>
 #include <advanced_config.h>
 #include "tier_plan.h"
 #include "part_fanout.h"
@@ -51,6 +52,7 @@
 #include <router/pns_kicad_iface.h>
 #include <regex>
 #include <router/pns_debug_decorator.h>
+#include <router/pns_diff_pair_placer.h>
 #include <router/pns_line.h>
 #include <router/pns_placement_algo.h>
 #include <router/pns_router.h>
@@ -442,6 +444,45 @@ static nlohmann::json viaJson( BOARD* aBoard, const PCB_VIA* aVia )
              { "layers", { str( aBoard->GetLayerName( top ) ), str( aBoard->GetLayerName( bottom ) ) } },
              { "dia_mm", toMm( aVia->GetWidth( top ) ) },
              { "drill_mm", toMm( aVia->GetDrillValue() ) } };
+}
+
+
+/// @brief The gap a pair is laid at: the rules' gap, raised to the board's clearance between its two
+/// nets where that is wider (a custom diff_pair_gap rule does not lower the clearance; the net class's own
+/// pair gap does, as DRC's rules have it).  Empty when no gap fits both: aWhy says why.
+static std::optional<int> pairGapByRules( BOARD* aBoard, NETINFO_ITEM* aNetP, NETINFO_ITEM* aNetN, PCB_LAYER_ID aLayer,
+                                          const VECTOR2I& aAt, int aWidth, int aGap, std::string& aWhy )
+{
+    std::shared_ptr<DRC_ENGINE> drc = aBoard->GetDesignSettings().m_DRCEngine;
+
+    if( !drc || !aNetP || !aNetN )
+        return aGap;
+
+    PCB_TRACK lineP( aBoard ), lineN( aBoard );
+
+    for( auto& [line, net] : { std::pair<PCB_TRACK*, NETINFO_ITEM*>{ &lineP, aNetP }, { &lineN, aNetN } } )
+    {
+        line->SetLayer( aLayer );
+        line->SetNet( net );
+        line->SetWidth( aWidth );
+        line->SetStart( aAt );
+        line->SetEnd( aAt );
+    }
+
+    const DRC_CONSTRAINT clearance = drc->EvalRules( CLEARANCE_CONSTRAINT, &lineP, &lineN, aLayer );
+    const DRC_CONSTRAINT gapRule = drc->EvalRules( DIFF_PAIR_GAP_CONSTRAINT, &lineP, nullptr, aLayer );
+
+    const int need = clearance.GetValue().HasMin() ? clearance.GetValue().Min() : 0;
+
+    if( gapRule.GetValue().HasMax() && gapRule.GetValue().Max() >= 0 && need > gapRule.GetValue().Max() )
+    {
+        aWhy = "no gap fits both rules: the pair's gap may be at most " + std::to_string( pcbIUScale.IUTomm( gapRule.GetValue().Max() ) )
+               + " mm (" + str( gapRule.GetName() ) + "), the clearance between its nets is "
+               + std::to_string( pcbIUScale.IUTomm( need ) ) + " mm (" + str( clearance.GetName() ) + ")";
+        return std::nullopt;
+    }
+
+    return std::max( aGap, need );
 }
 
 
@@ -1389,7 +1430,9 @@ struct ESCAPE_FRONT
     std::shared_ptr<const std::set<int>> only;   ///< the nets it walls out; none: every other net
     int                 partner = -1;  ///< the pad's diff pair partner net: it leaves beside it, not walled out
     bool                supply = false; ///< a supply or ground pin (pcb_net_roles): a pair walls it in no more than any other route
-    const char*         kind = "edge"; ///< edge (a fine-pitch pad's way out), inward, port, port_via, bus_via
+    const char*         kind = "edge"; ///< edge (a fine-pitch pad's way out), inward, port, port_via, bus_via, pair_tail
+    std::map<int, std::set<const PAD*>> yieldsTo;   ///< pins (by net) with no way out but across it
+    std::set<int>       yields;        ///< nets it lets through now: a pin of yieldsTo is still to be left
     int                 other = -1;    ///< a row end pin's other way out (index in the call's fronts): either one keeps it open
     bool                spare = false; ///< the other way out of a row end pin (toward the free side): held once its main one is shut
     VECTOR2I            outward;       ///< edge: the way out's direction
@@ -1397,7 +1440,7 @@ struct ESCAPE_FRONT
 
     bool walls( int aNet ) const
     {
-        return open && pad->GetNetCode() != aNet && aNet != partner && ( !only || only->count( aNet ) );
+        return open && pad->GetNetCode() != aNet && aNet != partner && ( !only || only->count( aNet ) ) && !yields.count( aNet );
     }
 };
 
@@ -1529,19 +1572,55 @@ static std::optional<VECTOR2I> innerJoint( const std::shared_ptr<CONNECTIVITY_DA
     return best;
 }
 
+/// @brief Which items copper joins, each island looked up once: for a loop that leaves the board alone
+class COPPER_ISLANDS
+{
+public:
+    explicit COPPER_ISLANDS( std::shared_ptr<CONNECTIVITY_DATA> aConn ) :
+            m_conn( std::move( aConn ) )
+    {
+    }
+
+    bool Joined( BOARD_ITEM* aFrom, const BOARD_ITEM* aTo )
+    {
+        if( !m_island.count( aFrom ) )
+        {
+            m_island[aFrom] = ++m_count;
+
+            for( const BOARD_CONNECTED_ITEM* item : m_conn->GetConnectedItems( static_cast<BOARD_CONNECTED_ITEM*>( aFrom ) ) )
+                m_island[item] = m_count;
+        }
+
+        const auto it = m_island.find( aTo );
+        return it != m_island.end() && it->second == m_island[aFrom];
+    }
+
+private:
+    std::shared_ptr<CONNECTIVITY_DATA> m_conn;
+    std::map<const BOARD_ITEM*, int>   m_island;
+    int                                m_count = 0;
+};
+
+
 /// @brief What a sweep of dangling copper did: pieces taken out or cut back, the nets whose sweep was undone
-/// (held: swept no more), each with its open connections before and after
+/// (held: swept no more), each with its open connections before and after. In the final sweep such a net
+/// goes on piece by piece (single): a piece that opens it joins copper by its edge and gives way to
+/// bridges (bridgeItems); one the net still opens without stays (heldItems)
 struct STUB_SWEEP
 {
     int            removed = 0;
     std::set<int>  held;
+    std::set<int>  single;
+    std::set<KIID> bridgeItems;
+    std::set<KIID> heldItems;
     nlohmann::json undone = nlohmann::json::array();
 };
 
 /// @brief Copper among aItems of aNets that leads nowhere taken out or cut back to where its net joins it,
 /// repeated until none is left: a via joining copper on one layer only (tracks' ends in it, a pad it overlaps)
 /// gives way to bridges inside it; a round that leaves a net with more open connections is undone for that
-/// net (aState.held). aItems grows by the bridges; aSkip leaves pieces alone; aFinal is only reported
+/// net: swept no more (aState.held), or with aFinal one piece a round, those that open it bridged or kept.
+/// aItems grows by the bridges; aSkip leaves pieces alone
 static void sweepDangling( BOARD* aBoard, TOOL_MANAGER* aTools, std::vector<KIID>& aItems, const std::set<int>& aNets,
                            const std::function<bool( PCB_TRACK* )>& aSkip, bool aFinal, STUB_SWEEP& aState )
 {
@@ -1569,10 +1648,14 @@ static void sweepDangling( BOARD* aBoard, TOOL_MANAGER* aTools, std::vector<KIID
             PCB_TRACK* track = dynamic_cast<PCB_TRACK*>( aBoard->ResolveItem( id, true ) );
 
             if( !track || track->IsLocked() || !aNets.count( track->GetNetCode() ) || aState.held.count( track->GetNetCode() )
-                || ( aSkip && aSkip( track ) ) )
+                || aState.heldItems.count( id ) || ( aSkip && aSkip( track ) ) )
             {
                 continue;
             }
+
+            // one piece of such a net a round
+            if( aState.single.count( track->GetNetCode() ) && openThen.count( track->GetNetCode() ) )
+                continue;
 
             VECTOR2I freeEnd;
 
@@ -1599,9 +1682,49 @@ static void sweepDangling( BOARD* aBoard, TOOL_MANAGER* aTools, std::vector<KIID
                 }
                 else
                 {
+                    // its edge joins copper: from its joined end (a via's centre) to the middle of each track and
+                    // the edge of each pad it touches, no wider than either, so inside the copper there but for the
+                    // corners between the two
+                    if( aState.bridgeItems.count( id ) )
+                    {
+                        const VECTOR2I centre = track->Type() == PCB_VIA_T        ? track->GetPosition()
+                                                : track->GetStart() == freeEnd ? track->GetEnd()
+                                                                               : track->GetStart();
+
+                        auto addBridge = [&]( PCB_LAYER_ID aLayer, const VECTOR2I& aTo, int aWidth )
+                        {
+                            PCB_TRACK* bridge = new PCB_TRACK( aBoard );
+                            bridge->SetLayer( aLayer );
+                            bridge->SetStart( centre );
+                            bridge->SetEnd( aTo );
+                            bridge->SetWidth( aWidth );
+                            bridge->SetNetCode( n );
+                            sweep.Add( bridge );
+                            bridged[n].push_back( bridge->m_Uuid );
+                        };
+
+                        for( BOARD_CONNECTED_ITEM* item : conn->GetConnectedItems( track ) )
+                        {
+                            PCB_TRACK* t = dynamic_cast<PCB_TRACK*>( item );
+
+                            if( !t || t->Type() != PCB_TRACE_T || t->GetNetCode() != n )
+                                continue;
+
+                            const int radius = ( track->Type() == PCB_VIA_T
+                                                         ? static_cast<PCB_VIA*>( track )->GetWidth( t->GetLayer() )
+                                                         : track->GetWidth() )
+                                               / 2;
+                            const VECTOR2I to = SEG( t->GetStart(), t->GetEnd() ).NearestPoint( centre );
+                            const double   gap = ( to - centre ).EuclideanNorm();
+
+                            // touched elsewhere along the piece: not this end's
+                            if( gap > 0 && gap <= radius + t->GetWidth() / 2 )
+                                addBridge( t->GetLayer(), to, std::min( t->GetWidth(), 2 * radius ) );
+                        }
+                    }
                     // a via joining copper on one layer only: the tracks' ends in it go on to its centre, and on
                     // from there to a pad of its net it overlaps; all inside the via, so no nearer to other copper
-                    if( track->Type() == PCB_VIA_T )
+                    else if( track->Type() == PCB_VIA_T )
                     {
                         std::map<std::tuple<int, int64_t, int64_t>, int> ends;   // (layer, x, y) -> widest track there
                         std::map<int, int>                               layerWidth;   // layer -> widest track joining there
@@ -1730,8 +1853,13 @@ static void sweepDangling( BOARD* aBoard, TOOL_MANAGER* aTools, std::vector<KIID
             if( after <= before )
                 continue;
 
+            std::vector<KIID> pieces;
+
             for( std::unique_ptr<PCB_TRACK>& t : taken[n] )
+            {
+                pieces.push_back( t->m_Uuid );
                 undo.Add( t.release() );
+            }
 
             for( const KIID& id : bridged[n] )
             {
@@ -1747,9 +1875,30 @@ static void sweepDangling( BOARD* aBoard, TOOL_MANAGER* aTools, std::vector<KIID
                     t->SetStart( start );
                     t->SetEnd( end );
                 }
+
+                pieces.push_back( id );
             }
 
-            aState.held.insert( n );
+            // put back: not counted as removed
+            aState.removed -= (int) ( taken[n].size() + trimmed[n].size() );
+
+            if( !aFinal )
+            {
+                aState.held.insert( n );
+            }
+            else if( !aState.single.insert( n ).second )
+            {
+                for( const KIID& id : pieces )
+                {
+                    // cut back to a joint it is no such piece; bridged once already it stays
+                    if( taken[n].empty() || !aState.bridgeItems.insert( id ).second )
+                        aState.heldItems.insert( id );
+                }
+
+                undone = true;
+                continue;
+            }
+
             aState.undone.push_back( { { "net", str( UnescapeString( aBoard->FindNet( n )->GetNetname() ) ) },
                                      { "open_before", before }, { "open_after", after }, { "final", aFinal } } );
             undone = true;
@@ -2484,6 +2633,7 @@ static void resolveRouteWidths( KOPENAPI_PNS_IFACE& aIface, BOARD* aBoard, const
     std::vector<PCB_TRACK*>   pieces;
     std::vector<JOINT>        joints;
     std::map<PCB_TRACK*, int> routedWidth;
+    std::vector<std::vector<PCB_TRACK*>> chains;   // each routed track's pieces in order
 
     for( PCB_TRACK* track : mine )
     {
@@ -2522,6 +2672,7 @@ static void resolveRouteWidths( KOPENAPI_PNS_IFACE& aIface, BOARD* aBoard, const
         routedWidth[track] = track->GetWidth();
         track->SetEnd( cuts[1].first );
         pieces.push_back( track );
+        chains.push_back( { track } );
 
         for( size_t c = 2; c < cuts.size(); ++c )
         {
@@ -2536,6 +2687,7 @@ static void resolveRouteWidths( KOPENAPI_PNS_IFACE& aIface, BOARD* aBoard, const
 
             routedWidth[piece] = routedWidth[track];
             pieces.push_back( piece );
+            chains.back().push_back( piece );
         }
     }
 
@@ -2684,11 +2836,69 @@ static void resolveRouteWidths( KOPENAPI_PNS_IFACE& aIface, BOARD* aBoard, const
         joint.before->SetEnd( cut );
         joint.after->SetStart( cut );
 
-        if( in->GetWidth() > routedWidth[in]
-            && ( overFront( in ) || !guard( aBoard, { in }, aIface.m_removed, false, &staged ).empty() ) )
+        // the piece outside no longer touches the courtyard: it was widened under the courtyard's rules
+        for( PCB_TRACK* piece : { out, in } )
         {
-            in->SetWidth( routedWidth[in] );
-            narrowKept += in->GetLength();
+            if( piece->GetWidth() > routedWidth[piece]
+                && ( overFront( piece ) || !guard( aBoard, { piece }, aIface.m_removed, false, &staged ).empty() ) )
+            {
+                piece->SetWidth( routedWidth[piece] );
+                narrowKept += piece->GetLength();
+            }
+        }
+    }
+
+    // the clearance DRC holds a track to on its own (the rule caches skipped: the piece is not
+    // committed in its place yet)
+    auto clearanceOf = [&]( PCB_TRACK* aTrack ) -> int
+    {
+        if( !drc )
+            return 0;
+
+        const bool transient = aTrack->HasFlag( ROUTER_TRANSIENT );
+        aTrack->SetFlags( ROUTER_TRANSIENT );
+        const DRC_CONSTRAINT c = drc->EvalRules( CLEARANCE_CONSTRAINT, aTrack, nullptr, aTrack->GetLayer() );
+
+        if( !transient )
+            aTrack->ClearFlags( ROUTER_TRANSIENT );
+
+        return c.GetValue().HasMin() ? c.GetValue().Min() : 0;
+    };
+
+    // pieces of one track left at one width are one track again where the whole track falls under
+    // other rules than a piece alone: DRC holds a track that touches a courtyard to that courtyard's
+    // rules all along, as the router laid it
+    for( const std::vector<PCB_TRACK*>& chain : chains )
+    {
+        PCB_TRACK* head = chain.front();
+
+        for( size_t i = 1; i < chain.size(); ++i )
+        {
+            PCB_TRACK* next = chain[i];
+
+            if( next->GetWidth() != head->GetWidth() )
+            {
+                head = next;
+                continue;
+            }
+
+            const VECTOR2I headEnd = head->GetEnd();
+            const int      headAlone = clearanceOf( head );
+            const int      nextAlone = clearanceOf( next );
+            head->SetEnd( next->GetEnd() );
+            const int whole = clearanceOf( head );
+
+            if( whole == headAlone && whole == nextAlone )
+            {
+                head->SetEnd( headEnd );
+                head = next;
+                continue;
+            }
+
+            aIface.m_added.erase( std::find( aIface.m_added.begin(), aIface.m_added.end(), next ) );
+            pieces.erase( std::find( pieces.begin(), pieces.end(), next ) );
+            staged.erase( std::remove( staged.begin(), staged.end(), next ), staged.end() );
+            aIface.Staged().Unstage( next, nullptr );
         }
     }
 
@@ -3074,6 +3284,29 @@ bool routeOneImpl( PCB_CONTEXT& aContext, const ROUTE_REQUEST& aReq, nlohmann::j
         if( aReq.diffPair && sizes.DiffPairGap() <= 0 )
             sizes.SetDiffPairGap( sizes.Clearance() );
 
+        if( aReq.diffPair )
+        {
+            std::string why;
+            NETINFO_ITEM* netN = coupledNet( board, aReq.from->GetNet(), aReq.pairs );
+
+            if( std::optional<int> gap = pairGapByRules( board, aReq.from->GetNet(), netN, aReq.layer, start,
+                                                         sizes.DiffPairWidth(), sizes.DiffPairGap(), why ) )
+            {
+                if( *gap != sizes.DiffPairGap() )
+                {
+                    aOut["gap_raised_from_mm"] = toMm( sizes.DiffPairGap() );
+                    sizes.SetDiffPairGap( *gap );
+                }
+            }
+            else
+            {
+                aOut["routed"] = false;
+                aOut["reason"] = why;
+                aOut["diff_pair"] = { { "width_mm", toMm( sizes.DiffPairWidth() ) }, { "gap_mm", toMm( sizes.DiffPairGap() ) } };
+                return false;
+            }
+        }
+
         router->UpdateSizes( sizes );
 
         aOut["net"] = str( UnescapeString( aReq.from->GetNetname() ) );
@@ -3085,13 +3318,6 @@ bool routeOneImpl( PCB_CONTEXT& aContext, const ROUTE_REQUEST& aReq, nlohmann::j
         if( aReq.diffPair )
         {
             aOut["diff_pair"] = { { "width_mm", toMm( sizes.DiffPairWidth() ) }, { "gap_mm", toMm( sizes.DiffPairGap() ) } };
-
-            if( !aReq.vias.empty() )
-            {
-                aOut["routed"] = false;
-                aOut["reason"] = "a differential pair is routed without waypoints";
-                return false;
-            }
         }
 
         if( !router->StartRouting( start, startItem, iface->GetPNSLayerFromBoardLayer( aReq.layer ) ) )
@@ -3114,7 +3340,8 @@ bool routeOneImpl( PCB_CONTEXT& aContext, const ROUTE_REQUEST& aReq, nlohmann::j
         // Vias on the way: route to the point, drop a through via there, continue on the next layer
         placer = router->Placer();
 
-        for( const auto& [at, viaLayer] : aReq.vias )
+        // a pair takes its waypoints as the cursor's way (below)
+        for( const auto& [at, viaLayer] : aReq.diffPair ? decltype( aReq.vias )() : aReq.vias )
         {
             if( !viaLayer )
             {
@@ -3301,20 +3528,27 @@ bool routeOneImpl( PCB_CONTEXT& aContext, const ROUTE_REQUEST& aReq, nlohmann::j
         // target leaves the coupled walk nothing to start from)
         if( aReq.diffPair )
         {
-            std::vector<VECTOR2I> path = { placer->CurrentStart() };
-            path.insert( path.end(), aReq.guide.begin(), aReq.guide.end() );
-            path.push_back( target );
+            // the cursor's way: the guide's corners, then the waypoints (a via pair where one changes layer)
+            std::vector<std::pair<VECTOR2I, std::optional<PCB_LAYER_ID>>> path = { { placer->CurrentStart(), std::nullopt } };
+
+            for( const VECTOR2I& at : aReq.guide )
+                path.emplace_back( at, std::nullopt );
+
+            path.insert( path.end(), aReq.vias.begin(), aReq.vias.end() );
+            path.emplace_back( target, std::nullopt );
 
             // a pair that has not left its start pads after a few steps does not fit there: each further
             // step only searches the same gateways again (seconds each on a dense board)
             constexpr int STUCK_STEPS = 3;
             int           empty = 0;
+            const int     pitch = sizes.DiffPairWidth() + sizes.DiffPairGap();
 
             for( size_t leg = 1; leg < path.size() && empty < STUCK_STEPS; ++leg )
             {
-                const VECTOR2I from = path[leg - 1];
-                const VECTOR2I to = path[leg];
+                const VECTOR2I from = path[leg - 1].first;
+                const VECTOR2I to = path[leg].first;
                 const int      steps = std::max( 1, (int) ( ( to - from ).EuclideanNorm() / pcbIUScale.mmToIU( 1.0 ) ) );
+                const std::optional<PCB_LAYER_ID> viaTo = path[leg].second;
 
                 for( int k = 1; k <= steps && empty < STUCK_STEPS; ++k )
                 {
@@ -3324,6 +3558,56 @@ bool routeOneImpl( PCB_CONTEXT& aContext, const ROUTE_REQUEST& aReq, nlohmann::j
                         empty = placer->HasPlacedAnything() ? 0 : empty + 1;
                     }
                 }
+
+                if( !viaTo || empty >= STUCK_STEPS )
+                    continue;
+
+                // a via pair at the waypoint, then on along the other layer from it
+                PNS::SIZES_SETTINGS viaSizes( router->Sizes() );
+                viaSizes.SetViaType( VIATYPE::THROUGH );
+                viaSizes.ClearLayerPairs();
+                viaSizes.AddLayerPair( router->GetCurrentLayer(), iface->GetPNSLayerFromBoardLayer( *viaTo ) );
+                router->UpdateSizes( viaSizes );
+
+                if( !router->IsPlacingVia() )
+                    router->ToggleViaPlacement();
+
+                move( to, nullptr );
+                move( to, nullptr );
+
+                const auto*          dpPlacer = dynamic_cast<const PNS::DIFF_PAIR_PLACER*>( placer );
+                const PNS::DIFF_PAIR trace = dpPlacer ? dpPlacer->CurrentTrace() : PNS::DIFF_PAIR();
+                const bool           there = trace.EndsWithVias() && trace.CP().PointCount() > 0 && trace.CN().PointCount() > 0
+                                   && ( ( trace.CP().CLastPoint() + trace.CN().CLastPoint() ) / 2 - to ).EuclideanNorm() <= pitch;
+
+                if( !there )
+                {
+                    const VECTOR2I end = placer->CurrentEnd();
+                    router->StopRouting();
+                    iface->Staged().Revert();
+                    aOut["routed"] = false;
+                    aOut["reason"] = "the pair did not reach its via pair at " + std::to_string( toMm( to.x ) ) + ", "
+                                     + std::to_string( toMm( to.y ) );
+                    aOut["stopped_at_mm"] = { toMm( end.x ), toMm( end.y ) };
+                    aOut["toward_mm"] = { toMm( to.x ), toMm( to.y ) };
+                    return false;
+                }
+
+                router->FixRoute( to, nullptr, false, false );
+
+                if( !router->RoutingInProgress() || !router->SwitchLayer( iface->GetPNSLayerFromBoardLayer( *viaTo ) ) )
+                {
+                    if( router->RoutingInProgress() )
+                        router->StopRouting();
+
+                    iface->Staged().Revert();
+                    aOut["routed"] = false;
+                    aOut["reason"] = "the pair could not change layer at its via pair at " + std::to_string( toMm( to.x ) ) + ", "
+                                     + std::to_string( toMm( to.y ) );
+                    return false;
+                }
+
+                empty = 0;
             }
 
             if( empty >= STUCK_STEPS && !stopped )
@@ -5154,9 +5438,13 @@ static KOPENAPI_RESULT h_pcb_route_connection( KOPENAPI_CONTEXT& aCtx, const nlo
 }
 
 
+class NET_COPPER_GRAPH;
+
+
 /// @brief Route many connections: the board's airwires (all, or those of given nets), shortest first,
 /// each from a pad end; a connection that fails is tried again on the other layer, then in shove
 /// mode.  One push per accepted route (rollback by steps undoes the whole call: it is one step).
+
 namespace
 {
 /// @brief A net's tracks and vias by end point and the pads they end on, for copperBetween
@@ -5192,7 +5480,12 @@ struct COPPER_PATH
     std::vector<LEG> legs;
 };
 
-COPPER_PATH       copperPath( BOARD* aBoard, const BOARD_CONNECTED_ITEM* aFrom, const BOARD_CONNECTED_ITEM* aTo );
+
+/// @brief The nets' copper graphs of a loop that leaves the board alone, each built once; cleared where it changes
+using NET_COPPER_GRAPHS = std::map<int, std::shared_ptr<const NET_COPPER_GRAPH>>;
+
+COPPER_PATH       copperPath( BOARD* aBoard, const BOARD_CONNECTED_ITEM* aFrom, const BOARD_CONNECTED_ITEM* aTo,
+                              NET_COPPER_GRAPHS* aGraphs = nullptr );
 std::vector<KIID> copperOnlyFor( BOARD* aBoard, const COPPER_PATH& aPath, const BOARD_CONNECTED_ITEM* aFrom,
                                  const BOARD_CONNECTED_ITEM* aTo );
 }
@@ -7197,7 +7490,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
     // Neck-down: a connection with an end on a fine-pitch pad (finePad) is routed no wider than leaves the pad's neighbours the clearance the rules ask (padEntryFit), not
     // below the narrowest track the rules allow the net there; the rest of the net keeps its width
     // a pair's lines split back to their pads end beside each other at the pair's pitch: a net's
-    // tail leaves its line no wider than the line
+    // tail leaves its line no wider than the line, and meets a fine-pitch pad necked as any route does
     std::set<KIID> pairLineEnds;
 
     // the narrowest pass: every route of the connection at this width (> 0)
@@ -7208,13 +7501,14 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         if( forcedNeck > 0 )
             return forcedNeck;
 
-        if( aTo && aTo->Type() == PCB_TRACE_T && pairLineEnds.count( aTo->m_Uuid ) )
-            return static_cast<PCB_TRACK*>( aTo )->GetWidth();
+        const int line = aTo && aTo->Type() == PCB_TRACE_T && pairLineEnds.count( aTo->m_Uuid )
+                                 ? static_cast<PCB_TRACK*>( aTo )->GetWidth()
+                                 : 0;
 
         auto it = neckPerNet.find( aFrom->GetNetname() );
 
         if( !( it == neckPerNet.end() ? neckDefault : it->second ) )
-            return 0;
+            return line;
 
         int cap = INT_MAX;
 
@@ -7230,6 +7524,9 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     cap = std::min( cap, std::max( stubMinWidth( board, pad, aFrom->GetNetCode(), pad->GetPrincipalLayer() ), fit ) );
             }
         }
+
+        if( line > 0 )
+            return std::min( line, cap );
 
         return cap == INT_MAX ? 0 : cap;
     };
@@ -7862,6 +8159,21 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             {
                 front.open = !givenUp
                              && std::any_of( front.jobs.begin(), front.jobs.end(), [&]( size_t k ) { return !( *doneOf )[k]; } );
+            }
+        }
+
+        // a way lets a pin's net through only until that pin is left: the net's other connections keep off it
+        for( ESCAPE_FRONT& front : fronts )
+        {
+            front.yields.clear();
+
+            for( const auto& [net, pins] : front.yieldsTo )
+            {
+                if( std::any_of( fronts.begin(), fronts.end(),
+                                 [&]( const ESCAPE_FRONT& aOther ) { return aOther.open && pins.count( aOther.pad ); } ) )
+                {
+                    front.yields.insert( net );
+                }
             }
         }
     };
@@ -13087,7 +13399,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
     int          qualityRefused = 0;
 
     // why connection aIndex's laid way is over the limits (empty: within, or not joined); aPath gets the way
-    auto qualityFault = [&]( size_t aIndex, COPPER_PATH& aPath ) -> std::string
+    auto qualityFault = [&]( size_t aIndex, COPPER_PATH& aPath, NET_COPPER_GRAPHS* aGraphs = nullptr ) -> std::string
     {
         const JOB&                  job = jobs[aIndex];
         const BOARD_CONNECTED_ITEM* from = job.gap ? startOf( job ) : dynamic_cast<PAD*>( board->ResolveItem( job.fromId, true ) );
@@ -13096,7 +13408,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         if( !from || !to || ( job.gap && from == job.from ) )
             return {};
 
-        aPath = copperPath( board, from, to );
+        aPath = copperPath( board, from, to, aGraphs );
 
         if( !aPath.joined )
             return {};
@@ -14591,6 +14903,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             nlohmann::json pairAttempt = nlohmann::json::object();
             int            pairTries = 0;
             bool           pairOk = false;
+            bool           pairReversed = false;   // laid from the job's target pads toward its start pads
             const size_t   pairFrom = added.size();
 
             if( firstBudgetS > 0 )
@@ -14606,6 +14919,10 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
             // the guiding single route is the same whatever the pair's mode: found once per end and layer
             std::map<std::tuple<PAD*, PAD*, int>, std::vector<VECTOR2I>> guides;
+
+            // trunk ends that take no corridor: a single line between them found a way on one layer (no
+            // layer change is missing, from either end), or stopped inside the end's pad (no line leaves it)
+            std::set<PAD*> noCorridor;
 
             for( PNS::PNS_MODE mode : { PNS::RM_Walkaround, PNS::RM_Shove } )
             {
@@ -14631,7 +14948,19 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                             std::vector<VECTOR2I> path;
 
                             if( routeOne( *context, probe, probeOut, none ) )
+                            {
                                 path = segmentPath( probeOut.value( "segments", nlohmann::json::array() ), a->GetPosition() );
+                                noCorridor.insert( a );
+                                noCorridor.insert( b );
+                            }
+                            else if( probeOut.contains( "stopped_at_mm" ) && probeOut["stopped_at_mm"].size() == 2 )
+                            {
+                                const VECTOR2I at( pcbIUScale.mmToIU( probeOut["stopped_at_mm"][0].get<double>() ),
+                                                   pcbIUScale.mmToIU( probeOut["stopped_at_mm"][1].get<double>() ) );
+
+                                if( a->HitTest( at ) )
+                                    noCorridor.insert( a );
+                            }
 
                             guide = guides.emplace( key, path ).first;
                         }
@@ -14641,7 +14970,66 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                         pairAttempt = nlohmann::json::object();
                         pairTries++;
                         pairOk = routeOne( *context, req, pairAttempt, added );
+
+                        if( pairOk )
+                            pairReversed = a != job.from;
                     }
+                }
+            }
+
+            // no coupled way on a layer both ends are on: the pair's corridor from a plan of one line as
+            // wide as the pair, whose via is as wide as the pair's via pair; the pair follows it and lays a
+            // via pair at each of the plan's vias
+            const nlohmann::json pairSizes = pairAttempt.value( "diff_pair", nlohmann::json::object() );
+
+            if( !pairOk && !dryRun && viasAllowed && planning && other.from && other.to && pairSizes.contains( "width_mm" )
+                && pairSizes.contains( "gap_mm" ) )
+            {
+                const int pairWidth = pcbIUScale.mmToIU( pairSizes["width_mm"].get<double>() );
+                const int pairGap = pcbIUScale.mmToIU( pairSizes["gap_mm"].get<double>() );
+
+                for( const auto& [a, b] : trunkEnds )
+                {
+                    if( pairOk )
+                        break;
+
+                    if( noCorridor.count( a ) )
+                        continue;
+
+                    ROUTE_PLAN_REQUEST corridor = planRequest( a, b, b->GetPosition() );
+
+                    if( corridor.viaDiameter <= 0 )
+                        break;
+
+                    const int ring = ( corridor.viaDiameter - corridor.viaDrill ) / 2;
+                    const int viaGap = std::max( pairGap, ds.m_HoleToHoleMin - 2 * ring );
+                    corridor.trackWidth = 2 * pairWidth + pairGap;
+                    corridor.viaDrill = corridor.viaDiameter + viaGap + corridor.viaDrill;
+                    corridor.viaDiameter = 2 * corridor.viaDiameter + viaGap;
+                    corridor.keepOut.clear();
+
+                    for( const ESCAPE_FRONT& front : fronts )
+                    {
+                        if( front.supply && front.walls( a->GetNetCode() ) )
+                            corridor.keepOut.emplace_back( front.layer, front.shape );
+                    }
+
+                    const ROUTE_PLAN plan = makePlan( corridor );
+
+                    if( !plan.found || plan.vias == 0 || !a->IsOnLayer( plan.startLayer ) )
+                        continue;
+
+                    ROUTE_REQUEST req{ a, b, b->GetPosition(), plan.startLayer, PNS::RM_Walkaround, dryRun, plan.points };
+                    req.diffPair = true;
+                    req.pairs = &explicitPairs;
+                    req.planned = true;
+
+                    pairAttempt = nlohmann::json::object();
+                    pairTries++;
+                    pairOk = routeOne( *context, req, pairAttempt, added );
+
+                    if( pairOk )
+                        pairReversed = a != job.from;
                 }
             }
 
@@ -14660,6 +15048,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                         continue;
 
                     std::optional<std::pair<PCB_TRACK*, VECTOR2I>> end;
+                    const VECTOR2I aim = pairReversed ? mine->from->GetPosition() : mine->to->GetPosition();
 
                     for( size_t i = pairFrom; i < added.size(); ++i )
                     {
@@ -14670,8 +15059,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                         for( const VECTOR2I& at : { t->GetStart(), t->GetEnd() } )
                         {
-                            if( !end || ( at - mine->to->GetPosition() ).SquaredEuclideanNorm()
-                                                < ( end->second - mine->to->GetPosition() ).SquaredEuclideanNorm() )
+                            if( !end || ( at - aim ).SquaredEuclideanNorm() < ( end->second - aim ).SquaredEuclideanNorm() )
                             {
                                 end = std::make_pair( t, at );
                             }
@@ -14689,10 +15077,16 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             double pairSplit = 0.0;
 
             if( !pairEnds.empty() )
-                pairSplit = splitPairBack( *context, board, added, pairFrom,
-                               { { job.from->GetNetCode(), job.from->GetPosition(), job.to->GetPosition() },
-                                 { other.from->GetNetCode(), other.from->GetPosition(), other.to->GetPosition() } },
-                               pairAttempt, pairEnds );
+            {
+                auto line = [&]( const JOB& aJob ) -> std::tuple<int, VECTOR2I, VECTOR2I>
+                {
+                    const VECTOR2I a = aJob.from->GetPosition();
+                    const VECTOR2I b = aJob.to->GetPosition();
+                    return { aJob.from->GetNetCode(), pairReversed ? b : a, pairReversed ? a : b };
+                };
+
+                pairSplit = splitPairBack( *context, board, added, pairFrom, { line( job ), line( other ) }, pairAttempt, pairEnds );
+            }
 
             if( !pairEnds.empty() )
             {
@@ -14725,6 +15119,84 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                     if( pairSplit > 0 )
                         pairLineEnds.insert( track->m_Uuid );
+
+                    // the tail's way from its pad to its line's end is kept open while it waits, as a pad's
+                    // way out is: other nets' routes laid meanwhile keep off it
+                    if( escapesOn && !rail && farPad->IsOnLayer( track->GetLayer() ) )
+                    {
+                        const int neck = neckFor( farPad, track );
+
+                        ESCAPE_FRONT front;
+                        front.pad = farPad;
+                        front.layer = track->GetLayer();
+                        front.shape = SHAPE_SEGMENT( farPad->GetPosition(), at,
+                                                     neck > 0 ? std::min( neck, track->GetWidth() ) : track->GetWidth() );
+                        front.kind = "pair_tail";
+                        front.jobs.push_back( k );
+
+                        if( const NETINFO_ITEM* coupled = coupledNet( board, farPad->GetNet(), &explicitPairs ) )
+                            front.partner = coupled->GetNetCode();
+
+                        // it may not shut another pin's last way out (as a supply pin's way shut already binds
+                        // no pair): a pin whose every open way out it crosses lets that pin's net through it
+                        auto ways = [&]( auto aEach )
+                        {
+                            for( const ESCAPE_FRONT& other : fronts )
+                            {
+                                const int net = other.pad ? other.pad->GetNetCode() : 0;
+
+                                if( other.open && net > 0 && net != farPad->GetNetCode() && net != front.partner
+                                    && std::string_view( other.kind ) != "pair_tail" )
+                                {
+                                    aEach( other );
+                                }
+                            }
+                        };
+
+                        auto crosses = [&]( const ESCAPE_FRONT& aOther )
+                        {
+                            if( aOther.layer != front.layer )
+                                return false;
+
+                            int clearance = farPad->GetOwnClearance( front.layer );
+
+                            if( std::shared_ptr<DRC_ENGINE> drc = board->GetDesignSettings().m_DRCEngine )
+                            {
+                                const DRC_CONSTRAINT c = drc->EvalRules( CLEARANCE_CONSTRAINT, farPad, aOther.pad, front.layer );
+
+                                if( c.GetValue().HasMin() )
+                                    clearance = c.GetValue().Min();
+                            }
+
+                            return aOther.shape.Collide( &front.shape, std::max( clearance - 1, 0 ) );
+                        };
+
+                        std::set<const PAD*> touched;
+                        ways( [&]( const ESCAPE_FRONT& aOther ) { if( crosses( aOther ) ) touched.insert( aOther.pad ); } );
+
+                        std::map<const PAD*, bool> free;   // a touched pin: a way out of its not crossed, not shut
+
+                        ways( [&]( const ESCAPE_FRONT& aOther )
+                              {
+                                  if( touched.count( aOther.pad ) && !free[aOther.pad] && !crosses( aOther )
+                                      && !frontShut( board, aOther, farPad->GetNetCode(), front.partner ) )
+                                  {
+                                      free[aOther.pad] = true;
+                                  }
+                              } );
+
+                        for( const PAD* pad : touched )
+                        {
+                            if( !free[pad] )
+                            {
+                                front.yieldsTo[pad->GetNetCode()].insert( pad );
+                                front.yields.insert( pad->GetNetCode() );
+                            }
+                        }
+
+                        fronts.push_back( std::move( front ) );
+                        doneOf = &done;
+                    }
                 }
             }
 
@@ -17062,7 +17534,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
     // route stays), where it would shut in a pin that nothing else does
     int stubs = 0;
     // a round that leaves a net with more open connections (the tie rule of the dangling test on
-    // short pieces) is undone for that net, and the net is swept no more in this call
+    // short pieces) is undone for that net, and the net waits for the last sweep
     std::set<int>  stubsHeld;
     nlohmann::json stubsUndone = nlohmann::json::array();
 
@@ -17073,7 +17545,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
         STUB_SWEEP state;
         state.removed = stubs;
-        state.held = stubsHeld;
+        // the last sweep goes over the nets held back during the call too, piece by piece
+        ( aAll ? state.single : state.held ) = stubsHeld;
         state.undone = stubsUndone;
         sweepDangling( board, context->GetToolManager(), added, callNets,
                        [&]( PCB_TRACK* aTrack )
@@ -17084,7 +17557,10 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                        },
                        aAll, state );
         stubs = state.removed;
-        stubsHeld = state.held;
+
+        if( !aAll )
+            stubsHeld = state.held;
+
         stubsUndone = state.undone;
     };
 
@@ -17943,14 +18419,50 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
     }
 
 
+    // the steps that end the call check the copper one after another: the connectivity is built from
+    // scratch only when the copper (or the connectivity itself) is not what the last build here saw
+    const CONNECTIVITY_DATA* builtConn = nullptr;
+    size_t                   builtCopper = 0;
+
+    auto buildConnectivity = [&]()
+    {
+        size_t copper = 0;
+
+        for( const PCB_TRACK* track : board->Tracks() )
+        {
+            const VECTOR2I mid = track->Type() == PCB_ARC_T ? static_cast<const PCB_ARC*>( track )->GetMid() : VECTOR2I();
+
+            hash_combine( copper, track, track->m_Uuid.Hash(), track->GetNetCode(), (int) track->GetLayer(),
+                          track->GetStart().x, track->GetStart().y, track->GetEnd().x, track->GetEnd().y, mid.x, mid.y,
+                          track->Type() == PCB_VIA_T ? 0 : track->GetWidth() );
+        }
+
+        for( ZONE* zone : board->Zones() )
+        {
+            for( PCB_LAYER_ID layer : zone->GetLayerSet().Seq() )
+            {
+                const std::shared_ptr<SHAPE_POLY_SET>& fill = zone->GetFilledPolysList( layer );
+                hash_combine( copper, zone, (int) layer, fill.get(), fill ? fill->TotalVertices() : 0 );
+            }
+        }
+
+        if( board->GetConnectivity().get() == builtConn && copper == builtCopper )
+            return;
+
+        board->BuildConnectivity();
+        builtConn = board->GetConnectivity().get();
+        builtCopper = copper;
+    };
+
     // every laid connection (not a pair's) through the gate
     auto gateLaid = [&]()
     {
         if( !qualityGate || dryRun )
             return;
 
-        board->BuildConnectivity();
+        buildConnectivity();
         board->GetConnectivity()->RecalculateRatsnest();   // the item links copperPath reads
+        NET_COPPER_GRAPHS graphs;
 
         for( size_t index = 0; index < jobs.size(); ++index )
         {
@@ -17964,7 +18476,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
             nlohmann::json& row = results[rowOf[index]];
             COPPER_PATH     path;
-            const std::string fault = qualityFault( index, path );
+            const std::string fault = qualityFault( index, path, &graphs );
 
             if( path.joined )
             {
@@ -17983,6 +18495,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                 continue;
             }
+
+            graphs.clear();
 
             if( !takeUpWay( index, path ) )
             {
@@ -18023,8 +18537,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         if( dryRun )
             return reopened;
 
-        board->BuildConnectivity();
-        std::shared_ptr<CONNECTIVITY_DATA> conn = board->GetConnectivity();
+        buildConnectivity();
+        COPPER_ISLANDS islands( board->GetConnectivity() );
 
         for( size_t index = 0; index < jobs.size(); ++index )
         {
@@ -18038,9 +18552,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             if( !row.value( "routed", false ) || !from || !to || from->Type() != PCB_PAD_T || to->Type() != PCB_PAD_T )
                 continue;
 
-            const auto joined = conn->GetConnectedItems( static_cast<BOARD_CONNECTED_ITEM*>( from ) );
-
-            if( std::find( joined.begin(), joined.end(), to ) == joined.end() )
+            if( !islands.Joined( from, to ) )
             {
                 done[index] = false;
                 row["routed"] = false;
@@ -18068,8 +18580,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         if( dryRun )
             return;
 
-        board->BuildConnectivity();
-        std::shared_ptr<CONNECTIVITY_DATA> conn = board->GetConnectivity();
+        buildConnectivity();
+        COPPER_ISLANDS islands( board->GetConnectivity() );
 
         for( size_t index = 0; index < jobs.size(); ++index )
         {
@@ -18085,9 +18597,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             if( !from || !to || from->Type() != PCB_PAD_T || to->Type() != PCB_PAD_T )
                 continue;
 
-            const auto joined = conn->GetConnectedItems( static_cast<BOARD_CONNECTED_ITEM*>( from ) );
-
-            if( std::find( joined.begin(), joined.end(), to ) == joined.end() )
+            if( !islands.Joined( from, to ) )
                 results[rowOf[index]]["cut_by"] = aStep;
         }
     };
@@ -20853,6 +21363,12 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                                          { "layer", str( board->GetLayerName( front.layer ) ) },
                                          { "way_out_mm", { { toMm( seg.A.x ), toMm( seg.A.y ) }, { toMm( seg.B.x ), toMm( seg.B.y ) } } },
                                          { "width_mm", toMm( front.shape.GetWidth() ) } } );
+
+                for( const auto& [net, pins] : front.yieldsTo )
+                {
+                    if( const NETINFO_ITEM* item = board->FindNet( net ) )
+                        row["list"].back()["lets_through"].push_back( str( UnescapeString( item->GetNetname() ) ) );
+                }
 
                 // a supply pin's way: whether other copper shuts it already (then a pair is not held to it)
                 if( front.supply )
@@ -23927,10 +24443,20 @@ namespace
 {
 /// @brief The shortest way (length along the tracks, then vias) through the net's copper from aFrom to aTo:
 /// pads, tracks, vias and zones touching; joined false when there is none
-COPPER_PATH copperPath( BOARD* aBoard, const BOARD_CONNECTED_ITEM* aFrom, const BOARD_CONNECTED_ITEM* aTo )
+COPPER_PATH copperPath( BOARD* aBoard, const BOARD_CONNECTED_ITEM* aFrom, const BOARD_CONNECTED_ITEM* aTo, NET_COPPER_GRAPHS* aGraphs )
 {
-    COPPER_PATH                                          out;
-    const NET_COPPER_GRAPH                               graph( aBoard, aFrom->GetNetCode() );
+    COPPER_PATH                             out;
+    std::shared_ptr<const NET_COPPER_GRAPH> shared = aGraphs ? ( *aGraphs )[aFrom->GetNetCode()] : nullptr;
+
+    if( !shared )
+    {
+        shared = std::make_shared<const NET_COPPER_GRAPH>( aBoard, aFrom->GetNetCode() );
+
+        if( aGraphs )
+            ( *aGraphs )[aFrom->GetNetCode()] = shared;
+    }
+
+    const NET_COPPER_GRAPH&                              graph = *shared;
     std::vector<const BOARD_CONNECTED_ITEM*>             node{ aFrom };
     std::map<const BOARD_CONNECTED_ITEM*, size_t>        id{ { aFrom, 0 } };
     std::vector<std::pair<double, int>>                  best{ { 0.0, 0 } };
@@ -28316,7 +28842,8 @@ KOPENAPI_REGISTER( "pcb_route",
                    "dia_mm, drill_mm), a failed row's blocked_by (what stands where it stopped or "
                    "could not start: pads, other nets' tracks / vias, rule areas barring tracks by rule_area name, uuid, layer), "
                    "totals (routed, length, vias, unrouted left), fronts (the ways out kept open, per part and kind - edge, inward, port, "
-                   "port_via, bus_via: ref, kind, count (one per layer), pads; full: list, each front's pad, layer, way_out_mm, width_mm; a supply or ground pin's: supply, shut and shut_by - another net's copper lies in that way already, so a pair is not held to it), "
+                   "port_via, bus_via: ref, kind, count (one per layer), pads; full: list, each front's pad, layer, way_out_mm, width_mm; a supply or ground pin's: supply, shut and shut_by - another net's copper lies in that way already, so a pair is not held to it; "
+                   "pair_tail: a waiting pair tail's way from its pad to its line, lets_through - the nets of pins whose every open way out it crosses, not walled out by it), "
                    "attempt_list (every router try in order: attempt, net, from, to, pass, kind, routed, ms, a failed try's reason, stopped_at_mm and via_room (stopped before a via: whether that via alone fits there), copper_hash - a hash of the "
                    "copper it laid, the same on every platform: two runs part at the first try whose hash differs) and "
                    "profile (attempts; clearance_lookups / rule_evaluations: the router's clearances past its caches and the design "

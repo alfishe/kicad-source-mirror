@@ -8,6 +8,7 @@
 #define KOPENAPI_PCB_H
 
 #include <filesystem>
+#include <array>
 #include <map>
 #include <memory>
 #include <optional>
@@ -139,9 +140,15 @@ std::filesystem::path KopenapiModelFile( const FOOTPRINT* aFootprint, const FP_3
 
 class BOARD;
 
-/// @brief The assembled board's box in mm (x, y on the board, z up from the top surface): outline,
-/// thickness and every shown 3D model; for framing 3D views
-bool KopenapiAssemblyBox( BOARD* aBoard, double aLo[3], double aHi[3] );
+/// @brief A box in mm: x, y on the board, z up from its top surface
+struct KOPENAPI_BOX3
+{
+    std::array<double, 3> lo;
+    std::array<double, 3> hi;
+};
+
+/// @brief The assembled board's boxes: the outline by the thickness, then each shown 3D model; for framing 3D views
+std::vector<KOPENAPI_BOX3> KopenapiAssemblyBoxes( BOARD* aBoard );
 
 /// @brief Re-applies the project's THT lead trim rule (when enabled) after footprints or their
 /// models changed.

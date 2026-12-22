@@ -13,6 +13,7 @@
 #include <wx/timer.h>
 #include <settings/kicad_settings.h>
 #include <settings/settings_manager.h>
+#include <kiplatform/app.h>
 #include <kiway.h>
 #include <kiway_player.h>
 #include <project.h>
@@ -25,7 +26,11 @@
 #include <wx/utils.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <string>
+#include <thread>
 #include <typeinfo>
 
 
@@ -83,6 +88,28 @@ KOPENAPI_REGISTER( "errors",
 /// and the top window closes after this answer has gone out.  Library editors with unsaved
 /// library changes always block: KiCad can only ask about those, and a question would hang the
 /// agent.
+/// @brief Env KICAD_OPENAPI_TEST_FAULTS=exit: the main thread stands still once the windows should close
+static bool exitFault()
+{
+    const char* env = std::getenv( "KICAD_OPENAPI_TEST_FAULTS" );
+    return env && std::string( env ) == "exit";
+}
+
+
+/// @brief Ends the process when closing has not after the limit. The documents are closed by then; a
+/// graphics driver can wait forever for its own threads while the canvas or the library goes.
+static void guardExit()
+{
+    std::thread(
+            []()
+            {
+                std::this_thread::sleep_for( exitFault() ? std::chrono::seconds( 3 ) : std::chrono::seconds( 30 ) );
+                KIPLATFORM::APP::TerminateWithCode( 0 );
+            } )
+            .detach();
+}
+
+
 /// @brief Close the top window (which ends the process) after this answer is written and no job
 /// runs any more
 static void closeTopWhenIdle()
@@ -99,6 +126,10 @@ static void closeTopWhenIdle()
                             return;
 
                         poll->Stop();
+                        guardExit();
+
+                        while( exitFault() )
+                            std::this_thread::sleep_for( std::chrono::seconds( 1 ) );
 
                         if( wxWindow* top = wxTheApp->GetTopWindow() )
                             top->Close( true );
@@ -173,7 +204,8 @@ static KOPENAPI_RESULT h_app_quit( KOPENAPI_CONTEXT& aCtx, const nlohmann::json&
 KOPENAPI_REGISTER( "app_quit",
                    "Quit KiCad (GUI) without any dialog: refuses while documents are unsaved unless "
                    "discard: true, which drops the changes (journal warnings) and closes the editors; a running job "
-                   "is stopped first (stopping_job: true) and the windows close when it has ended; "
+                   "is stopped first (stopping_job: true) and the windows close when it has ended; a process that "
+                   "cannot finish closing within 30 s is ended; "
                    "library editors with unsaved library changes always refuse. Headless: POST "
                    "/api/v1/shutdown (unsaved work is lost with a journal warning)",
                    R"json({"type":"object","properties":{"discard":{"type":"boolean","default":false}}})json"_json,

@@ -313,6 +313,11 @@ public:
     /// KOPENAPI_RETRY_LATER (stale schematic connectivity) is sent to the owner instead
     static bool MarkConcurrentReads( std::initializer_list<const char*> aNames );
 
+    /// @brief Methods that only touch what a canvas shows (like a paint): the main thread serves them
+    /// while a KopenapiCompute worker reads the documents
+    static bool MarkCanvasCalls( std::initializer_list<const char*> aNames );
+    bool        IsCanvasCall( const std::string& aName ) const;
+
     /// @brief Marked by MarkConcurrentReads and not by MarkEditing
     bool IsConcurrentRead( const std::string& aName ) const;
 
@@ -351,6 +356,7 @@ private:
     std::map<std::string, KOPENAPI_EVENT_TOPIC> m_eventTopics;
     std::set<std::string>                       m_editing;
     std::set<std::string>                       m_concurrentReads;
+    std::set<std::string>                       m_canvasCalls;
     std::set<std::string>                       m_loading;
 };
 

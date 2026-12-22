@@ -442,8 +442,11 @@ static KOPENAPI_RESULT openGui( KOPENAPI_CONTEXT& aCtx, const wxFileName& aBoard
     if( !frame )
         return KOPENAPI_RESULT::Error( 500, "could not create the PCB editor window" );
 
+    // KiCad keeps the name with '/' on every system: compared as paths, not as text
+    const bool same = wxFileName( frame->GetCurrentFileName() ).SameAs( aBoard );
+
     // another process holds it (or its project) open: refused here, never asked in a dialog
-    if( !KICAD_OPENAPI_SERVICE::OverrideLock() && frame->GetCurrentFileName() != aBoard.GetFullPath() )
+    if( !KICAD_OPENAPI_SERVICE::OverrideLock() && !same )
     {
         const wxString ownProject = aCtx.kiway ? aCtx.kiway->Prj().GetProjectFullName() : wxString();
 
@@ -454,9 +457,7 @@ static KOPENAPI_RESULT openGui( KOPENAPI_CONTEXT& aCtx, const wxFileName& aBoard
         }
     }
 
-    // the same file again (a reload): KiCad would find its own lock on it and refuse
-    const bool same = frame->GetCurrentFileName() == aBoard.GetFullPath();
-
+    // a reload: KiCad would find its own lock on the file and refuse
     if( same )
         frame->ReleaseFile();
 
@@ -472,6 +473,9 @@ static KOPENAPI_RESULT openGui( KOPENAPI_CONTEXT& aCtx, const wxFileName& aBoard
     frame->Iconize( false );
     frame->Show( true );
     frame->Raise();
+
+    // The first frame now, not by the canvas's timer: the next call may read or measure the picture
+    frame->GetCanvas()->ForceRefresh();
 
     return KOPENAPI_RESULT::Ok( documentStatus( aCtx ) );
 }

@@ -92,8 +92,6 @@ private:
         bool          forceShowFields = false;
         bool          padClearance = false;
         int           trackClearance = 0;
-        bool          highlight = false;
-        std::set<int> highlightNets;
         LSET          visibleLayers;
         LSET          enabledLayers;
 

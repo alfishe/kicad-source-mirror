@@ -1184,6 +1184,9 @@ struct FIELD
     wxString    property;   ///< property display name (spaces)
     PROGRAM     program;
     std::string builtin;    ///< uuid / kind / owner: what every row carries
+
+    /// the property per item type (nullptr: none by that name): the lookup by name is a scan
+    mutable std::map<TYPE_ID, PROPERTY_BASE*> byType = {};
 };
 
 
@@ -1397,7 +1400,8 @@ nlohmann::json fieldValue( const FIELD& aField, BOARD_ITEM* aItem, PCBEXPR_CONTE
         return v->AsDouble();
     }
 
-    if( const ZONE* zone = dynamic_cast<const ZONE*>( aItem ); zone && aField.property.CmpNoCase( wxS( "Layer" ) ) == 0 )
+    if( const ZONE* zone = aItem->Type() == PCB_ZONE_T ? static_cast<const ZONE*>( aItem ) : nullptr;
+        zone && aField.property.CmpNoCase( wxS( "Layer" ) ) == 0 )
     {
         nlohmann::json layers = nlohmann::json::array();
 
@@ -1412,9 +1416,16 @@ nlohmann::json fieldValue( const FIELD& aField, BOARD_ITEM* aItem, PCBEXPR_CONTE
     }
 
     PROPERTY_MANAGER& propMgr = PROPERTY_MANAGER::Instance();
-    PROPERTY_BASE*    property = propMgr.GetProperty( aItem, aField.property );
+    const TYPE_ID     type = TYPE_HASH( *aItem );
+    auto              known = aField.byType.find( type );
 
-    if( !property || !propMgr.IsAvailableFor( TYPE_HASH( *aItem ), property, aItem ) )
+    if( known == aField.byType.end() )
+        known = aField.byType.emplace( type, propMgr.GetProperty( type, aField.property ) ).first;
+
+    // a dynamic property is the item's own
+    PROPERTY_BASE* property = known->second ? known->second : propMgr.GetProperty( aItem, aField.property );
+
+    if( !property || !propMgr.IsAvailableFor( type, property, aItem ) )
         return nullptr;
 
     return propertyJson( aItem, property );
@@ -1978,11 +1989,11 @@ KOPENAPI_RESULT KopenapiPcbQuery( BOARD* aBoard, const nlohmann::json& aArgs )
                 }
             }
 
-            rows.push_back( row );
+            rows.push_back( std::move( row ) );
         }
 
         sortRows( rows, order );
-        answer["groups"] = rows;
+        answer["groups"] = std::move( rows );
     }
     else
     {
@@ -2036,13 +2047,13 @@ KOPENAPI_RESULT KopenapiPcbQuery( BOARD* aBoard, const nlohmann::json& aArgs )
                 for( size_t t = 0; t < terms.size(); ++t )
                     e[terms[t]] = (bool) matchedTerms[idx[i]][t];
 
-                row["explain"] = e;
+                row["explain"] = std::move( e );
             }
 
-            items.push_back( row );
+            items.push_back( std::move( row ) );
         }
 
-        answer["items"] = items;
+        answer["items"] = std::move( items );
         answer["next_cursor"] = offset + limit < idx.size() ? nlohmann::json( std::to_string( offset + limit ) )
                                                             : nlohmann::json();
 
@@ -2058,16 +2069,16 @@ KOPENAPI_RESULT KopenapiPcbQuery( BOARD* aBoard, const nlohmann::json& aArgs )
                 for( size_t t = 0; t < terms.size(); ++t )
                     e[terms[t]] = (bool) results[t];
 
-                row["explain"] = e;
-                nearby.push_back( row );
+                row["explain"] = std::move( e );
+                nearby.push_back( std::move( row ) );
             }
 
-            answer["near_misses"] = nearby;
+            answer["near_misses"] = std::move( nearby );
         }
     }
 
     answer["unknown"] = nlohmann::json::object();
     answer["timing_ms"] = { { "compile", compileMs }, { "scan", scanMs }, { "shape", msSince( t2 ) },
                             { "total", msSince( t0 ) } };
-    return KOPENAPI_RESULT::Ok( answer );
+    return KOPENAPI_RESULT::Ok( std::move( answer ) );
 }

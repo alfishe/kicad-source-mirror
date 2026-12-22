@@ -153,17 +153,26 @@ int NODE::GetClearance( const ITEM* aA, const ITEM* aB, bool aUseClearanceEpsilo
     if( aA->IsVirtual() || aB->IsVirtual() )
         return 0;
 
-    int rrClearance = m_ruleResolver->Clearance( aA, aB, aUseClearanceEpsilon );
-
-    if( aOpts.m_overrideClearance && ( rrClearance > 0 || aOpts.m_overrideExemptPairs ) )
+    // An override that covers the exempt pairs too does not depend on the rules: they are not asked.
+    // fixme: negative return value from clearance override lambda indicates return to default. Perhaps an enum or a constant
+    // for this case would be better here
+    if( aOpts.m_overrideClearance && aOpts.m_overrideExemptPairs )
     {
-        int overriddenClearance = aOpts.m_overrideClearance( aA, aB, CLEARANCE_ASPECT::ASP_DEFAULT );
-        
-        // fixme: negative return value from clearance override lambda indicates return to default. Perhaps an enum or a constant
-        // for this case would be better here
-        if( overriddenClearance < 0 ) 
-            return rrClearance;
-        else
+        const int overriddenClearance = aOpts.m_overrideClearance( aA, aB, CLEARANCE_ASPECT::ASP_DEFAULT );
+
+        if( overriddenClearance >= 0 )
+            return overriddenClearance;
+
+        return m_ruleResolver->Clearance( aA, aB, aUseClearanceEpsilon );
+    }
+
+    const int rrClearance = m_ruleResolver->Clearance( aA, aB, aUseClearanceEpsilon );
+
+    if( aOpts.m_overrideClearance && rrClearance > 0 )
+    {
+        const int overriddenClearance = aOpts.m_overrideClearance( aA, aB, CLEARANCE_ASPECT::ASP_DEFAULT );
+
+        if( overriddenClearance >= 0 )
             return overriddenClearance;
     }
 

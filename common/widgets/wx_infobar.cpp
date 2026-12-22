@@ -101,9 +101,9 @@ WX_INFOBAR::WX_INFOBAR( wxWindow* aParent, wxWindowID aWinid, bool aOverlay )
     SetForegroundColour( fg );
 
 #ifdef __WXMAC__
-    // Infobar is broken on Mac without the effects
+    // Infobar is broken on Mac without the effects; the main thread waits through the roll, so it is short
     SetShowHideEffects( wxSHOW_EFFECT_ROLL_TO_BOTTOM, wxSHOW_EFFECT_ROLL_TO_TOP );
-    SetEffectDuration( 200 );
+    SetEffectDuration( 10 );
 #else
     // Infobar freezes canvas on Windows with the effect, and GTK looks bad with it
     SetShowHideEffects( wxSHOW_EFFECT_NONE, wxSHOW_EFFECT_NONE );

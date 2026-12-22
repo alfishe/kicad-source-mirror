@@ -17,6 +17,7 @@
 #include <board.h>
 #include <class_draw_panel_gal.h>
 #include <frame_type.h>
+#include <gal/render_stats.h>
 #include <geometry/shape_line_chain.h>
 #include <kiway.h>
 #include <netclass.h>
@@ -778,9 +779,26 @@ void REPLAY::Redraw()
     }
 
     view->Update( m_overlay.get() );
+
+    // The buffer swap waits for the display, which is not the drawing's time
+    KIGFX::RENDER_STATS  own;
+    KIGFX::RENDER_STATS* collecting = KIGFX::RENDER_STATS::Active();
+
+    if( !collecting )
+        KIGFX::RENDER_STATS::SetActive( &own );
+
     m_frame->GetCanvas()->Refresh();
+
+    if( !collecting )
+        KIGFX::RENDER_STATS::SetActive( nullptr );
+
+    double swapMs = 0;
+
+    for( const KIGFX::RENDER_FRAME_STATS& frame : own.frames )
+        swapMs += frame.swap;
+
     ++m_draws;
-    m_drawUs = (long) std::chrono::duration_cast<std::chrono::microseconds>( CLOCK::now() - started ).count();
+    m_drawUs = (long) ( ( KIGFX::RENDER_STATS::Since( started ) - swapMs ) * 1000 );
 }
 
 
@@ -879,7 +897,9 @@ KOPENAPI_RESULT h_pcb_route_replay( KOPENAPI_CONTEXT& aCtx, const nlohmann::json
 
 void GridReplayAdvance()
 {
-    replay().Advance();
+    // off the main thread the replay's own timer moves it
+    if( wxThread::IsMain() )
+        replay().Advance();
 }
 
 
@@ -916,3 +936,5 @@ KOPENAPI_REGISTER( "pcb_route_replay",
                         "delta":{"type":"number","description":"steps to move from the current one"},
                         "rate":{"type":"number","description":"steps per second while playing; default the run in 20 s"}}})json"_json,
                    true, h_pcb_route_replay );
+
+static const bool s_canvasCalls = KOPENAPI_REGISTRY::MarkCanvasCalls( { "pcb_route_replay" } );

@@ -541,7 +541,11 @@ bool test::DRC_PROVIDER_DIFF_PAIR_COUPLING::Run()
                         default:
                             break;
                         }
+                    }
 
+                    // filed once, under both constraints of the item
+                    if( key.gapConstraint || key.uncoupledConstraint )
+                    {
                         if( refNet->GetNetCode() == key.netN )
                             dpRuleMatches[key].itemsN.insert( citem );
                         else

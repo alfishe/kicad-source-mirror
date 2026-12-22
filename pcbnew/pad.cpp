@@ -2925,6 +2925,19 @@ bool PAD::ViewLODCacheable( int aLayer, const KIGFX::VIEW* aView ) const
         return mode == UNCONNECTED_LAYER_MODE::KEEP_ALL || mode == UNCONNECTED_LAYER_MODE::START_END_ONLY;
     }
 
+    // The net highlight shows a pad on the layers below; the view keeps its answers across highlights
+    if( IsClearanceLayer( aLayer ) )
+        return static_cast<PCB_PAINTER*>( aView->GetPainter() )->GetSettings()->m_PadClearance;
+
+    if( IsPadCopperLayer( aLayer )
+        && ( m_padStack.UnconnectedLayerMode() == UNCONNECTED_LAYER_MODE::KEEP_ALL
+             || m_padStack.UnconnectedLayerMode() == UNCONNECTED_LAYER_MODE::START_END_ONLY ) )
+    {
+        const PCB_LAYER_ID copperLayer = ToLAYER_ID( aLayer - LAYER_PAD_COPPER_START );
+
+        return FlashLayer( copperLayer ) || GetPostMachiningKnockout( copperLayer ) > 0;
+    }
+
     return true;
 }
 
