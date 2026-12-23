@@ -4122,6 +4122,12 @@ void SCH_IO_GEDA::importHierarchicalSheet( const wxString& aSourceFile )
     {
         m_deferredSheets.push_back( { sheetPtr, fullPath } );
     }
+    else
+    {
+        SCH_SCREEN* emptyScreen = new SCH_SCREEN( m_schematic );
+        emptyScreen->SetFileName( fullPath );
+        sheetPtr->SetScreen( emptyScreen );
+    }
 }
 
 
@@ -4856,6 +4862,12 @@ SCH_SHEET* SCH_IO_GEDA::LoadSchematicFile( const wxString& aFileName, SCHEMATIC*
                                     RPT_SEVERITY_WARNING );
                         }
                     }
+                }
+                else
+                {
+                    SCH_SCREEN* emptyScreen = new SCH_SCREEN( m_schematic );
+                    emptyScreen->SetFileName( fn.GetFullPath() );
+                    subSheetPtr->SetScreen( emptyScreen );
                 }
 
                 sheetY += sheetSpacing;

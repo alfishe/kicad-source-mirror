@@ -3026,7 +3026,7 @@ void SCHEMATIC::CleanUpConnections( SCH_COMMIT* aCommit, SCH_CLEANUP_FLAGS aClea
         {
             SCH_SCREEN* screen = sheet.LastScreen();
 
-            if( cleanedScreens.insert( screen ).second )
+            if( screen && cleanedScreens.insert( screen ).second )
             {
                 screen->BumpConnectivityRevision();
                 CleanUp( aCommit, screen );

@@ -1032,6 +1032,21 @@ find_package( wxWidgets ${wxWidgets_REQ_VERSION} COMPONENTS gl aui adv html core
 # Include wxWidgets macros.
 include( ${wxWidgets_USE_FILE} )
 
+# Put cmake/wx_compat/debug.h.in in front of wx/debug.h
+foreach( _wx_dir ${wxWidgets_INCLUDE_DIRS} )
+    if( EXISTS "${_wx_dir}/wx/debug.h" )
+        file( TO_CMAKE_PATH "${_wx_dir}/wx/debug.h" WX_REAL_DEBUG_H )
+        break()
+    endif()
+endforeach()
+
+if( NOT WX_REAL_DEBUG_H )
+    message( FATAL_ERROR "wx/debug.h not found in: ${wxWidgets_INCLUDE_DIRS}" )
+endif()
+
+configure_file( ${CMAKE_SOURCE_DIR}/cmake/wx_compat/debug.h.in ${CMAKE_BINARY_DIR}/wx_compat/wx/debug.h @ONLY )
+include_directories( BEFORE ${CMAKE_BINARY_DIR}/wx_compat )
+
 # Detect wxWidgets port being used
 if( wxWidgets_FIND_STYLE STREQUAL "win32" )
     string(REGEX MATCH "(msw|qt|gtk)" KICAD_WX_PORT "${WX_CONFIGURATION}")

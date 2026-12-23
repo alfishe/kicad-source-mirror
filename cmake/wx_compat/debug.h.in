@@ -1,0 +1,25 @@
+/*
+ * Found before the wxWidgets header of the same name, which it includes.
+ *
+ * wxWidgets 3.3 and later wrap the body of wxCHECK2_MSG in do { } while( 0 ), so a `continue` or `break` passed as the
+ * operation only leaves the macro: the check reports and then goes on into the code it guards.  This is the 3.2 form,
+ * in which the operation acts on the caller's loop.  wxCHECK, wxCHECK_MSG, wxCHECK_RET and wxCHECK2 are built on it.
+ */
+#include "@WX_REAL_DEBUG_H@"
+
+#ifndef KICAD_WX_COMPAT_DEBUG_H
+#define KICAD_WX_COMPAT_DEBUG_H
+
+#undef wxCHECK2_MSG
+#define wxCHECK2_MSG( cond, op, msg )                                                                                 \
+    if( cond )                                                                                                        \
+    {                                                                                                                 \
+    }                                                                                                                 \
+    else                                                                                                              \
+    {                                                                                                                 \
+        wxFAIL_COND_MSG( #cond, msg );                                                                                \
+        op;                                                                                                           \
+    }                                                                                                                 \
+    struct wxMAKE_UNIQUE_NAME( wxDummyCheckStruct ) /* to force a semicolon */
+
+#endif

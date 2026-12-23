@@ -40,6 +40,7 @@
 #include <richio.h>
 #include <string_utils.h>
 #include <algorithm>
+#include <set>
 
 
 // Files are found in this order: foo/amp.asy, then bar/amp.asy.
@@ -126,6 +127,10 @@ void LTSPICE_SCHEMATIC::Load( SCHEMATIC* aSchematic, SCH_SHEET* aRootSheet, cons
 
     wxString              rootElementName = aLibraryFileName.GetName().Lower();
     std::vector<wxString> uniqueAscNameKeys;
+    std::vector<wxString> openAscNameKeys; // the sheets being collected, outermost first
+
+    // A sheet and a symbol in it that is the sheet itself or one that holds it
+    std::set<std::pair<wxString, wxString>> recursiveBlocks;
 
     std::function<void( const wxString& )> collectHierarchy;
     collectHierarchy = [&]( const wxString& aAscNameKey )
@@ -142,14 +147,16 @@ void LTSPICE_SCHEMATIC::Load( SCHEMATIC* aSchematic, SCH_SHEET* aRootSheet, cons
         wxString buffer = SafeReadFile( m_ascNamesMap.at( aAscNameKey ), wxS( "r" ) );
         m_ascFileCache[m_ascNamesMap.at( aAscNameKey )] = buffer;
 
+        openAscNameKeys.push_back( aAscNameKey );
+
         std::vector<LTSPICE_FILE> newSubSchematicElements = GetSchematicElements( buffer );
 
         for( LTSPICE_FILE& newSubSchematicElement : newSubSchematicElements )
         {
             wxString asyKey = getShortestKey( m_asyNamesMap, newSubSchematicElement.ElementName );
 
-            if( alg::contains( uniqueAscNameKeys, asyKey ) )
-                continue;
+            if( alg::contains( openAscNameKeys, asyKey ) )
+                recursiveBlocks.emplace( aAscNameKey, asyKey );
 
             if( asyKey.IsEmpty() )
                 continue;
@@ -157,9 +164,14 @@ void LTSPICE_SCHEMATIC::Load( SCHEMATIC* aSchematic, SCH_SHEET* aRootSheet, cons
             wxString asyBuffer = SafeReadFile( m_asyNamesMap.at( asyKey ), wxS( "r" ) );
             m_asyFileCache[m_asyNamesMap.at( asyKey )] = asyBuffer;
 
+            if( alg::contains( uniqueAscNameKeys, asyKey ) )
+                continue;
+
             if( IsAsySubsheet( asyBuffer ) )
                 collectHierarchy( asyKey );
         }
+
+        openAscNameKeys.pop_back();
     };
 
     collectHierarchy( rootElementName );
@@ -195,6 +207,13 @@ void LTSPICE_SCHEMATIC::Load( SCHEMATIC* aSchematic, SCH_SHEET* aRootSheet, cons
 
         LTSPICE_SCHEMATIC::LT_ASC& ascFile = parsedAscFiles[m_ascNamesMap[elementName]];
         SCH_SCREEN*                screen = mapOfScreens[elementName];
+
+        // A demo circuit is often named like the part it shows: such a block stays a symbol
+        for( LT_SYMBOL& symbol : ascFile.Symbols )
+        {
+            if( recursiveBlocks.contains( { elementName, symbol.AsyKey } ) )
+                symbol.AsyKey.clear();
+        }
 
         const int grid = schIUScale.MilsToIU( 50 );
         const int margin = grid * 10;
@@ -912,7 +931,7 @@ LTSPICE_SCHEMATIC::LT_SYMBOL LTSPICE_SCHEMATIC::MakeDummySymbol( const wxString&
     LT_SYMBOL lt_symbol;
 
     lt_symbol.Name = aAscFileName;
-    lt_symbol.AsyKey = aAscFileName.Lower();
+    lt_symbol.AsyKey.clear(); // no .asy: never a sub-sheet, even when it is named like the schematic
     lt_symbol.SymbolType = LTSPICE_SCHEMATIC::SYMBOLTYPE::CELL;
     lt_symbol.SymbolOrientation = LTSPICE_SCHEMATIC::ORIENTATION::R0;
 

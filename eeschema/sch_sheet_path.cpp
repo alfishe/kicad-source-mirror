@@ -1195,6 +1195,15 @@ void SCH_SHEET_LIST::BuildSheetList( SCH_SHEET* aSheet, bool aCheckIntegrity )
                 wxCHECK2_MSG( sheet->GetFileName() != aSheet->GetFileName(), continue,
                               wxT( "Recursion prevented in SCH_SHEET_LIST::BuildSheetList" ) );
 
+                // The same through other sheets, or under another file name
+                bool onPath = false;
+
+                for( size_t i = 0; i < m_currentSheetPath.size() && !onPath; ++i )
+                    onPath = sheet->GetScreen() && m_currentSheetPath.at( i )->GetScreen() == sheet->GetScreen();
+
+                if( onPath )
+                    continue;
+
                 BuildSheetList( sheet, false );
             }
         }

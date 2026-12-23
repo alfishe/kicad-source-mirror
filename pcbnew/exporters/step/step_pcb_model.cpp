@@ -145,6 +145,7 @@
 #include <Geom_BSplineCurve.hxx>
 #include <Geom_Curve.hxx>
 #include <Geom_Plane.hxx>
+#include <Geom_Surface.hxx>
 #include <Geom_TrimmedCurve.hxx>
 #include <Geom2d_BSplineCurve.hxx>
 #include <NCollection_Array1.hxx>
@@ -3711,8 +3712,11 @@ static bool repairImportedShape( const TopoDS_Shape& aShape )
     {
         const TopoDS_Face& face = TopoDS::Face( faces.Current() );
 
-        // A plane projects a fresh pcurve on every query and never stores one
-        if( BRep_Tool::Surface( face )->IsKind( STANDARD_TYPE( Geom_Plane ) ) )
+        const Handle( Geom_Surface ) surface = BRep_Tool::Surface( face );
+
+        // A tessellated face (AP242) has a mesh and no surface.  A plane projects a fresh pcurve on every query and
+        // never stores one
+        if( surface.IsNull() || surface->IsKind( STANDARD_TYPE( Geom_Plane ) ) )
             continue;
 
         for( TopExp_Explorer edges( face, TopAbs_EDGE ); edges.More(); edges.Next() )
