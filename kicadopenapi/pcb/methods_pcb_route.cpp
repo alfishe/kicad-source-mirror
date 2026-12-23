@@ -15037,11 +15037,15 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             // apart: two parts not side by side): the coupled part stays, each net's airwire is then
             // routed alone from its far pad to the end of the pair's line
             std::map<int, std::pair<PCB_TRACK*, VECTOR2I>> pairEnds;   // net code -> its line's open end
+            std::map<int, const PAD*>                      pairAims;   // net code -> the pad the pair was laid toward
 
             if( pairOk && !dryRun && job.to && other.to )
             {
                 for( JOB* mine : { &job, &other } )
                 {
+                    // the line that got there too: splitPairBack cuts both back
+                    pairAims[mine->from->GetNetCode()] = pairReversed ? mine->from : dynamic_cast<PAD*>( mine->to.get() );
+
                     const auto joined = board->GetConnectivity()->GetConnectedItems( mine->from );
 
                     if( std::find( joined.begin(), joined.end(), mine->to ) != joined.end() )
@@ -15121,8 +15125,9 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                         pairLineEnds.insert( track->m_Uuid );
 
                     // the tail's way from its pad to its line's end is kept open while it waits, as a pad's
-                    // way out is: other nets' routes laid meanwhile keep off it
-                    if( escapesOn && !rail && farPad->IsOnLayer( track->GetLayer() ) )
+                    // way out is: other nets' routes laid meanwhile keep off it. Not another pad of the net (a
+                    // connector's second pin beside the first): its straight way there crosses the board for nothing
+                    if( escapesOn && !rail && farPad == pairAims[farPad->GetNetCode()] && farPad->IsOnLayer( track->GetLayer() ) )
                     {
                         const int neck = neckFor( farPad, track );
 
