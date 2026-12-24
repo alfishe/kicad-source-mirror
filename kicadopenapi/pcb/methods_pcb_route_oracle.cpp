@@ -730,6 +730,30 @@ static KOPENAPI_RESULT oracleRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
     for( BOARD_CONNECTED_ITEM* item : conn->GetConnectedItems( from ) )
         islandA.insert( item );
 
+    // copper of the net named by the caller: pieces a pour joins while its fill is out
+    auto addItems = [&]( const char* aKey, std::set<const BOARD_ITEM*>& aIsland )
+    {
+        for( const nlohmann::json& id : aArgs.value( aKey, nlohmann::json::array() ) )
+        {
+            auto* item = id.is_string() ? dynamic_cast<BOARD_CONNECTED_ITEM*>( board->ResolveItem( KIID( id.get<std::string>() ), true ) )
+                                        : nullptr;
+
+            if( !item || item->GetNetCode() != net || aIsland.count( item ) )
+                continue;
+
+            aIsland.insert( item );
+
+            for( BOARD_CONNECTED_ITEM* joined : conn->GetConnectedItems( item ) )
+                aIsland.insert( joined );
+        }
+    };
+
+    addItems( "start_items", islandA );
+    addItems( "goal_items", islandB );
+
+    if( std::any_of( islandB.begin(), islandB.end(), [&]( const BOARD_ITEM* aItem ) { return islandA.count( aItem ) > 0; } ) )
+        return KOPENAPI_RESULT::Ok( { { "verdict", "connected" }, { "reason", "the start's copper and goal_items are joined already" } } );
+
     if( to )
     {
         islandB.insert( to );
@@ -737,7 +761,7 @@ static KOPENAPI_RESULT oracleRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
         for( BOARD_CONNECTED_ITEM* item : conn->GetConnectedItems( to ) )
             islandB.insert( item );
     }
-    else
+    else if( islandB.empty() )
     {
         // no target named: any copper of the net off the start's island
         for( BOARD_CONNECTED_ITEM* item : conn->GetNetItems( net, { PCB_PAD_T, PCB_TRACE_T, PCB_ARC_T, PCB_VIA_T } ) )
@@ -2113,6 +2137,8 @@ KOPENAPI_REGISTER( "pcb_route_oracle",
                         "max_detour":{"type":"number","exclusiveMinimum":0,"description":"length at most this times the straight way between the pads plus detour_slack_mm"},
                         "detour_slack_mm":{"type":"number","minimum":0,"default":5},
                         "to":{"type":"string","description":"pad REF.NUMBER of the same net; without it any copper of the net off from's island"},
+                        "start_items":{"type":"array","items":{"type":"string"},"description":"uuids of copper of the net that counts as from's island too (joined to it by a pour whose fill is out)"},
+                        "goal_items":{"type":"array","items":{"type":"string"},"description":"uuids of copper of the net: without to, the path ends on it (and what is joined to it), not on any copper of the net"},
                         "net":{"type":"string","description":"without from / to: the net's first pad whose island is not the whole net, to the rest"},
                         "width_mm":{"type":"number","exclusiveMinimum":0},
                         "via_mm":{"type":"number","exclusiveMinimum":0},

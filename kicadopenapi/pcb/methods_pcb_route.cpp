@@ -5485,7 +5485,7 @@ struct COPPER_PATH
 using NET_COPPER_GRAPHS = std::map<int, std::shared_ptr<const NET_COPPER_GRAPH>>;
 
 COPPER_PATH       copperPath( BOARD* aBoard, const BOARD_CONNECTED_ITEM* aFrom, const BOARD_CONNECTED_ITEM* aTo,
-                              NET_COPPER_GRAPHS* aGraphs = nullptr );
+                              NET_COPPER_GRAPHS* aGraphs = nullptr, const VECTOR2I* aToPos = nullptr );
 std::vector<KIID> copperOnlyFor( BOARD* aBoard, const COPPER_PATH& aPath, const BOARD_CONNECTED_ITEM* aFrom,
                                  const BOARD_CONNECTED_ITEM* aTo );
 }
@@ -5690,6 +5690,316 @@ constexpr size_t ROUTE_LIST_CAP = 100;
 static KOPENAPI_RESULT routeOrBranch( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs );
 
 
+/// @brief The nets with a filled pour and their open connections before a pcb_route call
+struct POUR_BASE
+{
+    bool                     watch = false;
+    std::map<int, int>       open;    ///< by net code
+    std::set<int>            laid;    ///< nets with unlocked copper older than the call
+};
+
+
+static int openOfNet( BOARD* aBoard, int aNet )
+{
+    const RN_NET* rn = aBoard->GetConnectivity()->GetRatsnestForNet( aNet );
+    return rn ? (int) rn->GetEdges().size() : 0;
+}
+
+
+static POUR_BASE pourBase( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
+{
+    POUR_BASE                    base;
+    std::shared_ptr<PCB_CONTEXT> context = KopenapiPcbContext( aCtx );
+
+    if( !context || guiRouting() || aArgs.value( "zones", std::string( "refill" ) ) != "refill" )
+        return base;
+
+    BOARD* board = context->GetBoard();
+    KopenapiUnrouted( board );
+
+    for( ZONE* zone : board->Zones() )
+    {
+        if( zone->IsFilled() && !zone->GetIsRuleArea() && !zone->IsTeardropArea() && zone->GetNetCode() > 0 )
+            base.open[zone->GetNetCode()] = openOfNet( board, zone->GetNetCode() );
+    }
+
+    for( const PCB_TRACK* track : board->Tracks() )
+    {
+        if( !track->IsLocked() )
+            base.laid.insert( track->GetNetCode() );
+    }
+
+    base.watch = !base.open.empty();
+    return base;
+}
+
+
+/// @brief The pours a pcb_route call cut in pieces: the refill goes round the call's tracks, and pads the pour
+/// alone joined are apart. The pieces are joined by tracks: first moving nothing, then with the routes of the call
+/// itself movable (all routed again or put back); what stays open is a failed connection of the answer
+static void joinCutPours( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs, const POUR_BASE& aBase, KOPENAPI_RESULT& aResult )
+{
+    const nlohmann::json failedOf = aResult.body.value( "failed_by_net", nlohmann::json::object() );
+    aResult.body.erase( "failed_by_net" );
+
+    std::shared_ptr<PCB_CONTEXT> context = KopenapiPcbContext( aCtx );
+
+    if( aResult.status != 200 || !aBase.watch || !context || !aResult.body.contains( "results" ) || KopenapiJobDiscard() )
+        return;
+
+    const auto started = std::chrono::steady_clock::now();
+    BOARD*     board = context->GetBoard();
+
+    auto nameOf = [&]( int aNet ) { return str( UnescapeString( board->FindNet( aNet )->GetNetname() ) ); };
+
+    // open connections of each poured net that are neither older than the call nor a connection the call failed
+    auto cutNets = [&]()
+    {
+        std::map<int, int> cut;
+        KopenapiUnrouted( board );
+
+        for( const auto& [net, before] : aBase.open )
+        {
+            const std::string name = nameOf( net );
+            const int known = failedOf.contains( name ) ? failedOf[name].get<int>() : before;
+
+            if( const int more = openOfNet( board, net ) - known; more > 0 )
+                cut[net] = more;
+        }
+
+        return cut;
+    };
+
+    const std::map<int, int> cutAtFirst = cutNets();
+
+    if( cutAtFirst.empty() )
+        return;
+
+    constexpr int      MAX_ROUNDS = 4;
+    const bool         join = aArgs.value( "pour_cuts", std::string( "join" ) ) == "join";
+    std::map<int, int> left = cutAtFirst;
+    std::map<std::string, std::string> why;
+    double             length = 0;
+    int                vias = 0, rounds = 0;
+    nlohmann::json     rerouted = nlohmann::json::array();
+    nlohmann::json     movable = nlohmann::json::array();
+    bool               moving = false;
+
+    // copper older than the call stays: only nets the call laid whole
+    for( const auto& [name, n] : failedOf.items() )
+    {
+        const NETINFO_ITEM* info = KopenapiFindNet( board, name );
+
+        if( info && !aBase.laid.count( info->GetNetCode() ) && !aBase.open.count( info->GetNetCode() ) )
+            movable.push_back( name );
+    }
+
+    auto total = []( const std::map<int, int>& aCut )
+    { return std::accumulate( aCut.begin(), aCut.end(), 0, []( int aSum, const auto& aNet ) { return aSum + aNet.second; } ); };
+
+    while( join && !left.empty() && rounds < MAX_ROUNDS && !KopenapiJobCancelled() )
+    {
+        nlohmann::json args = aArgs;
+
+        for( const char* key : { "from", "record", "stage", "bus", "bus_layer", "bus_paths", "ports", "lanes", "attempts", "trace_attempt",
+                                 "trace_last", "movable_nets", "step_ms", "variants", "strategies", "list_limit", "warm",
+                                 "history", "capacity", "corridor", "stop_on_plateau_s" } )
+        {
+            args.erase( key );
+        }
+
+        args["engine"] = "pns";
+        args["dry_run"] = false;
+        args["full"] = true;
+
+        if( moving )
+            args["movable_nets"] = movable;
+        else
+            args.erase( "rip_up_scope" );
+
+        args["nets"] = nlohmann::json::array();
+
+        for( const auto& [net, n] : left )
+            args["nets"].push_back( nameOf( net ) );
+
+        const KOPENAPI_RESULT joined = pcbRoute( aCtx, args, nullptr, true );
+
+        if( joined.status != 200 )
+        {
+            for( const auto& [net, n] : left )
+                why[nameOf( net )] = joined.body.dump();
+
+            break;
+        }
+
+        rounds++;
+        length += joined.body.value( "length_mm", 0.0 );
+        vias += joined.body.value( "vias", 0 );
+        why.clear();
+
+        for( const nlohmann::json& row : joined.body.value( "results", nlohmann::json::array() ) )
+        {
+            if( !row.value( "routed", false ) && row.contains( "net" ) )
+                why.emplace( row["net"].get<std::string>(), row.value( "reason", std::string() ) );
+        }
+
+        for( const nlohmann::json& route : joined.body.value( "rip_up", nlohmann::json::object() )
+                                                   .value( "earlier_routes_rerouted", nlohmann::json::array() ) )
+        {
+            rerouted.push_back( route );
+        }
+
+        const std::map<int, int> now = cutNets();
+        const bool               better = total( now ) < total( left );
+        left = now;
+
+        if( better )
+            continue;
+
+        if( moving || movable.empty() )
+            break;
+
+        moving = true;
+    }
+
+    CONNECTIVITY_DATA& conn = *board->GetConnectivity();
+
+    auto padName = []( const PAD* aPad )
+    { return str( aPad->GetParentFootprint()->GetReference() ) + "." + str( aPad->GetNumber() ); };
+
+    // the pad of an anchor's piece nearest to it
+    auto endOf = [&]( const std::shared_ptr<const CN_ANCHOR>& aEnd ) -> nlohmann::json
+    {
+        BOARD_CONNECTED_ITEM* item = aEnd->Parent();
+        const PAD*            best = dynamic_cast<PAD*>( item );
+
+        for( BOARD_CONNECTED_ITEM* other : best ? std::vector<BOARD_CONNECTED_ITEM*>() : conn.GetConnectedItems( item ) )
+        {
+            const PAD* pad = dynamic_cast<const PAD*>( other );
+
+            if( pad && ( !best || ( pad->GetPosition() - aEnd->Pos() ).SquaredEuclideanNorm()
+                                          < ( best->GetPosition() - aEnd->Pos() ).SquaredEuclideanNorm() ) )
+                best = pad;
+        }
+
+        return best ? nlohmann::json( padName( best ) ) : nlohmann::json( "copper" );
+    };
+
+    nlohmann::json& body = aResult.body;
+    nlohmann::json& results = body["results"];
+    nlohmann::json  netsOut = nlohmann::json::array();
+    int             failed = 0;
+
+    for( const auto& [net, cut] : cutAtFirst )
+    {
+        const std::string name = nameOf( net );
+        const int         open = left.count( net ) ? left[net] : 0;
+        netsOut.push_back( { { "net", name }, { "cut", cut }, { "left", open } } );
+
+        const RN_NET* rn = conn.GetRatsnestForNet( net );
+        int           told = 0;
+
+        for( const CN_EDGE& edge : rn ? rn->GetEdges() : std::vector<CN_EDGE>() )
+        {
+            if( told == open || !edge.GetSourceNode() || !edge.GetTargetNode() )
+                continue;
+
+            const VECTOR2I a = edge.GetSourceNode()->Pos(), b = edge.GetTargetNode()->Pos();
+            std::string    reason = "the pour of " + name + " is cut by the call's routes";
+
+            if( !join )
+                reason += " (pour_cuts report: not joined)";
+            else if( why.count( name ) )
+                reason += ", no track joins the pieces: " + why[name];
+            else
+                reason += rounds ? ", a track that joins two pieces cuts it again" : ", the call ended before they were joined";
+
+            nlohmann::json row = { { "net", name }, { "from", endOf( edge.GetSourceNode() ) }, { "to", endOf( edge.GetTargetNode() ) },
+                                   { "routed", false }, { "pour_cut", true }, { "reason", reason },
+                                   { "gap", { { "from_mm", { toMm( a.x ), toMm( a.y ) } }, { "to_mm", { toMm( b.x ), toMm( b.y ) } } } } };
+            results.insert( results.begin() + told, std::move( row ) );
+            told++;
+        }
+
+        failed += open;
+    }
+
+    // the call's rows of the routes moved for a pour: as they lie now
+    for( const nlohmann::json& route : rerouted )
+    {
+        for( nlohmann::json& row : results )
+        {
+            if( row.value( "routed", false ) && row.value( "net", std::string() ) == route.value( "net", std::string() )
+                && row.value( "from", std::string() ) == route.value( "from", std::string() )
+                && row.value( "to", std::string() ) == route.value( "to", std::string() ) )
+            {
+                row["length_mm"] = route.value( "length_mm", 0.0 );
+                row["vias"] = route.value( "vias", 0 );
+                row["rerouted_for_pour"] = route.value( "for", std::string() );
+                row.erase( "via_list" );
+            }
+        }
+    }
+
+    // connections of the call the refill parted and the joining tracks joined again
+    auto itemAt = [&]( int aNet, const VECTOR2I& aAt ) -> BOARD_CONNECTED_ITEM*
+    {
+        for( BOARD_CONNECTED_ITEM* item : conn.GetNetItems( aNet, { PCB_PAD_T, PCB_VIA_T, PCB_TRACE_T, PCB_ARC_T } ) )
+        {
+            if( item->HitTest( aAt, 1 ) )
+                return item;
+        }
+
+        return nullptr;
+    };
+
+    int again = 0;
+
+    for( nlohmann::json& row : results )
+    {
+        const NETINFO_ITEM* info = row.value( "parted_by_refill", false ) ? KopenapiFindNet( board, row.value( "net", std::string() ) ) : nullptr;
+
+        if( !info || !row.contains( "to_at_mm" ) )
+            continue;
+
+        BOARD_CONNECTED_ITEM* from = nullptr;
+
+        for( BOARD_CONNECTED_ITEM* item : conn.GetNetItems( info->GetNetCode(), { PCB_PAD_T } ) )
+        {
+            if( padName( static_cast<PAD*>( item ) ) == row.value( "from", std::string() ) )
+                from = item;
+        }
+
+        BOARD_CONNECTED_ITEM* to = itemAt( info->GetNetCode(), VECTOR2I( pcbIUScale.mmToIU( row["to_at_mm"][0].get<double>() ),
+                                                                         pcbIUScale.mmToIU( row["to_at_mm"][1].get<double>() ) ) );
+
+        if( !from || !to )
+            continue;
+
+        const std::vector<BOARD_CONNECTED_ITEM*> joined = conn.GetConnectedItems( from );
+
+        if( std::find( joined.begin(), joined.end(), to ) != joined.end() )
+        {
+            row["routed"] = true;
+            row.erase( "reason" );
+            row.erase( "parted_by_refill" );
+            again++;
+        }
+    }
+
+    body["connections"] = body.value( "connections", 0 ) + failed;
+    body["failed"] = body.value( "failed", 0 ) + failed - again;
+    body["routed"] = body.value( "routed", 0 ) + again;
+
+    if( body.contains( "results_total" ) )
+        body["results_total"] = body["results_total"].get<int>() + failed;
+
+    body.update( KopenapiUnroutedJson( board ) );
+    body["pour_cuts"] = { { "nets", netsOut }, { "rounds", rounds }, { "rerouted", rerouted }, { "length_mm", std::round( length * 1000.0 ) / 1000.0 }, { "vias", vias },
+                          { "ms", std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - started ).count() } };
+}
+
+
 /// @brief pns dry run: the call routed for real, every pass (rip-up, clean-up, stub sweep, refill),
 /// then the board taken back to where the call found it; the answer is what applying would give
 static KOPENAPI_RESULT pnsDryRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
@@ -5704,7 +6014,9 @@ static KOPENAPI_RESULT pnsDryRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
     nlohmann::json args = aArgs;
     args["dry_run"] = false;
 
+    const POUR_BASE base = pourBase( aCtx, args );
     KOPENAPI_RESULT result = pcbRoute( aCtx, args, nullptr, true );
+    joinCutPours( aCtx, args, base, result );
     KOPENAPI_RESULT back = history.TrialRestore( aCtx );
 
     if( back.status != 200 )
@@ -5980,7 +6292,8 @@ static KOPENAPI_RESULT h_pcb_route( KOPENAPI_CONTEXT& aCtx, const nlohmann::json
     if( aArgs.value( "dry_run", false ) && aArgs.value( "engine", std::string( "pns" ) ) == "pns" && !aArgs.contains( "from" ) )
         return pnsDryRun( aCtx, aArgs );
 
-    nlohmann::json rivers;
+    const POUR_BASE base = aArgs.value( "dry_run", false ) ? POUR_BASE() : pourBase( aCtx, aArgs );
+    nlohmann::json  rivers;
     std::set<KIID> beforeRivers;
 
     // a call with its own plan for the buses (bus, bus_paths given, ports, lanes) keeps it; bus_paths floorplan
@@ -6053,6 +6366,8 @@ static KOPENAPI_RESULT h_pcb_route( KOPENAPI_CONTEXT& aCtx, const nlohmann::json
 
     if( rivers.is_array() && !rivers.empty() )
         riverAnswer( aCtx, rivers, result );
+
+    joinCutPours( aCtx, aArgs, base, result );
 
     // job_cancel {apply: false} / {keep: true}: what was laid so far goes, whichever pass laid it (pair
     // trunks and pns passes write as they go, around a grid stage that wrote nothing)
@@ -7112,6 +7427,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         bool                  gap = false;
         KIID                  startId = niluuid;
         VECTOR2I              startPos;
+        /// a target that is no pad: the copper of either end's piece with the pours filled (uuids)
+        std::shared_ptr<const std::vector<KIID>> fromPiece, toPiece;
     };
 
     std::vector<JOB> jobs;
@@ -7318,6 +7635,29 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             }
         };
 
+        // the net's pieces with the pours filled, each read once
+        std::map<const BOARD_ITEM*, std::shared_ptr<const std::vector<KIID>>> pieces;
+
+        auto pieceOf = [&]( BOARD_CONNECTED_ITEM* aItem ) -> std::shared_ptr<const std::vector<KIID>>
+        {
+            if( auto it = pieces.find( aItem ); it != pieces.end() )
+                return it->second;
+
+            auto                               piece = std::make_shared<std::vector<KIID>>();
+            std::vector<BOARD_CONNECTED_ITEM*> items = connectivity->GetConnectedItems( aItem );
+            items.push_back( aItem );
+
+            for( const BOARD_CONNECTED_ITEM* item : items )
+            {
+                if( item->Type() != PCB_ZONE_T )
+                    piece->push_back( item->m_Uuid );
+
+                pieces[item] = piece;
+            }
+
+            return piece;
+        };
+
         for( const CN_EDGE& edge : rn->GetEdges() )
         {
             std::shared_ptr<const CN_ANCHOR> a = edge.GetSourceNode(), b = edge.GetTargetNode();
@@ -7393,6 +7733,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     JOB job{ rules, pb, rules->m_Uuid, pb->m_Uuid, posB, (double) ( posB - posA ).EuclideanNorm(), name, power };
                     job.gap = true;
                     job.startId = pa->m_Uuid;
+                    job.fromPiece = pieceOf( pa );
+                    job.toPiece = pieceOf( pb );
                     job.startPos = posA;
                     jobs.push_back( std::move( job ) );
                 }
@@ -7402,6 +7744,12 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
             jobs.push_back( { static_cast<PAD*>( pa ), pb, pa->m_Uuid, pb->m_Uuid, posB,
                               (double) ( posB - posA ).EuclideanNorm(), name, power } );
+
+            if( pb->Type() != PCB_PAD_T )
+            {
+                jobs.back().fromPiece = pieceOf( pa );
+                jobs.back().toPiece = pieceOf( pb );
+            }
         }
     }
 
@@ -13408,7 +13756,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         if( !from || !to || ( job.gap && from == job.from ) )
             return {};
 
-        aPath = copperPath( board, from, to, aGraphs );
+        aPath = copperPath( board, from, to, aGraphs, &job.toPos );
 
         if( !aPath.joined )
             return {};
@@ -18642,7 +18990,19 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             args["layers"].push_back( str( board->GetLayerName( l ) ) );
 
         if( !padName( job.to ).empty() )
+        {
             args["to"] = padName( job.to );
+        }
+        else if( job.toPiece && !job.toPiece->empty() )
+        {
+            for( const auto& [key, piece] : { std::pair( "start_items", job.fromPiece ), std::pair( "goal_items", job.toPiece ) } )
+            {
+                args[key] = nlohmann::json::array();
+
+                for( const KIID& id : *piece )
+                    args[key].push_back( id.AsStdString() );
+            }
+        }
 
         // the gate's limits: the oracle looks for a path within them before offering one over
         if( qualityGate )
@@ -18719,6 +19079,27 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         row["oracle_args"] = args;
         row["oracle_args"].erase( "kept_ways" );
         row["oracle_args"]["kept_ways"] = kept.size();
+
+        for( const char* key : { "start_items", "goal_items" } )
+        {
+            if( args.contains( key ) )
+                row["oracle_args"][key] = args[key].size();
+        }
+
+        // its two pieces are joined already: by a route of this call, or by one and a pour
+        if( said == "connected" && args.contains( "goal_items" ) )
+        {
+            done[index] = true;
+            row["routed"] = true;
+            row["joined_by_earlier_route"] = true;
+            row["length_mm"] = 0.0;
+            row["vias"] = 0;
+
+            for( const char* key : { "reason", "violations", "stopped_at_mm", "blocked_by", "blocked_end", "budget", "boxed_in", "repair" } )
+                row.erase( key );
+
+            return true;
+        }
 
         if( verdict.body.contains( "refined" ) )
             row["oracle_refined"] = verdict.body["refined"];
@@ -18803,6 +19184,20 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
         for( BOARD_CONNECTED_ITEM* item : conn->GetConnectedItems( job.from ) )
             startIsland.insert( item );
+
+        if( args.contains( "start_items" ) )
+        {
+            for( const KIID& id : *job.fromPiece )
+            {
+                auto* item = dynamic_cast<BOARD_CONNECTED_ITEM*>( board->ResolveItem( id, true ) );
+
+                if( !item || !startIsland.insert( item ).second )
+                    continue;
+
+                for( BOARD_CONNECTED_ITEM* joined : conn->GetConnectedItems( item ) )
+                    startIsland.insert( joined );
+            }
+        }
 
         auto copperAt = [&]( const std::pair<VECTOR2I, PCB_LAYER_ID>& aAt, bool aStart ) -> BOARD_CONNECTED_ITEM*
         {
@@ -20962,15 +21357,16 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             {
                 isJoined = std::find( joined.begin(), joined.end(), to ) != joined.end();
             }
-            else if( !row.value( "routed", false ) )
+            else if( !row.value( "routed", false ) || to )
             {
-                // to the net's copper (no target pad): joined when no open connection of the net leaves the
-                // start's island
+                // to the net's copper (no target pad): joined to that very copper, else when no open connection
+                // of the net leaves the start's island
                 const int                   code = static_cast<BOARD_CONNECTED_ITEM*>( from )->GetNetCode();
                 std::set<const BOARD_ITEM*> island( joined.begin(), joined.end() );
                 RN_NET*                     rn = conn->GetRatsnestForNet( code );
 
                 island.insert( from );
+                const bool onTarget = to && island.count( to );
                 isJoined = rn != nullptr;
 
                 const auto in = [&]( const std::shared_ptr<const CN_ANCHOR>& aNode )
@@ -20984,6 +21380,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                             isJoined = false;
                     }
                 }
+
+                isJoined |= onTarget;
             }
             else
             {
@@ -20994,6 +21392,12 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             {
                 row["routed"] = false;
                 row["reason"] = row.contains( "cut_by" ) ? "cut by " + row["cut_by"].get<std::string>() : std::string( "cut by a later rip-up" );
+
+                if( !to || to->Type() != PCB_PAD_T )
+                {
+                    row["parted_by_refill"] = true;
+                    row["reason"] = "its two pieces of copper are apart once the pours are filled again";
+                }
             }
             else if( !row.value( "routed", false ) && isJoined )
             {
@@ -21410,6 +21814,20 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         if( keepTries && rowOf[k] >= 0 && !jobs[k].tried.empty() )
             results[rowOf[k]]["attempts"] = std::move( jobs[k].tried );
     }
+
+    // for the pours the call cut: the connections it failed, whatever list_limit keeps of the rows
+    nlohmann::json failedByNet = nlohmann::json::object();
+
+    for( const nlohmann::json& row : results )
+    {
+        if( !row.is_object() || !row.contains( "net" ) || row.value( "trunk", false ) )
+            continue;
+
+        nlohmann::json& n = failedByNet[row["net"].get<std::string>()];
+        n = ( n.is_null() ? 0 : n.get<int>() ) + ( !row.value( "routed", false ) && !row.value( "parted_by_refill", false ) );
+    }
+
+    answer["failed_by_net"] = std::move( failedByNet );
 
     cap.PutPreferring( answer, "results", std::move( results ),
                        []( const nlohmann::json& aRow )
@@ -24447,8 +24865,10 @@ private:
 namespace
 {
 /// @brief The shortest way (length along the tracks, then vias) through the net's copper from aFrom to aTo:
-/// pads, tracks, vias and zones touching; joined false when there is none
-COPPER_PATH copperPath( BOARD* aBoard, const BOARD_CONNECTED_ITEM* aFrom, const BOARD_CONNECTED_ITEM* aTo, NET_COPPER_GRAPHS* aGraphs )
+/// pads, tracks, vias and zones touching; joined false when there is none.  With aToPos, a track that is aTo counts
+/// from where the way meets it to aToPos, not its whole length
+COPPER_PATH copperPath( BOARD* aBoard, const BOARD_CONNECTED_ITEM* aFrom, const BOARD_CONNECTED_ITEM* aTo, NET_COPPER_GRAPHS* aGraphs,
+                        const VECTOR2I* aToPos )
 {
     COPPER_PATH                             out;
     std::shared_ptr<const NET_COPPER_GRAPH> shared = aGraphs ? ( *aGraphs )[aFrom->GetNetCode()] : nullptr;
@@ -24470,6 +24890,31 @@ COPPER_PATH copperPath( BOARD* aBoard, const BOARD_CONNECTED_ITEM* aFrom, const 
     std::priority_queue<OPEN, std::vector<OPEN>, std::greater<OPEN>> open;
 
     open.emplace( 0.0, 0, 0 );
+
+    // along the target track from where aBefore meets it to aToPos
+    auto intoTarget = [&]( const BOARD_CONNECTED_ITEM* aBefore, const PCB_TRACK* aTrack ) -> double
+    {
+        std::vector<VECTOR2I> ends = { aBefore->GetPosition() };
+
+        if( const PCB_TRACK* before = dynamic_cast<const PCB_TRACK*>( aBefore ) )
+            ends = { before->GetStart(), before->GetEnd() };
+
+        double least = aTrack->GetLength();
+
+        for( const VECTOR2I& end : ends )
+        {
+            if( aTrack->HitTest( end ) )
+                least = std::min<double>( least, ( end - *aToPos ).EuclideanNorm() );
+        }
+
+        for( const VECTOR2I& end : { aTrack->GetStart(), aTrack->GetEnd() } )
+        {
+            if( aBefore->HitTest( end ) )
+                least = std::min<double>( least, ( end - *aToPos ).EuclideanNorm() );
+        }
+
+        return least;
+    };
 
     while( !open.empty() )
     {
@@ -24510,10 +24955,11 @@ COPPER_PATH copperPath( BOARD* aBoard, const BOARD_CONNECTED_ITEM* aFrom, const 
             double l = length;
             int    v = vias;
 
-            if( next->Type() == PCB_TRACE_T || next->Type() == PCB_ARC_T )
-                l += static_cast<const PCB_TRACK*>( next )->GetLength();
-            else if( next->Type() == PCB_VIA_T )
+            if( next->Type() == PCB_VIA_T )
                 v++;
+            else if( next->Type() == PCB_TRACE_T || next->Type() == PCB_ARC_T )
+                l += next == aTo && aToPos ? intoTarget( node[at], static_cast<const PCB_TRACK*>( next ) )
+                                           : static_cast<const PCB_TRACK*>( next )->GetLength();
 
             auto [it, fresh] = id.emplace( next, node.size() );
 
@@ -28878,12 +29324,15 @@ KOPENAPI_REGISTER( "pcb_route",
                    "rip_up_scope unlocked lets the rip-up take out unlocked copper of earlier calls too (rip_up.earlier_routes_rerouted, "
                    "other_nets_moved); the first pass gives each connection first_pass_budget_s (row budget, profile budget); "
                    "dry_run (pns) routes the whole call on the board and takes it back: its rows are what applying gives (simulated says so); "
+                   "pours the call's routes cut: pour_cuts {nets: [{net, cut: connections opened, left}], rounds, rerouted (routes of the call moved for it), length_mm, vias, ms}, "
+                   "the pieces joined by tracks after the refill, one left apart is a failed row (pour_cut) counted in connections and failed; "
                    "rows (results, failed ones first when cut), other_nets_moved and the grid lists capped at list_limit (counts whole), full: true for all",
                    KOPENAPI_LIST_CAP::Schema( R"json({"type":"object","properties":{
                         "nets":{"type":"array","items":{"type":"string"}},
                         "layers":{"type":"array","items":{"type":"string"},"default":["F.Cu","B.Cu"]},
                         "order":{"type":"string","enum":["short_first","power_first","dense_first"],"default":"short_first","description":"dense_first: connections at fine-pitch pads first (no track of the net as wide as the rules ask passes between the pad and its neighbour at the rules' clearance, or two of its vias do not fit side by side at the pitch)"},
                         "zones":{"type":"string","enum":["refill","keep"],"default":"refill","description":"refill: pour fills out while routing (they would block every crossing), refilled after; keep: routes must clear the fills"},
+                        "pour_cuts":{"type":"string","enum":["join","report"],"default":"join","description":"zones refill: a net whose pour the call's routes cut in pieces (pads only the pour joined are apart after the refill) - join: tracks join the pieces, moving nothing at first, then routes this call laid (never older copper unless rip_up_scope is unlocked); what stays apart, and with report every cut, is a failed row (pour_cut)"},
                         "clean_up":{"type":"boolean","default":true,"description":"after routing, each connection with vias or a detour (over 1.3 x the straight line) is routed again alone on a layer both ends are on, without moving anything; kept with fewer vias, or as many and 5 % shorter (a plan over the free space of those layers first: none, or no shorter, skips it); a detour over 1.6 x follows a plan through vias instead when that is a quarter shorter, a via counted as via_cost_mm (kept when a fifth shorter); clean_up: tried / skipped / kept / vias_removed / via_ways / vias_added / shortened_mm; rows cleaned"},
                         "rip_up_budget_s":{"type":"number","default":30,"minimum":0,"description":"seconds the retry / rip-up pass gives one connection's tries, and as much each route it took out to go back by, a gap between two pieces of a net as any other; one spent: the rip-up fails and what it took out goes back as it was; 0 no limit"},
                         "attempts":{"type":"boolean","default":false,"description":"pns: each row lists its tries (at most 40): kind, pass, layer, from, points (vias / corners), routed, ms; a failed one its reason, stopped_at_mm, toward_mm, via_room (stopped before a via: whether that via alone fits there), walls_in, the nearest blocker"},"stop_on_plateau_s":{"type":"number","default":0,"description":"pns: stop the call when no connection more was routed for this long (seconds; 0 never), as job_cancel does; while connections still wait for their first-pass try (first_pass_budget_s bounding it) or, failed there, for their turn in the retry pass (fewest tries first), it ends the turn of the one routing instead (budget stop_on_plateau_s); in the rip-up pass it ends that pass, and the passes after it (oracle, repair windows, gaps, clean_up) still run (each under its own budget) before the call stops: what is routed is kept; the answer says stopped_on_plateau, stop_reason in job_get"},"first_pass_budget_s":{"type":"number","default":30,"minimum":0,"description":"seconds the first pass gives one connection; spent: it is left to the retry / rip-up pass (row budget: first_pass_budget_s, profile budget.first_pass_left); 0 no limit"},
