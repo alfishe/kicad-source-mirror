@@ -328,7 +328,8 @@ static void readOccurrence( ORCAD_STRUCT_READER& aReader, ORCAD_OCC_SCOPE& aScop
         readOccHeader( aReader, -1 ); // 0x44 scalar / 0x45 bus pin occurrence
         stream.ReadU32();             // pin occurrence db id
 
-        if( isNamedPinOccurrence( stream ) )
+        // The lookahead knows long prefixes only; legacy records always hold an index
+        if( !aReader.Dialect().legacy && isNamedPinOccurrence( stream ) )
             stream.ReadLzt();         // interface signal name
         else
             stream.ReadU16();         // pin index

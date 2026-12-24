@@ -808,3 +808,38 @@ BOOST_AUTO_TEST_CASE( WireOverForeignPinKeepsNetsSeparate )
     BOOST_CHECK_EQUAL( eagleNetOf( sheets, wxS( "R7" ), wxS( "1" ) ), eagleNetOf( sheets, wxS( "R8" ), wxS( "2" ) ) );
     BOOST_CHECK_NE( eagleNetOf( sheets, wxS( "R5" ), wxS( "1" ) ), eagleNetOf( sheets, wxS( "R7" ), wxS( "1" ) ) );
 }
+
+
+// a module placed twice is one shared sheet file, so its two sheets must share one screen
+BOOST_AUTO_TEST_CASE( ModulePlacedTwiceSharesOneScreen )
+{
+    const wxFileName eagleFn = getEagleTestSchematic( "module_placed_twice.sch" );
+    BOOST_REQUIRE( wxFileExists( eagleFn.GetFullPath() ) );
+
+    std::unique_ptr<SCHEMATIC> schematic;
+    loadEagleSchematic( eagleFn, wxS( "eagle_module_twice" ), schematic );
+
+    std::set<SCH_SCREEN*> screens;
+    std::set<wxString>    references;
+    int                   sheets = 0;
+
+    for( const SCH_SHEET_PATH& path : schematic->BuildSheetListSortedByPageNumbers() )
+    {
+        if( !path.LastScreen()->GetFileName().EndsWith( wxS( "SUB.kicad_sch" ) ) )
+            continue;
+
+        sheets++;
+        screens.insert( path.LastScreen() );
+
+        for( SCH_ITEM* item : path.LastScreen()->Items().OfType( SCH_SYMBOL_T ) )
+            references.insert( static_cast<SCH_SYMBOL*>( item )->GetRef( &path ) );
+    }
+
+    BOOST_CHECK_EQUAL( sheets, 2 );
+    BOOST_CHECK_EQUAL( screens.size(), 1 );
+    BOOST_CHECK( references == ( std::set<wxString>{ wxS( "M1:R1" ), wxS( "M2:R1" ) } ) );
+
+    // A saved root file is read back with its screen's uuid at the head of every instance path
+    for( const SCH_SHEET* page : schematic->GetTopLevelSheets() )
+        BOOST_CHECK( page->m_Uuid == page->GetScreen()->GetUuid() );
+}

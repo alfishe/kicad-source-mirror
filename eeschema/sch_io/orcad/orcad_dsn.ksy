@@ -1038,6 +1038,7 @@ types:
       type_id is 0x44 for a scalar pin occurrence and 0x45 for a bus pin occurrence.  Interface
       signal occurrences (for example differential-pair names) carry an lzt name where the
       u2 pin index would be; OrcadReadOccurrenceTree() tells the two apart by lookahead.
+      Legacy records always hold the index.
     seq:
       - id: header
         type: occ_header

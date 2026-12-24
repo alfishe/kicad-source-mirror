@@ -261,6 +261,7 @@ private:
     SCHEMATIC*  m_schematic;      ///< Passed to Load(), the schematic object being loaded
     std::vector<EMODULE*> m_modules; ///< The current module stack being loaded.
     std::vector<EMODULEINST*> m_moduleInstances;
+    std::map<wxString, SCH_SCREEN*> m_moduleScreens; ///< Module screens of this load, by file name.
 
     std::map<wxString, const EPART*>   m_partlist;
     std::map<wxString, long long>      m_timestamps;

@@ -368,6 +368,7 @@ SCH_SHEET* SCH_IO_EAGLE::LoadSchematicFile( const wxString& aFileName, SCHEMATIC
 
     m_filename = aFileName;
     m_schematic = aSchematic;
+    m_moduleScreens.clear();
 
     if( m_progressReporter )
     {
@@ -817,6 +818,9 @@ void SCH_IO_EAGLE::loadSchematic( const ESCHEMATIC& aSchematic )
 
         wxCHECK2( sheet && screen, continue );
 
+        // A saved page is read back with its screen's uuid, which the instance paths must start with
+        const_cast<KIID&>( sheet->m_Uuid ) = screen->GetUuid();
+
         wxString pageNo = wxString::Format( wxT( "%d" ), m_sheetIndex );
 
         m_sheetPath.push_back( sheet.get() );
@@ -1140,11 +1144,15 @@ void SCH_IO_EAGLE::loadModuleInstance( const std::unique_ptr<EMODULEINST>& aModu
 
     std::unique_ptr<SCH_SHEET> newSheet = std::make_unique<SCH_SHEET>( currentSheet, pos, size );
 
-    // The Eagle module for this instance (SCH_SCREEN in KiCad) may have already been loaded.
+    // The Eagle module for this instance (SCH_SCREEN in KiCad) may have already been loaded.  Pages join the
+    // root only once all are loaded, so a module of this load is not found from there.
     SCH_SCREEN* newScreen = nullptr;
     SCH_SCREENS schFiles( m_rootSheet );
 
-    for( SCH_SCREEN* schFile = schFiles.GetFirst(); schFile; schFile = schFiles.GetNext() )
+    if( auto known = m_moduleScreens.find( fn.GetFullPath() ); known != m_moduleScreens.end() )
+        newScreen = known->second;
+
+    for( SCH_SCREEN* schFile = schFiles.GetFirst(); schFile && !newScreen; schFile = schFiles.GetNext() )
     {
         if( schFile->GetFileName() == fn.GetFullPath() )
         {
@@ -1159,6 +1167,7 @@ void SCH_IO_EAGLE::loadModuleInstance( const std::unique_ptr<EMODULEINST>& aModu
     {
         newScreen = new SCH_SCREEN( m_schematic );
         newScreen->SetFileName( fn.GetFullPath() );
+        m_moduleScreens[fn.GetFullPath()] = newScreen;
     }
 
     wxCHECK( newSheet && newScreen, /* void */ );

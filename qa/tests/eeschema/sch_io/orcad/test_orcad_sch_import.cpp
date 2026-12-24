@@ -24,6 +24,7 @@
 #include <font/font.h>
 #include <sch_io/orcad/sch_io_orcad.h>
 #include <sch_io/orcad/orcad_converter.h>
+#include <sch_io/orcad/orcad_page.h>
 #include <sch_io/orcad/orcad_structures.h>
 #include <sch_io/ole_image.h>
 
@@ -1667,6 +1668,78 @@ BOOST_AUTO_TEST_CASE( Issue25502InterfaceSignalPinsKeepOccurrenceTreeAligned )
     BOOST_REQUIRE_EQUAL( top.size(), 3 );
     BOOST_CHECK_EQUAL( top[0]->GetName(), wxString( "g_Block Diagram" ) );
     BOOST_CHECK( top[0]->GetScreen()->Items().size() > 100 );
+}
+
+
+// Pin index 1 before the next short prefix (0x44 0x00) also reads as the one-character name "D"
+BOOST_AUTO_TEST_CASE( LegacyOccurrencePinIndexIsNotAName )
+{
+    std::vector<char> data;
+
+    auto u8 = [&]( int aValue )
+    {
+        data.push_back( static_cast<char>( aValue ) );
+    };
+
+    auto u16 = [&]( int aValue )
+    {
+        u8( aValue & 0xFF );
+        u8( aValue >> 8 );
+    };
+
+    auto u32 = [&]( int aValue )
+    {
+        u16( aValue & 0xFFFF );
+        u16( aValue >> 16 );
+    };
+
+    auto lzt = [&]( const std::string& aText )
+    {
+        u16( static_cast<int>( aText.size() ) );
+        data.insert( data.end(), aText.begin(), aText.end() );
+        u8( 0 );
+    };
+
+    auto header = [&]( int aType )
+    {
+        u8( aType );
+        u16( 0 );
+    };
+
+    lzt( "TOP" );
+    data.insert( data.end(), 5, 0 );
+    u16( 0 ); // power pins
+    u16( 0 ); // nets
+    u16( 0 ); // title blocks
+    u16( 2 ); // parts
+
+    for( int part = 0; part < 2; ++part )
+    {
+        header( 0x42 );
+        u32( 10 + part );
+        u32( 100 + part );
+        lzt( "" );
+        lzt( part ? "U2" : "U1" );
+        u16( 0xFFFF );
+        u16( 4 );
+
+        for( int pin = 0; pin < 4; ++pin )
+        {
+            header( 0x44 );
+            u32( 20 + 10 * part + pin );
+            u16( pin );
+        }
+
+        u16( 0 );
+        u16( 0 );
+        u16( 0 );
+    }
+
+    ORCAD_OCC_SCOPE root = OrcadReadOccurrenceTree( data, {}, nullptr, ORCAD_DIALECT{ true, false } );
+
+    BOOST_REQUIRE_EQUAL( root.partRefs.size(), 2 );
+    BOOST_CHECK_EQUAL( root.partRefs[100], "U1" );
+    BOOST_CHECK_EQUAL( root.partRefs[101], "U2" );
 }
 
 
