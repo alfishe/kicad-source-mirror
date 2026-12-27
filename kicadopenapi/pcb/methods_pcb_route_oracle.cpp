@@ -173,28 +173,39 @@ struct ORACLE_GRID
             const int y0 = std::max( 0, ( box.GetTop() - origin.y ) / cell - 1 );
             const int y1 = std::min( ny - 1, ( box.GetBottom() - origin.y ) / cell + 1 );
 
-            std::vector<std::pair<VECTOR2I, VECTOR2I>> edges;
+            auto centreOf = [&]( int aY ) { return origin.y + (double) aY * cell + cell / 2.0; };
+
+            // where the outline crosses the rows' centre lines: an edge looks at its own rows only
+            std::vector<std::pair<int, double>> crossings;
 
             for( const SHAPE_LINE_CHAIN& chain : poly )
             {
                 for( int i = 0; i < chain.PointCount(); ++i )
-                    edges.emplace_back( chain.CPoint( i ), chain.CPoint( ( i + 1 ) % chain.PointCount() ) );
+                {
+                    const VECTOR2I a = chain.CPoint( i ), b = chain.CPoint( ( i + 1 ) % chain.PointCount() );
+                    const int      from = std::max( y0, ( std::min( a.y, b.y ) - origin.y ) / cell - 1 );
+                    const int      to = std::min( y1, ( std::max( a.y, b.y ) - origin.y ) / cell + 1 );
+
+                    for( int y = from; y <= to; ++y )
+                    {
+                        const double cy = centreOf( y );
+
+                        if( ( a.y <= cy ) != ( b.y <= cy ) )
+                            crossings.emplace_back( y, a.x + ( cy - a.y ) * double( b.x - a.x ) / double( b.y - a.y ) );
+                    }
+                }
             }
 
+            std::sort( crossings.begin(), crossings.end() );
             std::vector<double> xs;
 
-            for( int y = y0; y <= y1; ++y )
+            for( size_t c = 0; c < crossings.size(); )
             {
-                const double cy = origin.y + (double) y * cell + cell / 2.0;
+                const int y = crossings[c].first;
                 xs.clear();
 
-                for( const auto& [a, b] : edges )
-                {
-                    if( ( a.y <= cy ) != ( b.y <= cy ) )
-                        xs.push_back( a.x + ( cy - a.y ) * double( b.x - a.x ) / double( b.y - a.y ) );
-                }
-
-                std::sort( xs.begin(), xs.end() );
+                for( ; c < crossings.size() && crossings[c].first == y; ++c )
+                    xs.push_back( crossings[c].second );
 
                 for( size_t i = 0; i + 1 < xs.size(); i += 2 )
                 {
