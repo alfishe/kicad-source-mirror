@@ -4377,7 +4377,12 @@ void FOOTPRINT::BuildCourtyardCaches( OUTLINE_ERROR_HANDLER* aErrorHandler )
     }
 
     if( !list_front.size() && !list_back.size() )
+    {
+        // Else every GetCourtyard() would clear the cache again, under threads that read it
+        m_courtyard_cache->front_hash = m_courtyard_cache->front.GetHash();
+        m_courtyard_cache->back_hash = m_courtyard_cache->back.GetHash();
         return;
+    }
 
     int maxError = pcbIUScale.mmToIU( 0.005 );        // max error for polygonization
     int chainingEpsilon = pcbIUScale.mmToIU( 0.02 );  // max dist from one endPt to next startPt

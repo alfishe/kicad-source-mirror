@@ -20,6 +20,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <functional>
 #include <new>
@@ -3321,6 +3322,16 @@ bool STEP_PCB_MODEL::CompressSTEP( wxString& inputFile, wxString& outputFile )
     return true;
 }
 
+/// ASCII name, because the OCCT writers do not know Unicode file names; its own for every export,
+/// because several processes may write into one folder at the same time
+static wxString exportTempName( const wxString& aExt )
+{
+    static std::atomic<unsigned> count{ 0 };
+
+    return wxString::Format( wxS( "$tempfile$-%lu-%u.%s" ), wxGetProcessId(), count++, aExt );
+}
+
+
 bool STEP_PCB_MODEL::WriteSTEP( const wxString& aFileName, bool aOptimize, bool compress )
 {
     if( !isBoardOutlineValid() )
@@ -3382,7 +3393,7 @@ bool STEP_PCB_MODEL::WriteSTEP( const wxString& aFileName, bool aOptimize, bool 
     if( !workCWD.IsEmpty() )
         wxSetWorkingDirectory( workCWD );
 
-    wxString tmpfname( "$tempfile$.step" );
+    wxString tmpfname = exportTempName( wxS( "step" ) );
 
     if( false == writer.Write( tmpfname.c_str() ) )
         success = false;
@@ -3390,7 +3401,7 @@ bool STEP_PCB_MODEL::WriteSTEP( const wxString& aFileName, bool aOptimize, bool 
     if( compress && success )
     {
         wxString srcTmp( tmpfname );
-        wxString dstTmp( "$tempfile$.stpz" );
+        wxString dstTmp = exportTempName( wxS( "stpz" ) );
 
         success = STEP_PCB_MODEL::CompressSTEP( srcTmp, dstTmp );
         wxRemoveFile( srcTmp );
@@ -3413,6 +3424,9 @@ bool STEP_PCB_MODEL::WriteSTEP( const wxString& aFileName, bool aOptimize, bool 
             success = false;
         }
     }
+
+    if( !success && wxFileExists( tmpfname ) )
+        wxRemoveFile( tmpfname );
 
     wxSetWorkingDirectory( currCWD );
 
@@ -4472,8 +4486,8 @@ bool STEP_PCB_MODEL::WriteGLTF( const wxString& aFileName )
 
     wxFileName fn( aFileName );
 
-    const char* tmpGltfname = "$tempfile$.glb";
-    NAMED_MATERIALS_GLTF_WRITER cafWriter( tmpGltfname, true );
+    const wxString tmpGltfname = exportTempName( wxS( "glb" ) );
+    NAMED_MATERIALS_GLTF_WRITER cafWriter( tmpGltfname.ToAscii().data(), true );
 
     cafWriter.SetTransformationFormat( RWGltf_WriterTrsfFormat_Compact );
 
@@ -4525,7 +4539,7 @@ bool STEP_PCB_MODEL::WriteGLTF( const wxString& aFileName )
         // OCCT 7.9+ can produce LINES primitives with odd index counts for degenerate
         // BSpline edges, violating the glTF spec and causing Blender import failures. A
         // failure here leaves the original writer output intact, so warn and keep going.
-        if( !FixGlbLinesPrimitives( wxString( tmpGltfname ) ) )
+        if( !FixGlbLinesPrimitives( tmpGltfname ) )
         {
             m_reporter->Report( _( "Could not post-process GLB line primitives; the exported "
                                    "model may not import in strict glTF viewers." ),
@@ -4544,6 +4558,9 @@ bool STEP_PCB_MODEL::WriteGLTF( const wxString& aFileName )
             success = false;
         }
     }
+
+    if( !success && wxFileExists( tmpGltfname ) )
+        wxRemoveFile( tmpGltfname );
 
     wxSetWorkingDirectory( currCWD );
 
@@ -4572,8 +4589,8 @@ bool STEP_PCB_MODEL::WritePLY( const wxString& aFileName )
 
     wxFileName fn( aFileName );
 
-    const char*     tmpFname = "$tempfile$.ply";
-    RWPly_CafWriter cafWriter( tmpFname );
+    const wxString tmpFname = exportTempName( wxS( "ply" ) );
+    RWPly_CafWriter cafWriter( tmpFname.ToAscii().data() );
 
     cafWriter.SetFaceId( true ); // TODO: configurable SetPartId/SetFaceId
     cafWriter.ChangeCoordinateSystemConverter().SetInputLengthUnit( 0.001 );
@@ -4621,6 +4638,9 @@ bool STEP_PCB_MODEL::WritePLY( const wxString& aFileName )
         }
     }
 
+    if( !success && wxFileExists( tmpFname ) )
+        wxRemoveFile( tmpFname );
+
     wxSetWorkingDirectory( currCWD );
 
     return success;
@@ -4644,7 +4664,7 @@ bool STEP_PCB_MODEL::WriteSTL( const wxString& aFileName )
 
     wxFileName fn( aFileName );
 
-    const char* tmpFname = "$tempfile$.stl";
+    const wxString tmpFname = exportTempName( wxS( "stl" ) );
 
     // Creates a temporary file with a ascii7 name, because writer does not know unicode filenames.
     wxString currCWD = wxGetCwd();
@@ -4653,7 +4673,7 @@ bool STEP_PCB_MODEL::WriteSTL( const wxString& aFileName )
     if( !workCWD.IsEmpty() )
         wxSetWorkingDirectory( workCWD );
 
-    bool success = StlAPI_Writer().Write( getOneShape( m_assy ), tmpFname );
+    bool success = StlAPI_Writer().Write( getOneShape( m_assy ), tmpFname.ToAscii().data() );
 
     if( success )
     {
@@ -4669,6 +4689,9 @@ bool STEP_PCB_MODEL::WriteSTL( const wxString& aFileName )
             success = false;
         }
     }
+
+    if( !success && wxFileExists( tmpFname ) )
+        wxRemoveFile( tmpFname );
 
     wxSetWorkingDirectory( currCWD );
 
@@ -4693,7 +4716,7 @@ bool STEP_PCB_MODEL::WriteU3D( const wxString& aFileName )
 
     wxFileName fn( aFileName );
 
-    const char* tmpFname = "$tempfile$.u3d";
+    const wxString tmpFname = exportTempName( wxS( "u3d" ) );
 
     // Creates a temporary file with a ascii7 name, because writer does not know unicode filenames.
     wxString currCWD = wxGetCwd();
@@ -4702,7 +4725,7 @@ bool STEP_PCB_MODEL::WriteU3D( const wxString& aFileName )
     if( !workCWD.IsEmpty() )
         wxSetWorkingDirectory( workCWD );
 
-    U3D::WRITER writer( tmpFname );
+    U3D::WRITER writer( tmpFname.ToStdString() );
     bool success = writer.Perform( m_doc );
     if( success )
     {
@@ -4717,6 +4740,9 @@ bool STEP_PCB_MODEL::WriteU3D( const wxString& aFileName )
             success = false;
         }
     }
+
+    if( !success && wxFileExists( tmpFname ) )
+        wxRemoveFile( tmpFname );
 
     wxSetWorkingDirectory( currCWD );
 

@@ -528,4 +528,22 @@ BOOST_AUTO_TEST_CASE( ExchangeFootprintPadOverridesFollowResetOption )
 }
 
 
+/**
+ * A footprint without a courtyard keeps its empty cache. Built again on every call, the cache would be cleared while
+ * the rule checks of other threads read it.
+ */
+BOOST_AUTO_TEST_CASE( FootprintWithoutCourtyardIsBuiltOnce )
+{
+    BOARD     board;
+    FOOTPRINT footprint( &board );
+
+    BOOST_CHECK_EQUAL( footprint.GetCourtyard( F_CrtYd ).OutlineCount(), 0 );
+
+    // Building the cache clears this flag
+    footprint.SetFlags( MALFORMED_F_COURTYARD );
+    footprint.GetCourtyard( F_CrtYd );
+    BOOST_CHECK( footprint.GetFlags() & MALFORMED_F_COURTYARD );
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()
