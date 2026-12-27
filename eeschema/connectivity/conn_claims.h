@@ -39,6 +39,7 @@ namespace SCH_CONNECTIVITY
 enum class PRIORITY : uint8_t
 {
     NONE,             ///< The item makes no claim.
+    OFF_BOARD_PIN,    ///< Like PIN, of a part left out of the board. Names a net of such parts only.
     PIN,              ///< Symbol pin that is not a power input. The name is "Net-(...)".
     SHEET_PIN,        ///< Sheet pin. The name belongs to the child instance.
     HIER_LABEL,       ///< Hierarchical label. The first strong priority.
@@ -70,6 +71,9 @@ struct CLAIM
 
     /** True for a name that the user placed. */
     bool Strong() const { return priority >= PRIORITY::HIER_LABEL; }
+
+    /** True for the generated name of a pin. */
+    bool Generated() const { return priority == PRIORITY::PIN || priority == PRIORITY::OFF_BOARD_PIN; }
     bool operator==( const CLAIM& aOther ) const;
 };
 

@@ -268,6 +268,7 @@ struct ITEM_TEXT_FACT
     wxString              ncName;
     std::vector<wxString> netclasses;
     bool                  canDrive = false;
+    bool                  offBoard = false; ///< Pin of a part left out of the board.
     wxString              reference;
     bool                  operator==( const ITEM_TEXT_FACT& ) const = default;
 };

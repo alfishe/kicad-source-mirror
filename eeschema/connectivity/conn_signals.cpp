@@ -33,7 +33,7 @@ namespace
 
         const CLAIM& claim = *aSummary.best;
 
-        if( claim.priority == PRIORITY::PIN && ( !aSummary.pinWitnesses[1] || aSummary.noConnect ) )
+        if( claim.Generated() && ( !aSummary.pinWitnesses[1] || aSummary.noConnect ) )
             return claim.ncName;
 
         return claim.fullName;

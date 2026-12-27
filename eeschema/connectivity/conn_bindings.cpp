@@ -173,6 +173,7 @@ BUNDLE_BINDING BindBundle( const BUNDLE_INPUT& aInput, const SESSION_KEYS& aKeys
             continue;
 
         const BUS_ALIGNMENT alignment = Align( *source.claim.schema, *canonical.claim.schema );
+        const bool          global = source.claim.priority == PRIORITY::GLOBAL;
         const auto parentEdges = [&]( SLOT_INPUT& aSlot ) -> std::vector<NAME_KEY>&
         {
             return sheetPin ? aSlot.parentEdges : aSlot.edges;
@@ -184,6 +185,10 @@ BUNDLE_BINDING BindBundle( const BUNDLE_INPUT& aInput, const SESSION_KEYS& aKeys
             {
                 parentEdges( result.slots[to] )
                         .push_back( { SCOPE::SHEET, source.record.inst, source.leaves[from].name } );
+
+                // The members of a global bus are global names, like a global label of that name
+                if( global )
+                    result.slots[to].edges.push_back( { SCOPE::GLOBAL, 0, source.leaves[from].name } );
             }
         }
 
@@ -195,6 +200,9 @@ BUNDLE_BINDING BindBundle( const BUNDLE_INPUT& aInput, const SESSION_KEYS& aKeys
 
             if( named )
                 parentEdges( slot ).push_back( { SCOPE::SHEET, source.record.inst, source.leaves[from].name } );
+
+            if( global )
+                slot.edges.push_back( { SCOPE::GLOBAL, 0, source.leaves[from].name } );
 
             if( answer )
                 slot.edges.push_back( { SCOPE::SHEET, answer->record.inst, source.leaves[from].name } );

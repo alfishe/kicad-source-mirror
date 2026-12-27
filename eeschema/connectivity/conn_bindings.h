@@ -38,7 +38,7 @@ struct SLOT_INPUT
 
     /** Group path and leaf local name joined with dots. Publication uses it to name group members. */
     NAME_ID               localName = INVALID_ID;
-    std::vector<NAME_KEY> edges; ///< Sheet name keys that always join this slot.
+    std::vector<NAME_KEY> edges; ///< Sheet and global name keys that always join this slot.
 
     /** Parent-sheet names from a driving sheet pin, which join only names a signal record already claims. */
     std::vector<NAME_KEY> parentEdges;

@@ -174,6 +174,42 @@ BOOST_AUTO_TEST_CASE( NativeNoConnectNamingRetainsExcludedPinWitnesses )
     check( false );
 }
 
+// Simulation circuits are often left out of the board. Their unlabelled nets still need a name to be exported
+BOOST_AUTO_TEST_CASE( PartsLeftOutOfTheBoardNameTheirNets )
+{
+    SETTINGS_MANAGER           settings;
+    std::unique_ptr<SCHEMATIC> schematic;
+    KI_TEST::LoadSchematic( settings, "netlists/complex_hierarchy/complex_hierarchy", schematic );
+
+    for( const SCH_SHEET_PATH& path : schematic->Hierarchy() )
+    {
+        for( SCH_ITEM* item : path.LastScreen()->Items().OfType( SCH_SYMBOL_T ) )
+            static_cast<SCH_SYMBOL*>( item )->SetExcludedFromBoard( true );
+    }
+
+    schematic->ConnectionGraph()->Recalculate( schematic->Hierarchy(), true );
+    FACADE facade;
+    facade.Update( *schematic, true );
+    size_t generated = 0;
+
+    for( const SCH_SHEET_PATH& path : schematic->Hierarchy() )
+    {
+        for( SCH_ITEM* item : path.LastScreen()->Items().OfType( SCH_SYMBOL_T ) )
+        {
+            for( SCH_PIN* pin : static_cast<SCH_SYMBOL*>( item )->GetPins( &path ) )
+            {
+                const auto view = facade.Connection( pin->m_Uuid, path.Path() );
+                BOOST_REQUIRE( view );
+                BOOST_REQUIRE( pin->Connection( &path ) );
+                BOOST_CHECK_EQUAL( view->Name(), pin->Connection( &path )->Name() );
+                generated += view->Name().StartsWith( wxS( "Net-(" ) );
+            }
+        }
+    }
+
+    BOOST_CHECK_GT( generated, 0 );
+}
+
 BOOST_AUTO_TEST_CASE( JoinedLabelsUseTheirIslandLocalName )
 {
     SETTINGS_MANAGER           settings;

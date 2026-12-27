@@ -1,0 +1,815 @@
+(export
+	(version "E")
+	(design
+		(source "global_bus_members.kicad_sch")
+		(date "2026-12-24T22:13:07")
+		(tool "Eeschema 11.0.0-rc1")
+		(sheet
+			(number "1")
+			(name "/")
+			(tstamps "/")
+			(title_block
+				(title)
+				(company)
+				(rev)
+				(date)
+				(source "global_bus_members.kicad_sch")
+				(comment
+					(number "1")
+					(value "")
+				)
+				(comment
+					(number "2")
+					(value "")
+				)
+				(comment
+					(number "3")
+					(value "")
+				)
+				(comment
+					(number "4")
+					(value "")
+				)
+				(comment
+					(number "5")
+					(value "")
+				)
+				(comment
+					(number "6")
+					(value "")
+				)
+				(comment
+					(number "7")
+					(value "")
+				)
+				(comment
+					(number "8")
+					(value "")
+				)
+				(comment
+					(number "9")
+					(value "")
+				)
+			)
+		)
+		(sheet
+			(number "2")
+			(name "/buses/")
+			(tstamps "/a8e5a58e-4a2c-59cb-9626-2446a888f17a/")
+			(title_block
+				(title)
+				(company)
+				(rev)
+				(date)
+				(source "buses.kicad_sch")
+				(comment
+					(number "1")
+					(value "")
+				)
+				(comment
+					(number "2")
+					(value "")
+				)
+				(comment
+					(number "3")
+					(value "")
+				)
+				(comment
+					(number "4")
+					(value "")
+				)
+				(comment
+					(number "5")
+					(value "")
+				)
+				(comment
+					(number "6")
+					(value "")
+				)
+				(comment
+					(number "7")
+					(value "")
+				)
+				(comment
+					(number "8")
+					(value "")
+				)
+				(comment
+					(number "9")
+					(value "")
+				)
+			)
+		)
+		(sheet
+			(number "3")
+			(name "/nets/")
+			(tstamps "/ae44dcc9-1527-5131-b435-acaadb3ecbfd/")
+			(title_block
+				(title)
+				(company)
+				(rev)
+				(date)
+				(source "nets.kicad_sch")
+				(comment
+					(number "1")
+					(value "")
+				)
+				(comment
+					(number "2")
+					(value "")
+				)
+				(comment
+					(number "3")
+					(value "")
+				)
+				(comment
+					(number "4")
+					(value "")
+				)
+				(comment
+					(number "5")
+					(value "")
+				)
+				(comment
+					(number "6")
+					(value "")
+				)
+				(comment
+					(number "7")
+					(value "")
+				)
+				(comment
+					(number "8")
+					(value "")
+				)
+				(comment
+					(number "9")
+					(value "")
+				)
+			)
+		)
+	)
+	(components
+		(comp
+			(ref "R1")
+			(value "P")
+			(fields
+				(field
+					(name "Footprint")
+				)
+				(field
+					(name "Datasheet")
+				)
+				(field
+					(name "Description")
+				)
+			)
+			(libsource
+				(lib "t")
+				(part "P")
+				(description "")
+			)
+			(property
+				(name "Sheetname")
+				(value "buses")
+			)
+			(property
+				(name "Sheetfile")
+				(value "buses.kicad_sch")
+			)
+			(sheetpath
+				(names "/buses/")
+				(tstamps "/a8e5a58e-4a2c-59cb-9626-2446a888f17a/")
+			)
+			(tstamps "9c85eb7a-08c8-5d73-994c-f7cb971be86b")
+			(units
+				(unit
+					(name "A")
+					(pins
+						(pin
+							(num "1")
+						)
+					)
+				)
+			)
+		)
+		(comp
+			(ref "R2")
+			(value "P")
+			(fields
+				(field
+					(name "Footprint")
+				)
+				(field
+					(name "Datasheet")
+				)
+				(field
+					(name "Description")
+				)
+			)
+			(libsource
+				(lib "t")
+				(part "P")
+				(description "")
+			)
+			(property
+				(name "Sheetname")
+				(value "buses")
+			)
+			(property
+				(name "Sheetfile")
+				(value "buses.kicad_sch")
+			)
+			(sheetpath
+				(names "/buses/")
+				(tstamps "/a8e5a58e-4a2c-59cb-9626-2446a888f17a/")
+			)
+			(tstamps "1ea413a9-1b25-5d9e-b3bc-29f87dbf0349")
+			(units
+				(unit
+					(name "A")
+					(pins
+						(pin
+							(num "1")
+						)
+					)
+				)
+			)
+		)
+		(comp
+			(ref "R3")
+			(value "P")
+			(fields
+				(field
+					(name "Footprint")
+				)
+				(field
+					(name "Datasheet")
+				)
+				(field
+					(name "Description")
+				)
+			)
+			(libsource
+				(lib "t")
+				(part "P")
+				(description "")
+			)
+			(property
+				(name "Sheetname")
+				(value "buses")
+			)
+			(property
+				(name "Sheetfile")
+				(value "buses.kicad_sch")
+			)
+			(sheetpath
+				(names "/buses/")
+				(tstamps "/a8e5a58e-4a2c-59cb-9626-2446a888f17a/")
+			)
+			(tstamps "b1ea2e0c-b89d-5b39-979b-f459c4a4bb65")
+			(units
+				(unit
+					(name "A")
+					(pins
+						(pin
+							(num "1")
+						)
+					)
+				)
+			)
+		)
+		(comp
+			(ref "R4")
+			(value "P")
+			(fields
+				(field
+					(name "Footprint")
+				)
+				(field
+					(name "Datasheet")
+				)
+				(field
+					(name "Description")
+				)
+			)
+			(libsource
+				(lib "t")
+				(part "P")
+				(description "")
+			)
+			(property
+				(name "Sheetname")
+				(value "buses")
+			)
+			(property
+				(name "Sheetfile")
+				(value "buses.kicad_sch")
+			)
+			(sheetpath
+				(names "/buses/")
+				(tstamps "/a8e5a58e-4a2c-59cb-9626-2446a888f17a/")
+			)
+			(tstamps "b30b159e-b303-5395-af90-1cd7edb88ea4")
+			(units
+				(unit
+					(name "A")
+					(pins
+						(pin
+							(num "1")
+						)
+					)
+				)
+			)
+		)
+		(comp
+			(ref "R5")
+			(value "P")
+			(fields
+				(field
+					(name "Footprint")
+				)
+				(field
+					(name "Datasheet")
+				)
+				(field
+					(name "Description")
+				)
+			)
+			(libsource
+				(lib "t")
+				(part "P")
+				(description "")
+			)
+			(property
+				(name "Sheetname")
+				(value "buses")
+			)
+			(property
+				(name "Sheetfile")
+				(value "buses.kicad_sch")
+			)
+			(sheetpath
+				(names "/buses/")
+				(tstamps "/a8e5a58e-4a2c-59cb-9626-2446a888f17a/")
+			)
+			(tstamps "76ad3cbe-ee62-5e9e-a106-827490fea44a")
+			(units
+				(unit
+					(name "A")
+					(pins
+						(pin
+							(num "1")
+						)
+					)
+				)
+			)
+		)
+		(comp
+			(ref "R6")
+			(value "P")
+			(fields
+				(field
+					(name "Footprint")
+				)
+				(field
+					(name "Datasheet")
+				)
+				(field
+					(name "Description")
+				)
+			)
+			(libsource
+				(lib "t")
+				(part "P")
+				(description "")
+			)
+			(property
+				(name "Sheetname")
+				(value "buses")
+			)
+			(property
+				(name "Sheetfile")
+				(value "buses.kicad_sch")
+			)
+			(sheetpath
+				(names "/buses/")
+				(tstamps "/a8e5a58e-4a2c-59cb-9626-2446a888f17a/")
+			)
+			(tstamps "27cdf03e-610b-5f3f-8713-b4be85532453")
+			(units
+				(unit
+					(name "A")
+					(pins
+						(pin
+							(num "1")
+						)
+					)
+				)
+			)
+		)
+		(comp
+			(ref "R11")
+			(value "P")
+			(fields
+				(field
+					(name "Footprint")
+				)
+				(field
+					(name "Datasheet")
+				)
+				(field
+					(name "Description")
+				)
+			)
+			(libsource
+				(lib "t")
+				(part "P")
+				(description "")
+			)
+			(property
+				(name "Sheetname")
+				(value "nets")
+			)
+			(property
+				(name "Sheetfile")
+				(value "nets.kicad_sch")
+			)
+			(sheetpath
+				(names "/nets/")
+				(tstamps "/ae44dcc9-1527-5131-b435-acaadb3ecbfd/")
+			)
+			(tstamps "a82570f4-02d7-5e0e-a610-dbd9c7995178")
+			(units
+				(unit
+					(name "A")
+					(pins
+						(pin
+							(num "1")
+						)
+					)
+				)
+			)
+		)
+		(comp
+			(ref "R12")
+			(value "P")
+			(fields
+				(field
+					(name "Footprint")
+				)
+				(field
+					(name "Datasheet")
+				)
+				(field
+					(name "Description")
+				)
+			)
+			(libsource
+				(lib "t")
+				(part "P")
+				(description "")
+			)
+			(property
+				(name "Sheetname")
+				(value "nets")
+			)
+			(property
+				(name "Sheetfile")
+				(value "nets.kicad_sch")
+			)
+			(sheetpath
+				(names "/nets/")
+				(tstamps "/ae44dcc9-1527-5131-b435-acaadb3ecbfd/")
+			)
+			(tstamps "1cf608e5-c23e-560f-b45e-64f08057e402")
+			(units
+				(unit
+					(name "A")
+					(pins
+						(pin
+							(num "1")
+						)
+					)
+				)
+			)
+		)
+		(comp
+			(ref "R13")
+			(value "P")
+			(fields
+				(field
+					(name "Footprint")
+				)
+				(field
+					(name "Datasheet")
+				)
+				(field
+					(name "Description")
+				)
+			)
+			(libsource
+				(lib "t")
+				(part "P")
+				(description "")
+			)
+			(property
+				(name "Sheetname")
+				(value "nets")
+			)
+			(property
+				(name "Sheetfile")
+				(value "nets.kicad_sch")
+			)
+			(sheetpath
+				(names "/nets/")
+				(tstamps "/ae44dcc9-1527-5131-b435-acaadb3ecbfd/")
+			)
+			(tstamps "0d30de4b-5241-5a9c-b88f-66e91a729e5f")
+			(units
+				(unit
+					(name "A")
+					(pins
+						(pin
+							(num "1")
+						)
+					)
+				)
+			)
+		)
+		(comp
+			(ref "R14")
+			(value "P")
+			(fields
+				(field
+					(name "Footprint")
+				)
+				(field
+					(name "Datasheet")
+				)
+				(field
+					(name "Description")
+				)
+			)
+			(libsource
+				(lib "t")
+				(part "P")
+				(description "")
+			)
+			(property
+				(name "Sheetname")
+				(value "nets")
+			)
+			(property
+				(name "Sheetfile")
+				(value "nets.kicad_sch")
+			)
+			(sheetpath
+				(names "/nets/")
+				(tstamps "/ae44dcc9-1527-5131-b435-acaadb3ecbfd/")
+			)
+			(tstamps "cbbe5d67-bcbd-5c66-955a-30cc56ee6725")
+			(units
+				(unit
+					(name "A")
+					(pins
+						(pin
+							(num "1")
+						)
+					)
+				)
+			)
+		)
+		(comp
+			(ref "R15")
+			(value "P")
+			(fields
+				(field
+					(name "Footprint")
+				)
+				(field
+					(name "Datasheet")
+				)
+				(field
+					(name "Description")
+				)
+			)
+			(libsource
+				(lib "t")
+				(part "P")
+				(description "")
+			)
+			(property
+				(name "Sheetname")
+				(value "nets")
+			)
+			(property
+				(name "Sheetfile")
+				(value "nets.kicad_sch")
+			)
+			(sheetpath
+				(names "/nets/")
+				(tstamps "/ae44dcc9-1527-5131-b435-acaadb3ecbfd/")
+			)
+			(tstamps "65a01614-cc8d-558d-95ba-d6e2e5cab29e")
+			(units
+				(unit
+					(name "A")
+					(pins
+						(pin
+							(num "1")
+						)
+					)
+				)
+			)
+		)
+		(comp
+			(ref "R16")
+			(value "P")
+			(fields
+				(field
+					(name "Footprint")
+				)
+				(field
+					(name "Datasheet")
+				)
+				(field
+					(name "Description")
+				)
+			)
+			(libsource
+				(lib "t")
+				(part "P")
+				(description "")
+			)
+			(property
+				(name "Sheetname")
+				(value "nets")
+			)
+			(property
+				(name "Sheetfile")
+				(value "nets.kicad_sch")
+			)
+			(sheetpath
+				(names "/nets/")
+				(tstamps "/ae44dcc9-1527-5131-b435-acaadb3ecbfd/")
+			)
+			(tstamps "f0c3c620-87fb-5176-a54c-409008dbee1b")
+			(units
+				(unit
+					(name "A")
+					(pins
+						(pin
+							(num "1")
+						)
+					)
+				)
+			)
+		)
+	)
+	(groups)
+	(variants)
+	(libparts
+		(libpart
+			(lib "t")
+			(part "P")
+			(fields
+				(field
+					(name "Reference") "R")
+				(field
+					(name "Value") "P")
+				(field
+					(name "Footprint")
+				)
+				(field
+					(name "Datasheet")
+				)
+				(field
+					(name "Description")
+				)
+			)
+			(pins
+				(pin
+					(num "1")
+					(name "A")
+					(type "passive")
+				)
+			)
+		)
+	)
+	(libraries)
+	(nets
+		(net
+			(code "9")
+			(name "/buses/L0")
+			(class "Default")
+			(node
+				(ref "R5")
+				(pin "1")
+				(pinfunction "A_1")
+				(pintype "passive")
+			)
+		)
+		(net
+			(code "11")
+			(name "A0")
+			(class "Default")
+			(node
+				(ref "R12")
+				(pin "1")
+				(pinfunction "A_1")
+				(pintype "passive")
+			)
+			(node
+				(ref "R2")
+				(pin "1")
+				(pinfunction "A_1")
+				(pintype "passive")
+			)
+		)
+		(net
+			(code "14")
+			(name "D0")
+			(class "Default")
+			(node
+				(ref "R1")
+				(pin "1")
+				(pinfunction "A_1")
+				(pintype "passive")
+			)
+			(node
+				(ref "R11")
+				(pin "1")
+				(pinfunction "A_1")
+				(pintype "passive")
+			)
+		)
+		(net
+			(code "16")
+			(name "G.SDA")
+			(class "Default")
+			(node
+				(ref "R13")
+				(pin "1")
+				(pinfunction "A_1")
+				(pintype "passive")
+			)
+			(node
+				(ref "R3")
+				(pin "1")
+				(pinfunction "A_1")
+				(pintype "passive")
+			)
+		)
+		(net
+			(code "18")
+			(name "L0")
+			(class "Default")
+			(node
+				(ref "R15")
+				(pin "1")
+				(pinfunction "A_1")
+				(pintype "passive")
+			)
+		)
+		(net
+			(code "19")
+			(name "VCC")
+			(class "Default")
+			(node
+				(ref "R14")
+				(pin "1")
+				(pinfunction "A_1")
+				(pintype "passive")
+			)
+			(node
+				(ref "R4")
+				(pin "1")
+				(pinfunction "A_1")
+				(pintype "passive")
+			)
+		)
+		(net
+			(code "20")
+			(name "X0")
+			(class "Default")
+			(node
+				(ref "R6")
+				(pin "1")
+				(pinfunction "A_1")
+				(pintype "passive")
+			)
+		)
+		(net
+			(code "21")
+			(name "X3")
+			(class "Default")
+			(node
+				(ref "R16")
+				(pin "1")
+				(pinfunction "A_1")
+				(pintype "passive")
+			)
+		)
+	)
+)

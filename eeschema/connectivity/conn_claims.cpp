@@ -95,9 +95,10 @@ INSTANCE_CLAIMS PrepareInstanceClaims( const SCREEN_FACTS& aFacts, const INSTANC
 
         if( pin )
         {
-            priority = pin->globalPower  ? PRIORITY::GLOBAL_POWER_PIN
-                       : pin->localPower ? PRIORITY::LOCAL_POWER_PIN
-                                         : PRIORITY::PIN;
+            priority = pin->globalPower          ? PRIORITY::GLOBAL_POWER_PIN
+                       : pin->localPower         ? PRIORITY::LOCAL_POWER_PIN
+                       : found->second->offBoard ? PRIORITY::OFF_BOARD_PIN
+                                                 : PRIORITY::PIN;
             input.pinGroup = fact.id;
             input.pinWitness = !pin->globalPowerParent && !pin->localPowerParent;
             input.invisiblePower = pin->globalPower && pin->invisible && pin->type == ELECTRICAL_PINTYPE::PT_POWER_IN
@@ -127,7 +128,7 @@ INSTANCE_CLAIMS PrepareInstanceClaims( const SCREEN_FACTS& aFacts, const INSTANC
         claim.priority = priority;
         claim.source = { id, aScope.instance };
         const bool unscoped =
-                priority == PRIORITY::GLOBAL || priority == PRIORITY::GLOBAL_POWER_PIN || priority == PRIORITY::PIN;
+                priority == PRIORITY::GLOBAL || priority == PRIORITY::GLOBAL_POWER_PIN || claim.Generated();
         claim.depth = unscoped ? 0 : aScope.depth;
         claim.path = aKeys.InternName( unscoped ? wxString() : aScope.path );
         claim.name = aKeys.InternName( item.name );

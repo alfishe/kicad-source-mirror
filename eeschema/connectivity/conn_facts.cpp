@@ -1287,8 +1287,8 @@ INSTANCE_FACTS ExtractInstanceFacts( const SCREEN_FACTS& aFacts, const SCH_SCREE
 
                     text.name = RenderPinNetName( name, reference );
                     text.ncName = RenderPinNetName( name, reference, true );
-                    text.canDrive &= symbol->DoNetList() && !symbol->GetExcludedFromBoard( &aPath, variant )
-                                     && !reference.reference.StartsWith( wxS( "#" ) );
+                    text.canDrive &= symbol->DoNetList() && !reference.reference.StartsWith( wxS( "#" ) );
+                    text.offBoard = symbol->GetExcludedFromBoard( &aPath, variant );
                 }
 
                 result.items.push_back( std::move( text ) );

@@ -189,8 +189,8 @@ PUBLICATION::ROW_UPDATE PUBLICATION::PrepareRows( const COMPONENTS& aCurrent,
                 localClaim = &record->value.claims.front();
                 local.localName = localClaim->name;
 
-                if( record->value.claims.front().priority == PRIORITY::PIN && component.content->best
-                    && component.content->best->priority == PRIORITY::PIN )
+                if( record->value.claims.front().Generated() && component.content->best
+                    && component.content->best->Generated() )
                 {
                     local.localName = component.baseName;
                     localClaim = &*component.content->best;

@@ -202,6 +202,11 @@ BOOST_AUTO_TEST_CASE( BusConnection )
     TestNetlist( "bus_connection" );
 }
 
+BOOST_AUTO_TEST_CASE( GlobalBusMembers )
+{
+    TestNetlist( "global_bus_members" );
+}
+
 BOOST_AUTO_TEST_CASE( Issue14657 )
 {
     TestNetlist( "issue14657" );
