@@ -3041,6 +3041,9 @@ static void trimOverOwnCopper( KOPENAPI_PNS_IFACE& aIface, BOARD* aBoard )
 }
 
 
+constexpr const char* TRY_STOPPED = "stopped inside the router try (job_cancel, the connection's time budget: first_pass_budget_s / rip_up_budget_s, or stop_on_plateau_s ending its turn)";
+
+
 bool routeOneImpl( PCB_CONTEXT& aContext, const ROUTE_REQUEST& aReq, nlohmann::json& aOut, std::vector<KIID>& aAdded )
 {
     BOARD*         board = aContext.GetBoard();
@@ -3692,7 +3695,7 @@ bool routeOneImpl( PCB_CONTEXT& aContext, const ROUTE_REQUEST& aReq, nlohmann::j
         if( stopped )
             profile.triesStopped++;
 
-        aOut["reason"] = stopped       ? "stopped inside the router try (job_cancel, the connection's time budget: first_pass_budget_s / rip_up_budget_s, or stop_on_plateau_s ending its turn)"
+        aOut["reason"] = stopped       ? TRY_STOPPED
                          : aReq.diffPair ? "the pair did not reach the target pads"
                          : reached     ? "the router could not fix the route"
                          : wrongLayer  ? "at the target but on another layer than its pad: a via is needed in front of it"
@@ -4778,6 +4781,21 @@ smoothGridPath( BOARD* aBoard, NETINFO_ITEM* aNet, int aWidth, const std::vector
 
 bool routeOne( PCB_CONTEXT& aContext, const ROUTE_REQUEST& aReq, nlohmann::json& aOut, std::vector<KIID>& aAdded )
 {
+    // a cancelled call starts no more searches: the router would be built only to be stopped at once
+    if( !aReq.exact && KopenapiJobCancelled() )
+    {
+        ROUTE_PROFILE  scratch;
+        ROUTE_PROFILE& profile = ROUTE_PROFILES::Of( aContext.GetBoard(), scratch );
+
+        if( !profile.stop || profile.stop() )
+        {
+            profile.triesStopped++;
+            aOut["routed"] = false;
+            aOut["reason"] = TRY_STOPPED;
+            return false;
+        }
+    }
+
     const auto   started = std::chrono::steady_clock::now();
     const size_t before = aAdded.size();
     // the router may replace a track the request names (a route going on from it): what is read of the
@@ -8563,6 +8581,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
     auto makePlan = [&]( const ROUTE_PLAN_REQUEST& aReq )
     {
         // the plan only reads the board: off the GUI thread, readers read alongside
+        const auto from = std::chrono::steady_clock::now();
         ROUTE_PLAN plan;
         KopenapiCompute( [&]() { plan = PlanRoute( aReq ); } );
 
@@ -8570,7 +8589,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         profile.plansFound += plan.found;
         profile.plansWholeBoard += plan.wholeBoard;
         profile.plansStopped += plan.stopped;
-        profile.planMs += plan.ms;
+        profile.planMs += std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - from ).count();
         return plan;
     };
 
@@ -9352,7 +9371,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         if( !ok && aAttempt.contains( "boxed_reason" ) )
             aAttempt["reason"] = aAttempt["boxed_reason"];
 
-        if( ok || !viasAllowed )
+        if( ok || !viasAllowed || KopenapiJobCancelled() )
             return ok;
 
         // the plan searched every way over the free space around the connection and found none:
@@ -21718,7 +21737,11 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
     if( dryRun )
         openAtEnd = KOPENAPI_UNROUTED{ std::max( 0, openAtStart.connections - routed ), openAtStart.nets, openAtStart.zoneFills };
     else
-        openAtEnd = KopenapiUnrouted( board );
+    {
+        buildConnectivity();
+        board->GetConnectivity()->RecalculateRatsnest();
+        openAtEnd = KopenapiUnrouted( board, false );
+    }
 
     progressPass.clear();
     KopenapiJobProgress( "done", 1, 1, std::string(), progressCounts( "done" ) );
