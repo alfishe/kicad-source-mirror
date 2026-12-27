@@ -1658,7 +1658,12 @@ std::optional<size_t> PNS_PCBNEW_RULE_RESOLVER::regionStateOf( const SEG& aSeg, 
 int PNS_PCBNEW_RULE_RESOLVER::Clearance( const PNS::ITEM* aA, const PNS::ITEM* aB,
                                          bool aUseClearanceEpsilon )
 {
-    const bool bothOwned = aA && aB && aA->Owner() && aB->Owner();
+    auto inNode = []( const PNS::ITEM* aItem )
+    {
+        return aItem && aItem->Owner() && aItem->Owner()->IsNode();
+    };
+
+    const bool bothOwned = inNode( aA ) && inNode( aB );
 
     initGeometryRules();
 
@@ -1666,7 +1671,7 @@ int PNS_PCBNEW_RULE_RESOLVER::Clearance( const PNS::ITEM* aA, const PNS::ITEM* a
 
     if( bothOwned )
     {
-        // Search cache (used for actual board items)
+        // Search cache, by address (items of a node)
         auto it = m_clearanceCache.find( CLEARANCE_CACHE_KEY( aA, aB, aUseClearanceEpsilon ) );
 
         if( it != m_clearanceCache.end() )

@@ -260,8 +260,102 @@ struct ORACLE_PROBE
 };
 
 
+/// How much farther than aReach a cell's centre stays from an obstacle on the pessimistic grid: a path runs from
+/// centre to centre, and the middle of a diagonal step comes nearer to a round or a corner than its ends do. Enough
+/// also for a step to a centre exactly at the reach (beside a straight edge, see besideEdge)
+static int stepRoom( int aReach, int aCell )
+{
+    return (int) std::ceil( (double) aCell * aCell / std::max( aReach, aCell ) ) + 1;
+}
+
+
+/// A shape's edges by where they lie: Near( p ) gives, in the shape's order, at least those within aNear of p (a
+/// pour has tens of thousands, a cell on its rim a few beside it)
+class EDGE_INDEX
+{
+public:
+    EDGE_INDEX( const SHAPE_POLY_SET& aShape, int aNear )
+    {
+        auto boxOf = []( const SEG& aEdge )
+        {
+            BOX2I b( aEdge.A, aEdge.B - aEdge.A );
+            return b.Normalize();
+        };
+
+        for( auto it = aShape.CIterateSegmentsWithHoles(); it; it++ )
+            m_edges.push_back( *it );
+
+        // few edges: all of them
+        if( m_edges.size() <= 32 )
+        {
+            m_bins.resize( 1 );
+
+            for( uint32_t i = 0; i < m_edges.size(); ++i )
+                m_bins[0].push_back( i );
+
+            return;
+        }
+
+        BOX2I box = boxOf( m_edges[0] );
+
+        for( const SEG& edge : m_edges )
+            box.Merge( boxOf( edge ) );
+
+        box.Inflate( aNear + 1 );
+        m_origin = box.GetOrigin();
+        m_bin = std::max( 2 * aNear + 1, 1 );
+
+        while( ( (int64_t) box.GetWidth() / m_bin + 1 ) * ( (int64_t) box.GetHeight() / m_bin + 1 ) > 1 << 18 )
+            m_bin *= 2;
+
+        m_nx = (int) ( box.GetWidth() / m_bin ) + 1;
+        m_ny = (int) ( box.GetHeight() / m_bin ) + 1;
+        m_bins.resize( (size_t) m_nx * m_ny );
+
+        for( uint32_t i = 0; i < m_edges.size(); ++i )
+        {
+            BOX2I reach = boxOf( m_edges[i] );
+            reach.Inflate( aNear + 1 );
+
+            const int x0 = ( reach.GetLeft() - m_origin.x ) / m_bin, x1 = std::min( m_nx - 1, ( reach.GetRight() - m_origin.x ) / m_bin );
+            const int y0 = ( reach.GetTop() - m_origin.y ) / m_bin, y1 = std::min( m_ny - 1, ( reach.GetBottom() - m_origin.y ) / m_bin );
+
+            for( int y = std::max( 0, y0 ); y <= y1; ++y )
+            {
+                for( int x = std::max( 0, x0 ); x <= x1; ++x )
+                    m_bins[(size_t) y * m_nx + x].push_back( i );
+            }
+        }
+    }
+
+    const SEG& Edge( uint32_t aIndex ) const { return m_edges[aIndex]; }
+
+    const std::vector<uint32_t>& Near( const VECTOR2I& aAt ) const
+    {
+        static const std::vector<uint32_t> none;
+
+        if( m_bins.size() == 1 && m_nx == 0 )
+            return m_bins[0];
+
+        if( aAt.x < m_origin.x || aAt.y < m_origin.y )
+            return none;
+
+        const int x = ( aAt.x - m_origin.x ) / m_bin, y = ( aAt.y - m_origin.y ) / m_bin;
+        return x < m_nx && y < m_ny ? m_bins[(size_t) y * m_nx + x] : none;
+    }
+
+private:
+    std::vector<SEG>                   m_edges;
+    std::vector<std::vector<uint32_t>> m_bins;
+    VECTOR2I                           m_origin;
+    int                                m_bin = 1;
+    int                                m_nx = 0, m_ny = 0;
+};
+
+
 /// The board's obstacles to aProbe's track centre and via centre, rasterised on aGrid in aModes (OPT: under
-/// the true shape by the cell's reach, PES: over it). aMark( owner, layer, cell, mode ) per shut cell:
+/// the true shape by the cell's reach; PES: a centre outside is legal, and so is a step between two such).
+/// aMark( owner, layer, cell, mode ) per shut cell:
 /// owner the net of the copper that shuts it (-1: shut for every net), layer an index in aLayers or -1 for
 /// the via grid. Copper of aSkipNet is left out (hole to hole is not). aZonesYield: zone copper shuts no
 /// via cell (a refill clears round a new via). Tracks and vias of aYieldTracks' nets are left out (their
@@ -278,6 +372,54 @@ std::vector<OBSTACLE> rasteriseObstacles( BOARD* aBoard, const std::vector<PCB_L
     const size_t                 cells = aGrid.Cells();
     const int                    halfWidth = aProbe.width / 2, viaRadius = aProbe.viaDia / 2;
     const bool                   vias = aProbe.vias;
+    const int                    fineError = std::clamp( aGrid.cell / 40, 1, aMaxError );
+
+    std::vector<uint8_t>         inner( std::find( aModes.begin(), aModes.end(), PES ) != aModes.end() ? cells : 0, 0 );
+
+    auto growBy = [&]( uint8_t aMode, int aReach, bool aVia )
+    {
+        return aMode == OPT ? aReach - aDiag : aReach + ( aVia ? -1 : std::min( stepRoom( aReach, aGrid.cell ), aDiag ) );
+    };
+
+    // a straight edge of the shape has aAt at aReach or more in front of its line and all of the shape within aNear
+    // behind it: a step between two such centres of one edge keeps the reach, however little room there is
+    auto besideEdge = [&]( const EDGE_INDEX& aEdges, const VECTOR2I& aAt, int aReach, int aNear )
+    {
+        std::vector<VECTOR2I> close;
+        double                most = 0;
+        VECTOR2D              normal;
+        VECTOR2I              on;
+
+        for( const uint32_t i : aEdges.Near( aAt ) )
+        {
+            const SEG&     edge = aEdges.Edge( i );
+            const VECTOR2I at = edge.NearestPoint( aAt );
+
+            if( ( VECTOR2D( aAt ) - VECTOR2D( at ) ).EuclideanNorm() > aNear )
+                continue;
+
+            close.push_back( at );
+            const VECTOR2D along( edge.B - edge.A );
+            const double   length = along.EuclideanNorm();
+
+            if( length < 4.0 * aGrid.cell )
+                continue;
+
+            VECTOR2D     n( -along.y / length, along.x / length );
+            const double d = n.Dot( VECTOR2D( aAt - edge.A ) );
+
+            if( std::abs( d ) > most )
+            {
+                most = std::abs( d );
+                normal = d < 0 ? n * -1.0 : n;
+                on = edge.A;
+            }
+        }
+
+        return most >= aReach - 1
+               && std::all_of( close.begin(), close.end(), [&]( const VECTOR2I& aPoint )
+                               { return normal.Dot( VECTOR2D( aPoint - on ) ) <= 1.5; } );
+    };
 
     // the board edge: centres within the edge clearance (+ the half track / via) of the outline, or outside
     {
@@ -291,12 +433,13 @@ std::vector<OBSTACLE> rasteriseObstacles( BOARD* aBoard, const std::vector<PCB_L
             for( const uint8_t mode : aModes )
             {
                 SHAPE_POLY_SET inside = aOutline;
-                const int      by = mode == OPT ? reach - aDiag : reach + aDiag;
+                const int      by = growBy( mode, reach, isVia );
+                const int      error = mode == OPT ? aMaxError : fineError;
 
                 if( by > 0 )
-                    inside.Deflate( by, CORNER_STRATEGY::ROUND_ALL_CORNERS, aMaxError );
+                    inside.Deflate( by, CORNER_STRATEGY::ROUND_ALL_CORNERS, error );
                 else if( by < 0 )
-                    inside.Inflate( -by, CORNER_STRATEGY::ROUND_ALL_CORNERS, aMaxError );
+                    inside.Inflate( -by, CORNER_STRATEGY::ROUND_ALL_CORNERS, error );
 
                 std::vector<uint8_t> in( cells, 0 );
                 aGrid.Fill( inside, [&]( size_t i ) { in[i] = 1; } );
@@ -366,18 +509,35 @@ std::vector<OBSTACLE> rasteriseObstacles( BOARD* aBoard, const std::vector<PCB_L
     };
 
     // an item's copper on a layer, grown by aReach, under (OPT) or over (PES) the true shape
-    auto mark = [&]( int aOwner, int aLayer, int aReach, const std::function<void( SHAPE_POLY_SET&, int, ERROR_LOC )>& aShape )
+    auto mark = [&]( int aOwner, int aLayer, int aReach, const std::function<void( SHAPE_POLY_SET&, int, int, ERROR_LOC )>& aShape )
     {
         for( const uint8_t mode : aModes )
         {
-            const int      grow = mode == OPT ? aReach - aDiag : aReach + aDiag;
+            const int      grow = growBy( mode, aReach, aLayer < 0 );
             SHAPE_POLY_SET poly;
-            aShape( poly, std::max( grow, 0 ), mode == OPT ? ERROR_INSIDE : ERROR_OUTSIDE );
+            aShape( poly, std::max( grow, 0 ), mode == OPT ? aMaxError : fineError, mode == OPT ? ERROR_INSIDE : ERROR_OUTSIDE );
 
             if( grow < 0 )
                 poly.Deflate( -grow, CORNER_STRATEGY::ROUND_ALL_CORNERS, aMaxError );
 
-            aGrid.Fill( poly, [&]( size_t i ) { aMark( aOwner, aLayer, i, mode ); } );
+            if( mode == OPT || aLayer < 0 )
+            {
+                aGrid.Fill( poly, [&]( size_t i ) { aMark( aOwner, aLayer, i, mode ); } );
+                continue;
+            }
+
+            // the centres exactly at the reach of a straight edge stay open: tracks fill a gap of their exact width
+            SHAPE_POLY_SET close, bare;
+            aShape( close, std::max( aReach - 1, 0 ), fineError, ERROR_OUTSIDE );
+            aShape( bare, 0, fineError, ERROR_OUTSIDE );
+            const EDGE_INDEX edges( bare, grow + fineError );
+            aGrid.Fill( close, [&]( size_t i ) { inner[i] = 1; } );
+            aGrid.Fill( poly, [&]( size_t i )
+            {
+                if( inner[i] || !besideEdge( edges, aGrid.Centre( (int) ( i % aGrid.nx ), (int) ( i / aGrid.nx ) ), aReach, grow + fineError ) )
+                    aMark( aOwner, aLayer, i, mode );
+            } );
+            aGrid.Fill( close, [&]( size_t i ) { inner[i] = 0; } );
         }
     };
 
@@ -492,9 +652,9 @@ std::vector<OBSTACLE> rasteriseObstacles( BOARD* aBoard, const std::vector<PCB_L
             if( !hole )
                 continue;
 
-            auto shape = [&]( SHAPE_POLY_SET& aPoly, int aGrow, ERROR_LOC aLoc )
+            auto shape = [&]( SHAPE_POLY_SET& aPoly, int aGrow, int aError, ERROR_LOC aLoc )
             {
-                TransformOvalToPolygon( aPoly, hole->GetSeg().A, hole->GetSeg().B, hole->GetWidth() + 2 * aGrow, aMaxError, aLoc );
+                TransformOvalToPolygon( aPoly, hole->GetSeg().A, hole->GetSeg().B, hole->GetWidth() + 2 * aGrow, aError, aLoc );
             };
 
             const int owner = ownerOf( o.item );
@@ -529,19 +689,19 @@ std::vector<OBSTACLE> rasteriseObstacles( BOARD* aBoard, const std::vector<PCB_L
         const int l = (int) ( std::find( aLayers.begin(), aLayers.end(), o.layer ) - aLayers.begin() );
         const bool ruleArea = o.item->Type() == PCB_ZONE_T && static_cast<ZONE*>( o.item )->GetIsRuleArea();
 
-        auto shape = [&]( SHAPE_POLY_SET& aPoly, int aGrow, ERROR_LOC aLoc )
+        auto shape = [&]( SHAPE_POLY_SET& aPoly, int aGrow, int aError, ERROR_LOC aLoc )
         {
             if( ruleArea )
             {
                 aPoly = static_cast<ZONE*>( o.item )->GetBoardOutline();
 
                 if( aGrow > 0 )
-                    aPoly.Inflate( aGrow, CORNER_STRATEGY::ROUND_ALL_CORNERS, aMaxError );
+                    aPoly.Inflate( aGrow, CORNER_STRATEGY::ROUND_ALL_CORNERS, aError );
 
                 return;
             }
 
-            o.item->TransformShapeToPolygon( aPoly, o.layer, aGrow, aMaxError, aLoc );
+            o.item->TransformShapeToPolygon( aPoly, o.layer, aGrow, aError, aLoc );
         };
 
         const int owner = ruleArea || o.anyNet ? -1 : ownerOf( o.item );
@@ -2387,6 +2547,40 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             }
         }
 
+        // no such pins: a gap between two pads facing each other that a whole number of tracks fills with less than
+        // half a cell to spare has the tracks' centre lines, counted from its edges, on cell centres; the fewer tracks, the
+        // more it counts
+        const int  clr = pair - width;
+        const bool gapsX = byX.empty(), gapsY = byY.empty();
+
+        auto fit = [&]( int aLow, int aHigh, int aFrom, std::map<int, int>& aCount )
+        {
+            const int n = ( aHigh - aLow - clr ) / pair;
+            const int spare = aHigh - aLow - clr - n * pair;
+
+            if( n >= 1 && n <= 8 && spare >= 0 && spare < grid.cell / 2 )
+                aCount[residue( aLow + clr + width / 2 + spare / 2, aFrom )] += 9 - n;
+        };
+
+        for( size_t i = 0; i < pads.size(); ++i )
+        {
+            const BOX2I a = pads[i]->GetBoundingBox();
+
+            for( size_t k = i + 1; k < pads.size(); ++k )
+            {
+                const BOX2I b = pads[k]->GetBoundingBox();
+
+                if( !( pads[i]->GetLayerSet() & pads[k]->GetLayerSet() & LSET::AllCuMask() ).any() )
+                    continue;
+
+                if( gapsX && std::min( a.GetBottom(), b.GetBottom() ) - std::max( a.GetTop(), b.GetTop() ) > grid.cell )
+                    fit( std::min( a.GetRight(), b.GetRight() ), std::max( a.GetLeft(), b.GetLeft() ), edges.GetX(), byX );
+
+                if( gapsY && std::min( a.GetRight(), b.GetRight() ) - std::max( a.GetLeft(), b.GetLeft() ) > grid.cell )
+                    fit( std::min( a.GetBottom(), b.GetBottom() ), std::max( a.GetTop(), b.GetTop() ), edges.GetY(), byY );
+            }
+        }
+
         auto most = []( const std::map<int, int>& aCount )
         {
             int best = 0, count = 0;
@@ -2454,7 +2648,23 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         };
 
         std::vector<PAD_REACH>                          padReach;
+
+        /// a point of an island's copper (a track's end, a via, a pad) and its nearest pad along the board's copper,
+        /// off the window too: the length there, the vias on that way, the pad's place in islandPads read in a row
+        struct COPPER_POINT
+        {
+            VECTOR2I at;
+            int      island = 0;
+            double   length = 0;
+            int      vias = 0;
+            int      pad = -1;
+        };
+
+        std::vector<COPPER_POINT>                       copper;
+        bool                                            measured = false;
+        bool                                            overAlways = false; // over the limits each time it was routed, alone first
         uint32_t                                        routedAt = 0;    // the step of its last route (0: none)
+        std::vector<uint64_t>                           looked;          // a bit per cell its last route's searches went on from
     };
 
     std::vector<JOB>                                          jobs;
@@ -3121,6 +3331,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
     const int    DY[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
     const float  STEP[8] = { 1.f, 1.f, 1.f, 1.f, (float) M_SQRT2, (float) M_SQRT2, (float) M_SQRT2, (float) M_SQRT2 };
     const float  viaCost = (float) ( pcbIUScale.mmToIU( aArgs.value( "via_cost_mm", 1.0 ) ) / (double) grid.cell );
+    const float  viaShare = (float) aArgs.value( "via_share", 1.0 );
     // pcb_route's quality limits: a path with more vias on its way (its own, and a cut piece's it joins) or
     // longer than max_detour times the straight way between its ends plus the slack is over them
     const int    qMaxVias = aArgs.value( "max_vias", 0 );
@@ -3133,6 +3344,129 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
     bool         halted = false; // the job was asked to stop inside a net's search: the net keeps what it joined
     uint32_t     asked = 0;
     int          searches = 0;   // searches started (per join, again when a path's vias come too near or past the bound)
+
+    // aJob.copper: every point of the islands' copper with its nearest pad along it
+    auto measureCopper = [&]( JOB& aJob )
+    {
+        aJob.measured = true;
+        std::shared_ptr<CN_CONNECTIVITY_ALGO> algo = conn->GetConnectivityAlgo();
+        int                                   padBase = 0;
+
+        for( size_t k = 0; algo && k < aJob.islands.size(); ++k )
+        {
+            const std::vector<BOARD_CONNECTED_ITEM*>&     items = aJob.islands[k];
+            std::map<const BOARD_CONNECTED_ITEM*, size_t> idOf;
+            std::vector<std::vector<size_t>>              pointsOf( items.size() );
+            std::vector<JOB::COPPER_POINT>                points;
+            std::vector<uint8_t>                          isVia;
+            std::vector<std::vector<std::pair<size_t, double>>> next;
+
+            auto addPoint = [&]( size_t aItem, const VECTOR2I& aAt )
+            {
+                pointsOf[aItem].push_back( points.size() );
+                points.push_back( { aAt, (int) k, std::numeric_limits<double>::max(), 0, -1 } );
+                isVia.push_back( items[aItem]->Type() == PCB_VIA_T );
+                next.emplace_back();
+            };
+
+            auto link = [&]( size_t aA, size_t aB, double aLength )
+            {
+                next[aA].emplace_back( aB, aLength );
+                next[aB].emplace_back( aA, aLength );
+            };
+
+            std::vector<std::pair<size_t, int>> pads;
+
+            for( size_t i = 0; i < items.size(); ++i )
+            {
+                idOf[items[i]] = i;
+
+                if( items[i]->Type() == PCB_TRACE_T || items[i]->Type() == PCB_ARC_T )
+                {
+                    const PCB_TRACK* track = static_cast<const PCB_TRACK*>( items[i] );
+                    addPoint( i, track->GetStart() );
+                    addPoint( i, track->GetEnd() );
+                    link( points.size() - 2, points.size() - 1, track->GetLength() );
+                }
+                else if( items[i]->Type() != PCB_ZONE_T )
+                {
+                    addPoint( i, items[i]->GetPosition() );
+
+                    if( items[i]->Type() == PCB_PAD_T )
+                        pads.emplace_back( points.size() - 1, padBase + (int) pads.size() );
+                }
+            }
+
+            for( size_t i = 0; i < items.size(); ++i )
+            {
+                if( pointsOf[i].empty() || !algo->ItemExists( items[i] ) )
+                    continue;
+
+                for( CN_ITEM* cn : algo->ItemEntry( items[i] ).GetItems() )
+                {
+                    for( CN_ITEM* other : cn->ConnectedItems() )
+                    {
+                        auto it = other->Valid() ? idOf.find( other->Parent() ) : idOf.end();
+
+                        if( it == idOf.end() || it->second <= i || pointsOf[it->second].empty() )
+                            continue;
+
+                        // joined where their nearest points lie: an end on the middle of a track is as far from
+                        // that track's ends as it is along it
+                        std::tuple<double, size_t, size_t> least{ std::numeric_limits<double>::max(), 0, 0 };
+
+                        for( size_t a : pointsOf[i] )
+                        {
+                            for( size_t b : pointsOf[it->second] )
+                            {
+                                const double d = ( VECTOR2D( points[a].at ) - VECTOR2D( points[b].at ) ).EuclideanNorm();
+                                least = std::min( least, std::make_tuple( d, a, b ) );
+                            }
+                        }
+
+                        link( std::get<1>( least ), std::get<2>( least ), std::get<0>( least ) );
+                    }
+                }
+            }
+
+            std::set<std::pair<double, size_t>> todo;
+
+            for( const auto& [p, index] : pads )
+            {
+                points[p].length = 0;
+                points[p].pad = index;
+                todo.insert( { 0.0, p } );
+            }
+
+            while( !todo.empty() )
+            {
+                const auto [length, p] = *todo.begin();
+                todo.erase( todo.begin() );
+
+                if( length > points[p].length )
+                    continue;
+
+                for( const auto& [n, step] : next[p] )
+                {
+                    if( length + step < points[n].length )
+                    {
+                        points[n].length = length + step;
+                        points[n].vias = points[p].vias + isVia[n];
+                        points[n].pad = points[p].pad;
+                        todo.insert( { length + step, n } );
+                    }
+                }
+            }
+
+            padBase += (int) pads.size();
+
+            for( const JOB::COPPER_POINT& p : points )
+            {
+                if( p.pad >= 0 )
+                    aJob.copper.push_back( p );
+            }
+        }
+    };
 
     COST_QUEUE open;
 
@@ -3148,6 +3482,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         int x0 = 0, y0 = 0, x1 = grid.nx - 1, y1 = grid.ny - 1;
 
         aJob.cut = false;
+        aJob.looked.assign( ( cells + 63 ) / 64, 0 );
 
         if( !aJob.wide )
         {
@@ -3220,6 +3555,24 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 }
             }
         }
+
+        if( ( qMaxVias > 0 || qDetour > 0 ) && !aJob.measured )
+            measureCopper( aJob );
+
+        // the window's states of a measured point on its island
+        auto statesOn = [&]( const JOB::COPPER_POINT& aPoint, auto&& aEach )
+        {
+            const int x = ( aPoint.at.x - grid.origin.x ) / grid.cell - x0, y = ( aPoint.at.y - grid.origin.y ) / grid.cell - y0;
+
+            if( aPoint.at.x < grid.origin.x || aPoint.at.y < grid.origin.y || x < 0 || y < 0 || x >= wx || y >= wy )
+                return;
+
+            for( int l = 0; l < L; ++l )
+            {
+                if( const size_t st = (size_t) l * wc + (size_t) y * wx + x; island[st] == (int16_t) aPoint.island )
+                    aEach( st );
+            }
+        };
 
         // with max_vias: where the net's copper changes layer (its vias, its pads with a hole) and its pads'
         // centres, to count the vias on its copper from a joint to the nearest pad as the gate does
@@ -3352,6 +3705,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             struct FOCUS
             {
                 float ax, ay, bx, by, most;
+                int   pad;   // the tree's pad
             };
 
             std::vector<FOCUS> foci;
@@ -3368,18 +3722,23 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                     if( !joined[a] )
                         continue;
 
+                    int first = 0;
+
+                    for( size_t i = 0; i < a; ++i )
+                        first += (int) aJob.islandPads[i].size();
+
                     for( size_t b = 0; b < aJob.islands.size() && foci.size() <= qFociMax; ++b )
                     {
                         if( joined[b] || !hasCells[b] )
                             continue;
 
-                        for( const VECTOR2I& pa : aJob.islandPads[a] )
+                        for( size_t p = 0; p < aJob.islandPads[a].size(); ++p )
                         {
                             for( const VECTOR2I& pb : aJob.islandPads[b] )
                             {
-                                const auto [ax, ay] = cellOf( pa );
+                                const auto [ax, ay] = cellOf( aJob.islandPads[a][p] );
                                 const auto [bx, by] = cellOf( pb );
-                                foci.push_back( { ax, ay, bx, by, qDetour * std::hypot( bx - ax, by - ay ) + qSlack + 2 } );
+                                foci.push_back( { ax, ay, bx, by, qDetour * std::hypot( bx - ax, by - ay ) + qSlack + 2, first + (int) p } );
                             }
                         }
                     }
@@ -3388,6 +3747,13 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 if( foci.size() > qFociMax )
                     foci.clear();
             }
+
+            // per pad of the tree a way starts at (0: not known), per cell: the longest way that may reach the cell
+            constexpr float                 NOT_JUDGED = std::numeric_limits<float>::lowest();
+            std::vector<std::vector<float>> lengthTo( 1 );
+
+            for( const std::vector<VECTOR2I>& pads : aJob.islandPads )
+                lengthTo.resize( lengthTo.size() + pads.size() );
 
             // per cell of the window: 0 not judged yet, 1 inside, 2 outside (the search steps into a cell many times)
             std::vector<uint8_t> boundSeen( foci.empty() ? 0 : wc, 0 );
@@ -3431,6 +3797,19 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                         padVias[st] = 0;
                         todo.push_front( st );
                     }
+                }
+
+                // the copper off the window too
+                for( const JOB::COPPER_POINT& p : aJob.copper )
+                {
+                    statesOn( p, [&]( size_t aS )
+                              {
+                                  if( padVias[aS] > p.vias )
+                                  {
+                                      padVias[aS] = (int16_t) p.vias;
+                                      todo.push_back( aS );
+                                  }
+                              } );
                 }
 
                 while( !todo.empty() )
@@ -3481,7 +3860,103 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 return padVias[aS] != NO_PAD ? padVias[aS] : aJob.islandVias[aIsland];
             };
 
+            // per state of the net's copper: its nearest pad along the copper and the length there (cells), the
+            // window's copper from the points measured on the board's (a pad off the window too)
+            std::vector<float>    padLen;
+            std::vector<int16_t>  padOf;
+            std::vector<VECTOR2I> padAt;
+
+            if( qDetour > 0 )
+            {
+                for( const std::vector<VECTOR2I>& pads : aJob.islandPads )
+                    padAt.insert( padAt.end(), pads.begin(), pads.end() );
+
+                padLen.assign( wc * L, std::numeric_limits<float>::max() );
+                padOf.assign( wc * L, -1 );
+                std::set<std::pair<float, size_t>> todo;
+
+                auto reach = [&]( size_t aS, float aLength, int16_t aPad )
+                {
+                    if( aLength < padLen[aS] )
+                    {
+                        padLen[aS] = aLength;
+                        padOf[aS] = aPad;
+                        todo.insert( { aLength, aS } );
+                    }
+                };
+
+                for( const JOB::COPPER_POINT& p : aJob.copper )
+                    statesOn( p, [&]( size_t aS ) { reach( aS, (float) ( p.length / grid.cell ), (int16_t) p.pad ); } );
+
+                auto group = [&]( size_t aS ) -> int { return tree[aS] ? -2 : island[aS]; };
+
+                while( !todo.empty() )
+                {
+                    const auto [length, st] = *todo.begin();
+                    todo.erase( todo.begin() );
+
+                    if( length > padLen[st] )
+                        continue;
+
+                    const int    gr = group( st ), l = (int) ( st / wc );
+                    const size_t i = st % wc;
+                    const int    x = (int) ( i % wx ), y = (int) ( i / wx );
+
+                    for( int d = 0; d < 8; ++d )
+                    {
+                        const int nx = x + DX[d], ny = y + DY[d];
+
+                        if( nx < 0 || ny < 0 || nx >= wx || ny >= wy )
+                            continue;
+
+                        const size_t n = (size_t) l * wc + (size_t) ny * wx + nx;
+
+                        if( group( n ) == gr )
+                            reach( n, length + STEP[d], padOf[st] );
+                    }
+
+                    for( int m = 0; m < L && !layerChange.empty() && layerChange[i]; ++m )
+                    {
+                        const size_t n = (size_t) m * wc + i;
+
+                        if( m != l && group( n ) == gr )
+                            reach( n, length, padOf[st] );
+                    }
+                }
+            }
+
+            auto copperTo = [&]( size_t aS ) -> float { return padOf.empty() || padOf[aS] < 0 ? 0.f : padLen[aS]; };
+
+            // the most a way between the two pads may take, as the gate judges a leg
+            auto mostBetween = [&]( int aPadA, int aPadB ) -> float
+            {
+                return aPadA < 0 || aPadB < 0 ? std::numeric_limits<float>::max()
+                                              : qDetour * (float) ( ( VECTOR2D( padAt[aPadA] ) - VECTOR2D( padAt[aPadB] ) ).EuclideanNorm() / grid.cell ) + qSlack;
+            };
+
             const float onCopperVia = viaCost * aJob.viaPenalty;
+
+            // the first ways, on one layer: of those as long as each other the one from nearest a pad's centre (far less
+            // than a step). With vias it is left out: such starts take the nets longer to settle
+            auto offAxis = [&]( size_t aS ) -> float
+            {
+                const float x = (float) ( aS % wc % wx ), y = (float) ( aS % wc / wx );
+                float       least = 40;
+
+                for( size_t k = 0; k < aJob.islands.size(); ++k )
+                {
+                    for( const VECTOR2I& pad : aJob.islandPads[k] )
+                    {
+                        if( !joined[k] )
+                            break;
+
+                        least = std::min( least, std::hypot( (float) ( pad.x - grid.origin.x ) / grid.cell - x0 - 0.5f - x,
+                                                             (float) ( pad.y - grid.origin.y ) / grid.cell - y0 - 0.5f - y ) );
+                    }
+                }
+
+                return 0.001f * least;
+            };
 
             // a path whose own vias come nearer each other than hole to hole is searched again with no
             // other via round the first of them
@@ -3494,7 +3969,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             // instead of going round it; when no way within them is found, the search runs again without
             bool                 limited = ( qDetour > 0 && !foci.empty() ) || qMaxVias > 0;
             std::vector<float>   wayLen;
-            std::vector<int16_t> wayVias;
+            std::vector<int16_t> wayVias, wayPad;
 
             for( int attempt = 0;; ++attempt )
             {
@@ -3512,16 +3987,37 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 {
                     wayLen.assign( wc * L, 0.f );
                     wayVias.assign( wc * L, 0 );
+                    wayPad.assign( wc * L, -1 );
                 }
 
-                auto withinLength = [&]( float aLen, int aX, int aY )
+                auto withinLength = [&]( float aLen, int aX, int aY, int aPad )
                 {
                     if( qDetour <= 0 || foci.empty() )
                         return true;
 
+                    std::vector<float>& kept = lengthTo[aPad + 1];
+
+                    if( kept.empty() )
+                        kept.assign( wc, NOT_JUDGED );
+
+                    // a length within rounding of the longest is judged below
+                    float& longest = kept[(size_t) aY * wx + aX];
+
+                    if( longest == NOT_JUDGED )
+                    {
+                        for( const FOCUS& f : foci )
+                        {
+                            if( aPad < 0 || aPad == f.pad )
+                                longest = std::max( longest, f.most - std::hypot( aX - f.bx, aY - f.by ) );
+                        }
+                    }
+
+                    if( std::abs( aLen - longest ) > 0.05f )
+                        return aLen < longest;
+
                     for( const FOCUS& f : foci )
                     {
-                        if( aLen + std::hypot( aX - f.bx, aY - f.by ) <= f.most )
+                        if( ( aPad < 0 || aPad == f.pad ) && aLen + std::hypot( aX - f.bx, aY - f.by ) <= f.most )
                             return true;
                     }
 
@@ -3544,11 +4040,15 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 {
                     if( tree[s] )
                     {
-                        g[s] = onCopperVia * viasToPad( s, 0 );
+                        g[s] = onCopperVia * viasToPad( s, 0 ) + ( vias || aPresent > 0 ? 0.f : offAxis( s ) );
                         open.push( g[s] + h( s ), (uint32_t) s );
 
                         if( limited )
+                        {
                             wayVias[s] = (int16_t) viasToPad( s, 0 );
+                            wayLen[s] = copperTo( s );
+                            wayPad[s] = padOf.empty() ? -1 : padOf[s];
+                        }
                     }
                 }
 
@@ -3578,7 +4078,8 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                         continue;
 
                     if( island[s] >= 0 && !joined[island[s]]
-                        && !( limited && qMaxVias > 0 && wayVias[s] + viasToPad( s, island[s] ) > qMaxVias ) )
+                        && !( limited && qMaxVias > 0 && wayVias[s] + viasToPad( s, island[s] ) > qMaxVias )
+                        && !( limited && qDetour > 0 && wayLen[s] + copperTo( s ) > mostBetween( wayPad[s], padOf[s] ) ) )
                     {
                         const float extra = onCopperVia * viasToPad( s, island[s] );
 
@@ -3598,6 +4099,9 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                     const int    l = (int) ( s / wc );
                     const size_t i = s % wc;
                     const int    x = (int) ( i % wx ), y = (int) ( i / wx );
+
+                    const size_t gi = (size_t) ( y + y0 ) * grid.nx + ( x + x0 );
+                    aJob.looked[gi / 64] |= uint64_t( 1 ) << ( gi % 64 );
 
                     // a cell on the window's edge taken before the end: a way past the edge may cost less
                     if( ( x == 0 && x0 > 0 ) || ( y == 0 && y0 > 0 ) || ( x == wx - 1 && x1 < grid.nx - 1 )
@@ -3622,7 +4126,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                         if( !foci.empty() && island[n] < 0 && !inBound( nx, ny ) )
                             continue;
 
-                        if( limited && island[n] < 0 && !withinLength( wayLen[s] + STEP[d], nx, ny ) )
+                        if( limited && island[n] < 0 && !withinLength( wayLen[s] + STEP[d], nx, ny, wayPad[s] ) )
                             continue;
 
                         const float c = g[s] + STEP[d] * ( 1.f + history[k] ) * ( 1.f + aPresent * claimT[k] );
@@ -3636,6 +4140,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                             if( limited )
                             {
                                 wayLen[n] = wayLen[s] + STEP[d];
+                                wayPad[n] = wayPad[s];
                                 wayVias[n] = wayVias[s];
                             }
                         }
@@ -3643,8 +4148,6 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
 
                     if( !vias )
                         continue;
-
-                    const size_t gi = global( s ) % cells;
 
                     if( ( ownV[gi] != 0 && ownV[gi] != me ) || viaNear[i] || ( limited && qMaxVias > 0 && wayVias[s] + 1 > qMaxVias ) )
                         continue;
@@ -3665,7 +4168,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                         if( own[k] != 0 && own[k] != me )
                             continue;
 
-                        const float c = g[s] + viaCost * aJob.viaPenalty * ( 1.f + historyVia[gi] ) * ( 1.f + aPresent * share );
+                        const float c = g[s] + viaCost * aJob.viaPenalty * ( 1.f + historyVia[gi] ) * ( 1.f + viaShare * aPresent * share );
 
                         if( c < g[n] )
                         {
@@ -3676,6 +4179,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                             if( limited )
                             {
                                 wayLen[n] = wayLen[s];
+                                wayPad[n] = wayPad[s];
                                 wayVias[n] = (int16_t) ( wayVias[s] + 1 );
                             }
                         }
@@ -3783,7 +4287,16 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 const bool    viasOver = qMaxVias > 0 && onWay > qMaxVias;
                 aJob.wayViasMost = std::max( aJob.wayViasMost, onWay );
 
-                const bool lengthOver = qDetour > 0 && steps > qDetour * straight + qSlack;
+                // with the copper between the path's ends and their pads, when those are known
+                double most = qDetour * straight + qSlack;
+
+                if( const size_t s = local( path.front() ); !padOf.empty() && padOf[s] >= 0 && padOf[reached] >= 0 )
+                {
+                    steps += copperTo( s ) + copperTo( (size_t) reached );
+                    most = mostBetween( padOf[s], padOf[reached] );
+                }
+
+                const bool lengthOver = qDetour > 0 && steps > most;
 
                 if( viasOver || lengthOver )
                 {
@@ -3792,13 +4305,13 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                     aJob.overLength |= lengthOver;
 
                     const double cellMm = pcbIUScale.IUTomm( grid.cell );
-                    const double most = qDetour > 0 ? ( qDetour * straight + qSlack ) * cellMm : 0;
+                    const double mostMm = qDetour > 0 ? most * cellMm : 0;
 
-                    if( aJob.overWorst.is_null() || steps * cellMm - most > aJob.overWorst.value( "length_mm", 0.0 ) - aJob.overWorst.value( "most_mm", 0.0 )
+                    if( aJob.overWorst.is_null() || steps * cellMm - mostMm > aJob.overWorst.value( "length_mm", 0.0 ) - aJob.overWorst.value( "most_mm", 0.0 )
                         || onWay > aJob.overWorst.value( "vias", 0 ) )
                     {
                         aJob.overWorst = { { "vias", onWay }, { "length_mm", std::round( steps * cellMm * 100 ) / 100 },
-                                           { "most_mm", qDetour > 0 ? nlohmann::json( std::round( most * 100 ) / 100 ) : nlohmann::json() } };
+                                           { "most_mm", qDetour > 0 ? nlohmann::json( std::round( mostMm * 100 ) / 100 ) : nlohmann::json() } };
                     }
                 }
             }
@@ -4195,6 +4708,34 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         return out;
     };
 
+    // the net's last searches went on from a cell a claim at this one reaches, or from one beside such a cell
+    auto lookedNear = [&]( const JOB& aJob, int aX, int aY )
+    {
+        const int reach = claimReach + 1;
+        const int xa = std::max( 0, aX - reach ), xb = std::min( grid.nx - 1, aX + reach );
+
+        for( int y = std::max( 0, aY - reach ); y <= std::min( grid.ny - 1, aY + reach ); ++y )
+        {
+            const size_t from = (size_t) y * grid.nx + xa, to = (size_t) y * grid.nx + xb;
+
+            for( size_t w = from / 64; w <= to / 64; ++w )
+            {
+                uint64_t bits = aJob.looked[w];
+
+                if( w == from / 64 )
+                    bits &= ~uint64_t( 0 ) << ( from % 64 );
+
+                if( w == to / 64 )
+                    bits &= ~uint64_t( 0 ) >> ( 63 - to % 64 );
+
+                if( bits )
+                    return true;
+            }
+        }
+
+        return false;
+    };
+
     auto unchanged = [&]( const JOB& aJob )
     {
         if( !aJob.routedAt || aJob.over || aJob.joined < (int) aJob.islands.size() || conflicts( aJob, nullptr, nullptr ) )
@@ -4234,7 +4775,8 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
 
             for( int x = x0; x <= x1; ++x )
             {
-                if( row[x] > aJob.routedAt )
+                // cheaper only where its searches never looked: they would go the same way
+                if( row[x] > aJob.routedAt && lookedNear( aJob, x, y ) )
                     return false;
             }
         }
@@ -4267,6 +4809,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
         }
 
         stopped = halted;
+        job.overAlways = job.over > 0;
 
         claim( job, 1 );
         job.routedAt = ++step;
@@ -4277,7 +4820,35 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
     const bool blind = aArgs.value( "stop_blind", false )
                        && std::any_of( jobs.begin(), jobs.end(), []( const JOB& aJob ) { return !aJob.noCells.empty(); } );
 
-    for( ; round <= maxRounds && work <= workCap && !stopped && !blind; ++round )
+    // stop_refused: a net not joined while no other net costs it anything is joined in no later round (the others
+    // only make its ways dearer), one over the limits then and in every round until its vias are as dear as they
+    // get stays over them
+    const bool           stopRefused = aArgs.contains( "stop_refused" );
+    const nlohmann::json refusal = aArgs.value( "stop_refused", nlohmann::json::object() );
+    const NETINFO_ITEM*  refusalNet = stopRefused ? KopenapiFindNet( board, refusal.value( "net", std::string() ) ) : nullptr;
+    const int            refusalOthers = refusal.value( "others", 0 );
+    const bool           narrower = widthMode == "opt" && !widthsAsMin;   // the nets may still be solved narrower
+    constexpr int        OVER_ROUNDS = 6;                                 // viaPenalty doubles each round, 64 at most
+
+    auto refusedOver = [&]()
+    {
+        int  over = 0;
+        bool own = false;
+
+        for( const JOB& job : jobs )
+        {
+            over += job.overAlways;
+            own |= job.overAlways && refusalNet && job.net == refusalNet->GetNetCode();
+        }
+
+        return own || over > ( narrower ? 0 : refusalOthers );
+    };
+
+    const bool    apart = stopRefused && !stopped && !blind && work <= workCap
+                       && std::any_of( jobs.begin(), jobs.end(), []( const JOB& aJob ) { return aJob.joined < (int) aJob.islands.size(); } );
+    bool          overRefused = false;
+
+    for( ; round <= maxRounds && work <= workCap && !stopped && !blind && !apart; ++round )
     {
         size_t shared = 0, nets = 0, overNets = 0;
 
@@ -4370,6 +4941,12 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             break;
         }
 
+        if( stopRefused && round >= OVER_ROUNDS && refusedOver() )
+        {
+            overRefused = true;
+            break;
+        }
+
         if( patience > 0 && bestRound >= 0 && round - bestRound >= patience )
         {
             impatient = true;
@@ -4406,6 +4983,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             const int    searchesBefore = searches;
             route( job, present );
             stopped = halted;
+            job.overAlways = job.overAlways && job.over > 0;
             const double netMs = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - netStarted ).count();
 
             if( netMs > slowestMs )
@@ -4678,6 +5256,9 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                              { "via_mm", vias ? nlohmann::json( { pcbIUScale.IUTomm( job.probe.viaDia ), pcbIUScale.IUTomm( job.probe.viaDrill ) } )
                                               : nlohmann::json() } };
 
+        if( ( apart && !whole ) || ( overRefused && job.overAlways ) )
+            n["refused_alone"] = apart ? "unjoined" : "over_limits";
+
         if( aArgs.value( "paths", true ) )
         {
             nlohmann::json paths = nlohmann::json::array();
@@ -4745,6 +5326,10 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
 
     if( blind )
         out["stopped_blind"] = true;
+
+    if( apart || overRefused )
+        out["stopped_refused"] = true;
+
     out["best_round"] = bestRound;
     out["widths_as_min"] = widthsAsMin;
 
@@ -6851,14 +7436,16 @@ KOPENAPI_REGISTER( "pcb_route_oracle_joint",
                         "margin_mm":{"type":"number","default":3,"description":"a net's search window round its copper (the whole board when it fails, and for a net still sharing whose search took a cell on the window's edge: a way round may lie past it)"},
                         "via_cost_mm":{"type":"number","default":1},
                         "rounds":{"type":"integer","default":40},
-                        "present":{"type":"number","default":0.5},
+                        "present":{"type":"number","default":0.5,"description":"what sharing a cell costs in the first negotiated round, in steps"},
                         "present_growth":{"type":"number","default":1.6},
+                        "via_share":{"type":"number","default":1,"minimum":0,"description":"the present factor's weight on a via in shared room, against a track cell's; 0.25 with present 5 and present_max 100 settles some boxes full of crossing nets sooner"},
                         "present_max":{"type":"number","default":1000,"description":"the present factor grows to this at most"},
                         "max_vias":{"type":"integer","default":0,"description":"pcb_route's quality limit: a path with more vias on its way (its own and those of a one-pad island it joins, a cut piece) is over the limits; its net looks again each round with its vias twice as dear (64x at most). 0: no limit"},
                         "max_detour":{"type":"number","default":0,"description":"pcb_route's quality limit: a path longer than this times the straight way between its ends plus detour_slack_mm is over the limits, and a search steps only where a way from a pad joined to a pad left could stay within it (not over 64 such pad pairs). 0: no limit"},
                         "detour_slack_mm":{"type":"number","default":5},
                         "patience":{"type":"integer","minimum":0,"default":0,"description":"end the rounds after this many with no solution better than the best (fewer unjoined or over the limits, then less shared and length): answer stopped_no_better; 0 never"},
                         "stop_blind":{"type":"boolean","default":false,"description":"stop after the first round when an island has no cell a track of its net may take (it is never joined at this width): answer stopped_blind"},
+                        "stop_refused":{"type":"object","properties":{"net":{"type":"string"},"others":{"type":"integer","minimum":0,"default":0}},"description":"stop as soon as the refusal is certain: a net is not joined when routed alone, or nets are over max_vias / max_detour alone and in each of the rounds that make their vias dearer: net itself, more than others of them, or any while width opt is wider than the minimum (answer stopped_refused, result refused_alone unjoined / over_limits)"},
                         "history":{"type":"number","default":1},
                         "warm":{"type":"string","description":"a key: the cell histories this solve ends with are kept under it, and a later solve with the same key on the same grid starts from them and from its last price of a shared cell (answer warm true) instead of from none; one key is kept at a time"},
                         "reroute":{"type":"string","enum":["all","every","sharing"],"default":"all","description":"each round reroute every net (all: passing a net whose path costs no more than when it was routed and in whose search window no copper was taken away since, its search would find the same way; every: none passed), or only those that share"},

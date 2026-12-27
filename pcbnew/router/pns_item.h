@@ -57,6 +57,10 @@ typedef void* NET_HANDLE;
 class ITEM_OWNER {
 public:
     virtual ~ITEM_OWNER() {};
+
+    /// True for a NODE only: it drops what the rule resolver holds about its items before they are freed. An item
+    /// owned by a line, a set or (a hole) by a temporary via comes and goes without that.
+    virtual bool IsNode() const { return false; }
 };
 
 class OWNABLE_ITEM

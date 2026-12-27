@@ -24,6 +24,7 @@
 #include <geometry/shape_rect.h>
 #include <geometry/shape_simple.h>
 
+#include <climits>
 #include <cmath>
 
 #include "pns_arc.h"
@@ -1435,9 +1436,37 @@ bool coupledBypass( NODE* aNode, DIFF_PAIR* aPair, bool aRefIsP, const SHAPE_LIN
     SHAPE_LINE_CHAIN bestBypass;
     int              si, ei;
 
+    // What fails every candidate is judged once: the reference line against the world, and the segments of
+    // the coupled line that already collide with it (a bypass has to replace them all)
+    const LINE refLine( aRefIsP ? aPair->PLine() : aPair->NLine(), aRef );
+    const LINE coupledBase( aRefIsP ? aPair->NLine() : aPair->PLine() );
+    bool       judged = false;
+    bool       refBlocked = false;
+    int        firstBad = INT_MAX;
+    int        lastBad = -1;
+
+    auto judge = [&]()
+    {
+        judged = true;
+        refBlocked = static_cast<bool>( aNode->CheckColliding( &refLine ) );
+
+        for( int k = 0; !refBlocked && aCoupled.ArcCount() == 0 && k < aCoupled.SegmentCount(); k++ )
+        {
+            const SEG              seg = aCoupled.CSegment( k );
+            const SHAPE_LINE_CHAIN piece( std::vector<VECTOR2I>{ seg.A, seg.B } );
+            const LINE             pieceLine( coupledBase, piece );
+
+            if( refLine.Collide( &pieceLine, aNode, refLine.Layer() ) )
+            {
+                firstBad = std::min( firstBad, k );
+                lastBad = k;
+            }
+        }
+    };
+
     for( int i=0; i< nStarts && !dpStopRequested(); i++ )
     {
-        for( int j = 1; j < aCoupled.PointCount() - 1; j++ )
+        for( int j = 1; !refBlocked && j < aCoupled.PointCount() - 1; j++ )
         {
             int delta = std::abs ( vStartIdx[i] - j );
 
@@ -1454,10 +1483,24 @@ bool coupledBypass( NODE* aNode, DIFF_PAIR* aPair, bool aRefIsP, const SHAPE_LIN
                 if( coupledLength <= bestLength )
                     continue;
 
-                SHAPE_LINE_CHAIN newCoupled = aCoupled;
+                if( !judged )
+                    judge();
 
                 si = vStartIdx[i];
                 ei = j;
+
+                if( refBlocked )
+                    break;
+
+                if( firstBad < std::min( si, ei ) || lastBad >= std::max( si, ei ) )
+                    continue;
+
+                const LINE bypassLine( coupledBase, bypass );
+
+                if( refLine.Collide( &bypassLine, aNode, refLine.Layer() ) )
+                    continue;
+
+                SHAPE_LINE_CHAIN newCoupled = aCoupled;
 
                 if(si < ei)
                     newCoupled.Replace( si, ei, bypass );

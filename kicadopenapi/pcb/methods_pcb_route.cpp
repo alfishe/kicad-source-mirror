@@ -15185,6 +15185,175 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         }
     };
 
+    // a trunk's end on a part with more pads of the pair (a USB-C receptacle: each line on two pins, the lines
+    // interleaved): those pads joined on the spot before the pair is laid, both nets solved together with the
+    // ways straight out of the trunk's two pads kept: out of the package, or (aInward) under it. After the pair they
+    // would be shut in by its lines
+    std::set<KIID>        secondPins;        // the copper that joins them: stays with the pair
+    std::map<size_t, int> secondPinTries;    // per trunk: 0 outward, 1 inward, then the pair without them joined
+
+    auto joinSecondPins = [&]( size_t aTrunk, bool aInward ) -> std::vector<KIID>
+    {
+        std::vector<KIID>             laidNow;
+        std::optional<KOPENAPI_METHOD> joint = KOPENAPI_REGISTRY::Get().Find( "pcb_route_oracle_joint" );
+        std::optional<KOPENAPI_METHOD> lay = KOPENAPI_REGISTRY::Get().Find( "pcb_track_add" );
+
+        if( dryRun || !viasAllowed || !joint || !lay )
+            return laidNow;
+
+        const JOB& p = jobs[aTrunk];
+        const JOB& n = jobs[partner[aTrunk]];
+
+        auto takeUp = [&]( const std::vector<KIID>& aIds )
+        {
+            BOARD_COMMIT undo( context->GetToolManager() );
+
+            for( const KIID& id : aIds )
+            {
+                if( BOARD_ITEM* item = board->ResolveItem( id, true ) )
+                    undo.Remove( item );
+            }
+
+            undo.Push( _( "Joints of a pair's second pins taken out (API)" ) );
+            board->BuildConnectivity();
+        };
+
+        for( const auto& [endP, endN] : { std::pair( p.fromId, n.fromId ), std::pair( p.toId, n.toId ) } )
+        {
+            PAD* padP = dynamic_cast<PAD*>( board->ResolveItem( endP, true ) );
+            PAD* padN = dynamic_cast<PAD*>( board->ResolveItem( endN, true ) );
+
+            if( !padP || !padN || padP->GetParentFootprint() != padN->GetParentFootprint() )
+                continue;
+
+            FOOTPRINT* fp = padP->GetParentFootprint();
+            const int  reach = pcbIUScale.mmToIU( 3.0 ), margin = pcbIUScale.mmToIU( 1.5 );
+            BOX2I      box = padP->GetBoundingBox(), ring = box;
+            int        more = 0;
+            bool       farPin = false;
+            box.Merge( padN->GetBoundingBox() );
+
+            for( PAD* q : fp->Pads() )
+            {
+                ring.Merge( q->GetBoundingBox() );
+
+                if( q == padP || q == padN || ( q->GetNetCode() != padP->GetNetCode() && q->GetNetCode() != padN->GetNetCode() ) )
+                    continue;
+
+                const PAD* mine = q->GetNetCode() == padP->GetNetCode() ? padP : padN;
+                farPin |= ( q->GetPosition() - mine->GetPosition() ).EuclideanNorm() > reach;
+                box.Merge( q->GetBoundingBox() );
+                more++;
+            }
+
+            if( more == 0 || farPin )
+                continue;
+
+            box.Inflate( margin );
+            nlohmann::json kept = nlohmann::json::array(), layerNames = nlohmann::json::array();
+
+            for( PCB_LAYER_ID l : layers )
+                layerNames.push_back( str( board->GetLayerName( l ) ) );
+
+            for( const PAD* q : { padP, padN } )
+            {
+                const PCB_LAYER_ID        l = q->GetPrincipalLayer();
+                const KOPENAPI_RULE_TRACK rule = KopenapiRuleTrack( board, q->GetNetCode(), q->GetPosition(), l );
+                const VECTOR2I            out = aInward ? -padRowOutward( q, ring ) : padRowOutward( q, ring );
+                const BOX2I               own = q->GetBoundingBox();
+                const int                 half = out.x != 0 ? own.GetWidth() / 2 : own.GetHeight() / 2;
+                const VECTOR2I            to = own.Centre() + out * ( half + margin );
+
+                kept.push_back( { { "net", str( UnescapeString( q->GetNetname() ) ) }, { "layer", str( board->GetLayerName( l ) ) },
+                                  { "a", { toMm( own.Centre().x ), toMm( own.Centre().y ) } }, { "b", { toMm( to.x ), toMm( to.y ) } },
+                                  { "width_mm", toMm( std::max( rule.min, rule.opt ) ) }, { "clearance_mm", toMm( std::max( q->GetOwnClearance( l ) - 1, 0 ) ) } } );
+            }
+
+            if( doneOf )
+                refreshFronts();
+
+            for( const ESCAPE_FRONT& front : fronts )
+            {
+                const int owner = front.pad ? front.pad->GetNetCode() : 0;
+
+                if( !front.open || owner <= 0 || owner == padP->GetNetCode() || owner == padN->GetNetCode() || !box.Intersects( front.shape.BBox() )
+                    || std::find( layers.begin(), layers.end(), front.layer ) == layers.end() )
+                {
+                    continue;
+                }
+
+                kept.push_back( { { "net", str( UnescapeString( front.pad->GetNetname() ) ) }, { "layer", str( board->GetLayerName( front.layer ) ) },
+                                  { "a", { toMm( front.shape.GetSeg().A.x ), toMm( front.shape.GetSeg().A.y ) } },
+                                  { "b", { toMm( front.shape.GetSeg().B.x ), toMm( front.shape.GetSeg().B.y ) } },
+                                  { "width_mm", toMm( front.shape.GetWidth() ) },
+                                  { "clearance_mm", toMm( std::max( front.pad->GetOwnClearance( front.layer ) - 1, 0 ) ) } } );
+            }
+
+            nlohmann::json args = { { "nets", { str( UnescapeString( padP->GetNetname() ) ), str( UnescapeString( padN->GetNetname() ) ) } },
+                                    { "region", { { toMm( box.GetLeft() ), toMm( box.GetTop() ), toMm( box.GetRight() ), toMm( box.GetBottom() ) } } },
+                                    { "layers", layerNames }, { "cell_mm", 0.025 }, { "claim_slack_mm", 0.0 }, { "width", "opt" }, { "rounds", 60 },
+                                    { "max_work_m", 200.0 }, { "cuts", false }, { "kept_ways", kept }, { "zones_yield", zoneMode == "refill" } };
+
+            if( qualityGate )
+            {
+                args["max_vias"] = qualityMaxVias;
+                args["max_detour"] = qualityMaxDetour;
+                args["detour_slack_mm"] = pcbIUScale.IUTomm( qualitySlack );
+            }
+
+            const KOPENAPI_RESULT answer = joint->handler( aCtx, args );
+
+            if( answer.status >= 400 || !answer.body.value( "converged", false ) )
+                continue;
+
+            std::vector<KIID> here;
+            bool              ok = true;
+
+            for( const nlohmann::json& net : answer.body.value( "result", nlohmann::json::array() ) )
+            {
+                for( const nlohmann::json& path : net.value( "paths", nlohmann::json::array() ) )
+                {
+                    if( !ok || path.size() < 2 )
+                        continue;
+
+                    std::string    layer = path[0].value( "layer", std::string() );
+                    nlohmann::json points = nlohmann::json::array( { path[0]["at"] } );
+
+                    for( size_t k = 1; k < path.size(); ++k )
+                    {
+                        if( const std::string at = path[k].value( "layer", std::string() ); at != layer )
+                        {
+                            points.push_back( { { "at", path[k]["at"] }, { "via", at } } );
+                            layer = at;
+                        }
+                        else if( path[k]["at"] != path[k - 1]["at"] )
+                        {
+                            points.push_back( path[k]["at"] );
+                        }
+                    }
+
+                    const KOPENAPI_RESULT done = lay->handler( aCtx, { { "net", net["net"] }, { "layer", path[0]["layer"] }, { "points", points },
+                                                                       { "width_mm", net["width_mm"] },
+                                                                       { "zones", zoneMode == "refill" ? "defer" : "keep" } } );
+                    ok = done.status == 200;
+
+                    for( const nlohmann::json& u : done.body.value( "uuids", nlohmann::json::array() ) )
+                        here.emplace_back( wxString::FromUTF8( u.get<std::string>() ) );
+                }
+            }
+
+            if( !ok )
+            {
+                takeUp( here );
+                continue;
+            }
+
+            laidNow.insert( laidNow.end(), here.begin(), here.end() );
+        }
+
+        return laidNow;
+    };
+
     // end paths laid: every corridor's turn before the first connection, so no other net takes the run its slots wait for
     if( endPathsLaid > 0 )
     {
@@ -15252,6 +15421,8 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             int            pairTries = 0;
             bool           pairOk = false;
             bool           pairReversed = false;   // laid from the job's target pads toward its start pads
+            const std::vector<KIID> pinJoints = secondPinTries[index] < 2 ? joinSecondPins( index, secondPinTries[index] == 1 ) : std::vector<KIID>();
+            added.insert( added.end(), pinJoints.begin(), pinJoints.end() );
             const size_t   pairFrom = added.size();
 
             if( firstBudgetS > 0 )
@@ -15380,6 +15551,27 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                         pairReversed = a != job.from;
                 }
             }
+
+            // no coupled way with the second pins joined so: the pair again with the next kind of joints, at last without
+            if( !pairOk && !pinJoints.empty() )
+            {
+                BOARD_COMMIT undo( context->GetToolManager() );
+
+                for( const KIID& id : pinJoints )
+                {
+                    if( BOARD_ITEM* item = board->ResolveItem( id, true ) )
+                        undo.Remove( item );
+                }
+
+                undo.Push( _( "Joints of a pair's second pins taken out (API)" ) );
+                board->BuildConnectivity();
+                added.resize( pairFrom - pinJoints.size() );
+                secondPinTries[index]++;
+                --index;
+                continue;
+            }
+
+            secondPins.insert( pinJoints.begin(), pinJoints.end() );
 
             // the pair's placer fixes what it laid when it cannot snap onto both target pads (pads far
             // apart: two parts not side by side): the coupled part stays, each net's airwire is then
@@ -18065,6 +18257,12 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     }
                 }
 
+                for( const KIID& id : secondPins )
+                {
+                    if( PCB_TRACK* track = dynamic_cast<PCB_TRACK*>( board->ResolveItem( id, true ) ) )
+                        trunkCopper.insert( track );
+                }
+
                 std::vector<std::pair<size_t, std::vector<PCB_TRACK*>>> movable;
 
                 for( size_t other = 0; other < jobs.size(); ++other )
@@ -19512,6 +19710,31 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
             auto netName = [&]( int aNet ) { return str( UnescapeString( board->FindNet( aNet )->GetNetname() ) ); };
 
+            // why no track at the narrowest width joins a connection's pads past the copper on the board now, from
+            // the single oracle's optimistic grid (a proof); empty: not proven
+            auto provenShut = [&]( const JOB& aJob ) -> std::string
+            {
+                std::optional<KOPENAPI_METHOD> oracle = KOPENAPI_REGISTRY::Get().Find( "pcb_route_oracle" );
+                const PAD*                     ends[2] = { aJob.from, dynamic_cast<const PAD*>( aJob.to.get() ) };
+
+                if( !oracle || !ends[0] || !ends[1] )
+                    return {};
+
+                nlohmann::json args = { { "width_mm", toMm( std::min( narrowestFor( aJob ), classWidthOf( aJob.from ) ) ) },
+                                        { "vias", viasAllowed }, { "zones_yield", zoneMode == "refill" }, { "refine", false },
+                                        { "layers", nlohmann::json::array() } };
+
+                for( int k : { 0, 1 } )
+                    args[k ? "to" : "from"] = str( ends[k]->GetParentFootprint()->GetReference() ) + "." + str( ends[k]->GetNumber() );
+
+                for( PCB_LAYER_ID l : layers )
+                    args["layers"].push_back( str( board->GetLayerName( l ) ) );
+
+                const KOPENAPI_RESULT verdict = oracle->handler( aCtx, args );
+                return verdict.status < 400 && verdict.body.value( "verdict", std::string() ) == "unroutable"
+                               ? verdict.body.value( "reason", std::string( "no way in the free space" ) ) : std::string();
+            };
+
             // per connection: nets whose copper its window keeps as it is (laid again, they went over the limits)
             std::map<size_t, std::set<int>> keepOwn;
             std::map<size_t, int>           keptTries;
@@ -20065,7 +20288,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 std::set<int>   displaced;   // nets taken out of the window, routed again over the whole board
                 KOPENAPI_RESULT answer = KOPENAPI_RESULT::Error( 500, "not run" );
                 bool            solved = false;
-                std::string     why;
+                std::string     why, proof;
                 nlohmann::json  tries = nlohmann::json::array();
 
                 nlohmann::json  layerNames = nlohmann::json::array();
@@ -20137,6 +20360,9 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                     // a pad no track fits at the preferred width: on to the minimum at once
                     args["stop_blind"] = std::string( aWidth ) == "opt";
+                    // over the limits: a few neighbours may keep their own copper instead (below), the connection not
+                    const size_t few = std::max<size_t>( 2, solving.size() / 10 );
+                    args["stop_refused"] = { { "net", netName( netCode ) }, { "others", few } };
 
                     const auto tryStarted = std::chrono::steady_clock::now();
                     answer = joint->handler( aCtx, args );
@@ -20190,6 +20416,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                                                          { "converged", solved }, { "rounds", trail },
                                                          { "stop", answer.body.value( "stalled", false ) ? "stalled"
                                                                    : answer.body.value( "stopped_no_better", false ) ? "no_better"
+                                                                   : answer.body.value( "stopped_refused", false ) ? "refused"
                                                                    : solved ? "converged" : "rounds" } } );
                     }
 
@@ -20220,8 +20447,11 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     {
                         NETINFO_ITEM* info = KopenapiFindNet( board, n.value( "net", std::string() ) );
 
-                        if( !info || n.value( "joined", false ) || n.value( "cells_shared", 0 ) > 0 )
+                        if( !info || n.value( "joined", false )
+                            || ( n.value( "cells_shared", 0 ) > 0 && !n.contains( "refused_alone" ) ) )
+                        {
                             continue;
+                        }
 
                         solved = false;
 
@@ -20239,11 +20469,22 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     // fit, holding them only takes time)
                     const bool lastWidth = std::string( aWidth ) == "min" || answer.body.value( "widths_as_min", false );
 
+                    if( !shut && back.empty() && lastWidth && answer.body.value( "stopped_refused", false ) )
+                    {
+                        const nlohmann::json& result = answer.body["result"];
+
+                        if( std::any_of( result.begin(), result.end(), [&]( const nlohmann::json& n )
+                                         { return n.contains( "refused_alone" ) && n.value( "net", std::string() ) == netName( netCode ); } ) )
+                        {
+                            why = "the connection fits the window only over the quality limits";
+                            break;
+                        }
+                    }
+
                     if( !shut && back.empty() && lastWidth )
                     {
                         std::set<int> crowded;
                         bool          mine = false;
-                        const size_t  few = std::max<size_t>( 2, solving.size() / 10 );
 
                         for( const nlohmann::json& n : answer.body.value( "result", nlohmann::json::array() ) )
                         {
@@ -20258,7 +20499,12 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                                 crowded.insert( info->GetNetCode() );
                         }
 
-                        if( !mine && crowded.size() <= few )
+                        // a net this call does not route keeps its copper: taken out of the window it would stay open
+                        const bool routed = std::all_of( crowded.begin(), crowded.end(), [&]( int aNet )
+                                                         { return std::any_of( jobs.begin(), jobs.end(), [&]( const JOB& aJob )
+                                                                               { return !aJob.trunk && aJob.from && aJob.from->GetNetCode() == aNet; } ); } );
+
+                        if( crowded.size() <= few && ( !mine || !routed ) )
                         {
                             back = crowded;
                         }
@@ -20278,15 +20524,18 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
                     if( shut || back.empty() )
                     {
-                        why = shut ? "the joint oracle joins it in no way with the window's copper taken up"
+                        proof = shut && held.empty() ? provenShut( job ) : std::string();
+                        why = !proof.empty() ? "impossible even with the window's copper taken up: " + proof
+                              : shut ? "no solution found: the joint oracle finds no way for it with the window's copper taken up"
                               : answer.body.value( "nets_over_limits", 0 ) > 0
-                                      ? "the window's nets fit only with ways over the quality limits"
-                                      : "the window's nets do not converge (they still share room)";
+                                      ? "no solution found: the window's nets fit only with ways over the quality limits"
+                                      : "no solution found: the window's nets still share room when the joint oracle's rounds end";
                         break;
                     }
 
                     // nets the oracle cannot join again (its pessimistic grid shuts a way they had) keep theirs
                     putBack( back );
+                    why = "no solution found: nets of the window keep their copper as it is, and the rest has none round them";
 
                     for( int n : back )
                     {
@@ -20706,6 +20955,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                     putBack( nets );
                     note["kept"] = false;
                     note["reason"] = why;
+                    note["proven_impossible"] = !proof.empty();
                     row["repair"] = why;
                     row["repair_window"] = note;
                     note["ms"] = std::round( msSince( windowStarted ) );
@@ -20996,6 +21246,12 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                 for( PCB_TRACK* track : indexedChain( jobs[t] ) )
                     trunkCopper.insert( track );
             }
+        }
+
+        for( const KIID& id : secondPins )
+        {
+            if( PCB_TRACK* track = dynamic_cast<PCB_TRACK*>( board->ResolveItem( id, true ) ) )
+                trunkCopper.insert( track );
         }
 
         for( size_t k = 0; k < jobs.size() && !KopenapiJobCancelled(); ++k )

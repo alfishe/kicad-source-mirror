@@ -294,6 +294,8 @@ public:
     NODE();
     ~NODE();
 
+    bool IsNode() const override { return true; }
+
     /// Return the expected clearance between items a and b.
     int GetClearance( const ITEM* aA, const ITEM* aB, bool aUseClearanceEpsilon = true, const COLLISION_SEARCH_OPTIONS& aOpts = COLLISION_SEARCH_OPTIONS() ) const;
 

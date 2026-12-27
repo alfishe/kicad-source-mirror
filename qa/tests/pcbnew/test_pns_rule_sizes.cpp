@@ -23,9 +23,14 @@
 #include <pcbnew_utils/board_test_utils.h>
 #include <settings/settings_manager.h>
 
+#include <router/pns_hole.h>
 #include <router/pns_kicad_iface.h>
+#include <router/pns_line.h>
+#include <router/pns_node.h>
 #include <router/pns_router.h>
+#include <router/pns_segment.h>
 #include <router/pns_sizes_settings.h>
+#include <router/pns_via.h>
 
 #include <memory>
 
@@ -101,4 +106,49 @@ BOOST_FIXTURE_TEST_CASE( MicroviaDiameterFollowsTheViaType, PNS_RULE_SIZES_FIXTU
     BOOST_REQUIRE( m_iface.ImportSizes( sizes, nullptr, m_iface.GetPNSLayerFromBoardLayer( F_Cu ), net, VECTOR2D() ) );
 
     BOOST_CHECK_EQUAL( sizes.ViaDiameter(), pcbIUScale.mmToIU( 0.8 ) );
+}
+
+
+/**
+ * A temporary via, one at the end of a line too, and its hole have an owner but no node. Cached by address, their
+ * clearance outlived them and went to whatever came to lie there next: another net's via.
+ */
+BOOST_FIXTURE_TEST_CASE( ClearanceOfATemporaryViaIsNotKeptByAddress, PNS_RULE_SIZES_FIXTURE )
+{
+    NETINFO_ITEM* own = m_board->FindNet( wxS( "/DDR4-PS.CK_P" ) );
+    NETINFO_ITEM* other = m_board->FindNet( wxS( "/DDR4-PS.CK_N" ) );
+    BOOST_REQUIRE( own && other );
+
+    PNS::RULE_RESOLVER*   resolver = m_iface.GetRuleResolver();
+    const PNS_LAYER_RANGE front( m_iface.GetPNSLayerFromBoardLayer( F_Cu ) );
+    const PNS_LAYER_RANGE all( front.Start(), m_iface.GetPNSLayerFromBoardLayer( B_Cu ) );
+    const VECTOR2I        at( pcbIUScale.mmToIU( 1 ), 0 );
+
+    PNS::NODE world;
+    world.SetRuleResolver( resolver );
+
+    PNS::SEGMENT* track = new PNS::SEGMENT( SEG( VECTOR2I( 0, 0 ), VECTOR2I( 0, at.x ) ), own );
+    track->SetWidth( pcbIUScale.mmToIU( 0.2 ) );
+    track->SetLayers( front );
+    world.AddRaw( track );
+
+    PNS::VIA via( at, all, pcbIUScale.mmToIU( 0.6 ), pcbIUScale.mmToIU( 0.3 ), own );
+
+    PNS::LINE line;
+    line.Line().Append( VECTOR2I( at.x, at.x ) );
+    line.Line().Append( at );
+    line.SetNet( own );
+    line.SetLayers( front );
+    line.AppendVia( via );
+
+    const PNS::ITEM* const temporary[] = { via.Hole(), &line.Via(), line.Via().Hole() };
+
+    for( const PNS::ITEM* item : temporary )
+        BOOST_CHECK_LE( resolver->Clearance( track, item ), 0 );
+
+    via.SetNet( other );
+    line.Via().SetNet( other );
+
+    for( const PNS::ITEM* item : temporary )
+        BOOST_CHECK_GT( resolver->Clearance( track, item ), 0 );
 }
