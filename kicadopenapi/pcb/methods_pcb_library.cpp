@@ -51,6 +51,13 @@ PROJECT* libraryProject( KOPENAPI_CONTEXT& aCtx )
 }
 
 
+[[maybe_unused]] const bool s_adapterFactory = KopenapiSetFootprintAdapterFactory(
+        []( KIWAY& aKiway )
+        {
+            PROJECT_PCB::FootprintLibAdapter( &aKiway.Prj() );
+        } );
+
+
 /// @brief The footprints of a loaded library.  FOOTPRINT_LIBRARY_ADAPTER keeps its enumerated footprints
 /// in statics of pcbcommon, a static library linked into pcbnew *and* cvpcb: the adapter is one
 /// object per process, created by whichever kiface asks first.  When cvpcb created it (ERC's

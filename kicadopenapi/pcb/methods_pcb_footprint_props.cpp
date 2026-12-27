@@ -1019,10 +1019,7 @@ static KOPENAPI_RESULT h_pcb_footprint_delete( KOPENAPI_CONTEXT& aCtx, const nlo
         if( !aCtx.headless )
         {
             if( auto* frame = dynamic_cast<PCB_EDIT_FRAME*>( aCtx.kiway ? aCtx.kiway->Player( FRAME_PCB_EDITOR, false ) : nullptr ) )
-            {
                 frame->GetCanvas()->Refresh();
-                KopenapiRefresh3D( frame );
-            }
         }
     }
 

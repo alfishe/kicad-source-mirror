@@ -45,6 +45,7 @@
 #include <wx/filename.h>
 
 #include <memory>
+#include <utility>
 
 
 /// @brief Headless board; GUI hosts use the editor frame instead
@@ -722,7 +723,14 @@ static KOPENAPI_RESULT saveVersionCopy( KOPENAPI_CONTEXT& aCtx, PCB_CONTEXT& aCo
     targetRules.SetExt( FILEEXT::DesignRulesFileExtension );
 
     if( rules.FileExists() && rules.GetFullPath() != targetRules.GetFullPath() )
-        wxCopyFile( rules.GetFullPath(), targetRules.GetFullPath(), true );
+    {
+        nlohmann::json rulesReport;
+
+        if( !KopenapiLegacyCopyRules( rules.GetFullPath(), targetRules.GetFullPath(), aVersion, rulesReport, error ) )
+            return KOPENAPI_RESULT::Error( 500, std::string( error.ToUTF8() ) );
+
+        files.push_back( rulesReport );
+    }
 
     nlohmann::json status = documentStatus( aCtx );
     status["copy"] = { { "path", std::string( outPath.ToUTF8() ) },
@@ -1165,15 +1173,42 @@ static KOPENAPI_DOC_HISTORY history()
                 return false;   // nothing undone: stop rather than loop
         }
 
+        KopenapiRefresh3D( frame );   // a rollback is no editing call: afterEdit does not follow it
         return frame->GetUndoCommandCount() == aDepth;
+    };
+
+    // The board as the running call found it: an open 3D view is refreshed only when the call changed it
+    using BOARD_STATE = std::pair<const BOARD*, int>;
+    auto before = std::make_shared<BOARD_STATE>();
+
+    auto state = []( PCB_EDIT_FRAME* aFrame )
+    {
+        const BOARD* board = aFrame ? aFrame->GetBoard() : nullptr;
+        return BOARD_STATE( board, board ? board->GetTimeStamp() : 0 );
+    };
+
+    h.beforeEdit = [before, state]( KOPENAPI_CONTEXT& aCtx )
+    {
+        if( !aCtx.headless )
+            *before = state( guiFrame( aCtx, false ) );
     };
 
     // A headless commit (no board editor) updates the connectivity of what it changed but leaves
     // the ratsnest to the editor, which is not there: the nets it touched are computed here, as the
     // editor's commit does
-    h.afterEdit = []( KOPENAPI_CONTEXT& aCtx )
+    h.afterEdit = [before, state]( KOPENAPI_CONTEXT& aCtx )
     {
-        if( !aCtx.headless || !s_headless || !s_headless->GetBoard() )
+        if( !aCtx.headless )
+        {
+            PCB_EDIT_FRAME* frame = guiFrame( aCtx, false );
+
+            if( frame && state( frame ) != *before )
+                KopenapiRefresh3D( frame );
+
+            return;
+        }
+
+        if( !s_headless || !s_headless->GetBoard() )
             return;
 
         BOARD*                             board = s_headless->GetBoard();

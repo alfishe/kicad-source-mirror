@@ -1193,6 +1193,7 @@ static KOPENAPI_RESULT h_pcb_rules_set( KOPENAPI_CONTEXT& aCtx, const nlohmann::
         }
     }
 
+    context->GetBoard()->IncrementTimeStamp();
     context->SetContentModified();
 
     nlohmann::json result = rulesJson( board, KOPENAPI_LIST_CAP( aArgs, RULES_LIST_CAP ) );

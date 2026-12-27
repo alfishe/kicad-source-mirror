@@ -562,12 +562,6 @@ nlohmann::json apply( KOPENAPI_CONTEXT& aCtx, PCB_CONTEXT& aContext, const TRIM_
 
     commit.Push( _( "Trim THT leads in 3D (API)" ) );
 
-    if( !aCtx.headless && aCtx.kiway )
-    {
-        if( auto* frame = dynamic_cast<PCB_EDIT_FRAME*>( aCtx.kiway->Player( FRAME_PCB_EDITOR, false ) ) )
-            KopenapiRefresh3D( frame );
-    }
-
     return { { "rule", aRule.Json() }, { "board_thickness_mm", thickness }, { "trimmed", rows }, { "errors", errors } };
 }
 

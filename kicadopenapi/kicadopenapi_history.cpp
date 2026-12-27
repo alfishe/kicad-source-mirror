@@ -355,6 +355,12 @@ void KOPENAPI_HISTORY::BeforeEdit( KOPENAPI_CONTEXT& aCtx, const std::string& aM
 {
     IMPL* d = impl();
 
+    for( const auto& [domain, history] : KOPENAPI_REGISTRY::Get().DocumentHistories() )
+    {
+        if( history.beforeEdit )
+            history.beforeEdit( aCtx );
+    }
+
     if( aArgs.is_object() && aArgs.value( "dry_run", false ) )
         return;   // changes nothing
 

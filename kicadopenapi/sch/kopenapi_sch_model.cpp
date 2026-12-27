@@ -152,8 +152,11 @@ const std::set<wxString>& PAD_RESOLVER::FootprintPads( const wxString& aFootprin
 
     if( m_kiway && m_project )
     {
-        if( m_cache.size() == 1 )
-            KopenapiEnsureFootprintLibraries( m_kiway );   // first lookup of this call
+        // a name without its library is looked up in all of them
+        if( !aFootprintId.Contains( wxS( ":" ) ) )
+            KopenapiEnsureFootprintLibraries( m_kiway );
+        else if( m_cache.size() == 1 )
+            KopenapiEnsureFootprintAdapter( m_kiway );   // first lookup of this call
 
         if( KIFACE* cvpcb = m_kiway->KiFACE( KIWAY::FACE_CVPCB ) )
         {

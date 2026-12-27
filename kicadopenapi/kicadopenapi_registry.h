@@ -160,8 +160,11 @@ struct KOPENAPI_DOC_HISTORY
     /// do not (status, the bridge's idle stop and app_quit read that flag)
     std::function<void( KOPENAPI_CONTEXT& )> edited;
 
-    /// @brief After every editing call, on the owner: the document's derived data (a board's
-    /// ratsnest) brought up to date, so readers find nothing to rebuild
+    /// @brief Before every editing call, on the owner: what afterEdit compares with
+    std::function<void( KOPENAPI_CONTEXT& )> beforeEdit;
+
+    /// @brief After every editing call, on the owner: what follows the document (a board's
+    /// ratsnest, an open 3D view) brought up to date
     std::function<void( KOPENAPI_CONTEXT& )> afterEdit;
 };
 

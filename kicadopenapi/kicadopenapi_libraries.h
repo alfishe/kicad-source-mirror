@@ -37,11 +37,19 @@ KICOMMON_API void KopenapiLoadLibraryLogged( LIBRARY_MANAGER_ADAPTER& aAdapter, 
 /// resolution) then skip loading: every footprint looks missing (seen: 161 vs 3 ERC
 /// footprint_link_issues after a DRC in the previous project).
 ///
-/// With aKiway, the footprint adapter is first created by pcbnew if nobody has created it yet:
-/// it is one object per process, made by whichever kiface asks first, and its footprint cache
-/// lives in statics of that kiface's copy of pcbcommon.  Made by cvpcb (ERC), pcbnew's library
-/// search would see empty libraries.
+/// aKiway: see KopenapiEnsureFootprintAdapter
 KICOMMON_API void KopenapiEnsureFootprintLibraries( KIWAY* aKiway = nullptr );
+
+/// @brief The footprint adapter without loading any library: enough for lookups that load the one library
+/// they need (cvpcb's pad numbers).  A load already running is waited for.
+///
+/// With aKiway, the adapter is created by pcbnew if nobody has created it yet: it is one object per
+/// process, made by whichever kiface asks first, and its footprint cache lives in statics of that
+/// kiface's copy of pcbcommon.  Made by cvpcb (ERC), pcbnew's library search would see empty libraries.
+KICOMMON_API LIBRARY_MANAGER_ADAPTER* KopenapiEnsureFootprintAdapter( KIWAY* aKiway = nullptr );
+
+/// @brief pcbnew names the function that creates its footprint adapter (at static initialisation)
+KICOMMON_API bool KopenapiSetFootprintAdapterFactory( void ( *aFactory )( KIWAY& ) );
 
 
 /// @brief One kind of library table for the *_lib_table_add / _remove / _set methods

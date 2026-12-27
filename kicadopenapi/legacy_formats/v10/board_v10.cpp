@@ -16,7 +16,8 @@ static constexpr long long MAX_ERROR = 5000;    // 5 um, the board's default arc
 /// Every board bump after 10.0; tools/legacy_formats_refresh.py checks this list
 static const int RULE_BUMPS_BOARD[] = { 20260410, 20260508, 20260511, 20260512, 20260513, 20260521,
                                         20260603, 20260616, 20260623, 20260624, 20260728, 20260816,
-                                        20260818, 20260826, 20260828, 20260830, 20260831, 20260901 };
+                                        20260818, 20260826, 20260828, 20260830, 20260831, 20260901,
+                                        20260930, 20261017, 20261018, 20261025, 20261030, 20261031, 20261217 };
 
 
 static bool readXY( const NODE* aNode, long long& aX, long long& aY )
@@ -390,6 +391,55 @@ static void excludeFromSim( NODE& aRoot, CONTEXT& aCtx )
 }
 
 
+// 20261017: overall height of a footprint; 10.0 knows (height) in dimensions only and refuses the file
+static void footprintHeight( NODE& aRoot, CONTEXT& aCtx )
+{
+    for( NODE* fp : footprints( aRoot, aCtx ) )
+        aCtx.report.Note( "footprint overall height dropped", fp->RemoveChildren( "height" ) );
+}
+
+
+// 20261025: 10.0 refuses (rotate) and (opacity) in an image
+static void imageRotation( NODE& aRoot, CONTEXT& aCtx )
+{
+    auto drop = [&]( NODE& aOwner )
+    {
+        for( NODE& item : aOwner.items )
+        {
+            if( !item.Is( "image" ) )
+                continue;
+
+            aCtx.report.Note( "reference image rotation dropped: 10.0 has none (image drawn unrotated)",
+                              item.RemoveChildren( "rotate" ) );
+            aCtx.report.Note( "reference image opacity dropped", item.RemoveChildren( "opacity" ) );
+        }
+    };
+
+    if( aCtx.kind == KIND::BOARD )
+        drop( aRoot );
+
+    for( NODE* fp : footprints( aRoot, aCtx ) )
+        drop( *fp );
+}
+
+
+// 20261031: pad type 10.0 does not know
+static void nonComponentPads( NODE& aRoot, CONTEXT& aCtx )
+{
+    for( NODE* fp : footprints( aRoot, aCtx ) )
+    {
+        for( NODE& pad : fp->items )
+        {
+            if( pad.Is( "pad" ) && pad.AtomAt( 2 ) == "non_component" )
+            {
+                pad.items[2].atom = "smd";
+                aCtx.report.Note( "non-component pad -> SMD pad" );
+            }
+        }
+    }
+}
+
+
 static void boldThickness( NODE& aRoot, CONTEXT& aCtx )
 {
     UnbakeBoldThickness( aRoot, IU_PER_MM, aCtx.report );
@@ -421,6 +471,13 @@ static const RULE s_rules[] = {
     { 20260830, "via stack generator", newGenerators },
     { 20260831, "custom properties", nullptr },
     { 20260901, "drill charts and maps", nullptr },
+    { 20260930, "extruded 3D body uuid", nullptr },
+    { 20261017, "footprint overall height", footprintHeight },
+    { 20261018, "linked placement rule areas", nullptr },
+    { 20261025, "reference image rotation and opacity", imageRotation },
+    { 20261030, "live stackup tables", nullptr },
+    { 20261031, "non-component pads", nonComponentPads },
+    { 20261217, "drill tolerance defaults", nullptr },
 };
 
 

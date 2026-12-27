@@ -97,10 +97,7 @@ void finish( KOPENAPI_CONTEXT& aCtx, PCB_CONTEXT& aContext, BOARD_COMMIT& aCommi
     if( !aCtx.headless )
     {
         if( auto* frame = DRAW_GLOW_TRAITS::Frame( aCtx.kiway ) )
-        {
             frame->GetCanvas()->Refresh();
-            KopenapiRefresh3D( frame );   // an open 3D viewer shows the change right away
-        }
 
         KopenapiGlow<DRAW_GLOW_TRAITS>( aCtx.kiway, aIds, 0 );
     }
@@ -498,10 +495,7 @@ static KOPENAPI_RESULT h_pcb_item_delete( KOPENAPI_CONTEXT& aCtx, const nlohmann
     if( !aCtx.headless )
     {
         if( auto* frame = DRAW_GLOW_TRAITS::Frame( aCtx.kiway ) )
-        {
             frame->GetCanvas()->Refresh();
-            KopenapiRefresh3D( frame );   // an open 3D viewer shows the change right away
-        }
     }
 
     return KOPENAPI_RESULT::Ok( { { "deleted", items.size() }, { "missing", missing } } );

@@ -19,12 +19,17 @@ KICOMMON_API nlohmann::json KopenapiLegacyTargets();
 KICOMMON_API bool KopenapiLegacyConvertFile( const wxString& aPath, const std::string& aTarget,
                                              nlohmann::json& aReport, wxString& aError );
 
-/// @brief Rewrite a project file written by SaveProjectCopy for aTarget: schema versions, and DRC
-/// exclusions (aDrcExclusions: the target's [marker string, comment] pairs; null drops new-style
-/// entries). ERC exclusions in the new form are dropped and reported.
+/// @brief Rewrite a project file written by SaveProjectCopy for aTarget with KiCad's own project
+/// downgrade (schemas, renamed keys, exclusions). aDrcExclusions: the board's [marker string,
+/// comment] pairs, instead of the file's.
 KICOMMON_API bool KopenapiLegacyConvertProject( const wxString& aPath, const std::string& aTarget,
                                                 const nlohmann::json* aDrcExclusions, nlohmann::json& aReport,
                                                 wxString& aError );
+
+/// @brief Copy a custom rules file; the rules aTarget cannot parse are commented out (one of them makes
+/// it drop every custom rule) and listed in aReport { file, changes[] }
+KICOMMON_API bool KopenapiLegacyCopyRules( const wxString& aFrom, const wxString& aTo, const std::string& aTarget,
+                                           nlohmann::json& aReport, wxString& aError );
 
 /// @brief Version-save arguments: aTarget from args "version"; "" when absent.
 /// @return false with aError when the version is not a supported target

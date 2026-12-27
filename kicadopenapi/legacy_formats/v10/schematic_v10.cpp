@@ -13,8 +13,10 @@ static constexpr long long MAX_ERROR = 100;     // 10 um
 
 /// Every schematic and symbol library bump after 10.0; tools/legacy_formats_refresh.py checks them
 static const int RULE_BUMPS_SCHEMATIC[] = { 20260326, 20260508, 20260512, 20260622, 20260623, 20260629,
-                                            20260722, 20260803, 20260818, 20260826, 20260830 };
-static const int RULE_BUMPS_SYMBOL_LIB[] = { 20260508, 20260622, 20260629, 20260710, 20260826, 20260830 };
+                                            20260722, 20260803, 20260818, 20260826, 20260830, 20261015,
+                                            20261025, 20261106, 20261113, 20261123, 20261130 };
+static const int RULE_BUMPS_SYMBOL_LIB[] = { 20260508, 20260622, 20260629, 20260710, 20260826, 20260830,
+                                             20261015, 20261106, 20261123, 20261130 };
 
 
 static NODE xyNode( long long aX, long long aY )
@@ -143,6 +145,18 @@ static void stackedPinEscapes( NODE& aRoot, CONTEXT& aCtx )
 }
 
 
+// 20261113: a rule area's variant flags per sheet instance; 10.0 refuses (instances) there
+static void ruleAreaVariants( NODE& aRoot, CONTEXT& aCtx )
+{
+    for( NODE& item : aRoot.items )
+    {
+        if( item.Is( "rule_area" ) )
+            aCtx.report.Note( "rule area variant flags dropped: the base flags apply in every variant",
+                              item.RemoveChildren( "instances" ) );
+    }
+}
+
+
 static void boldThickness( NODE& aRoot, CONTEXT& aCtx )
 {
     UnbakeBoldThickness( aRoot, IU_PER_MM, aCtx.report );
@@ -167,6 +181,12 @@ static const RULE s_schematicRules[] = {
     { 20260818, "line endings", nullptr },
     { 20260826, "bold stroke width", boldThickness },
     { 20260830, "custom properties", nullptr },
+    { 20261015, "shape custom properties", nullptr },
+    { 20261025, "reference image rotation and opacity", nullptr },
+    { 20261106, "pin custom properties", nullptr },
+    { 20261113, "rule area variants", ruleAreaVariants },
+    { 20261123, "stacked pin number display", nullptr },
+    { 20261130, "elliptical arc line endings", nullptr },
 };
 
 
@@ -177,6 +197,10 @@ static const RULE s_symbolLibRules[] = {
     { 20260710, "line endings", nullptr },
     { 20260826, "bold stroke width", boldThickness },
     { 20260830, "custom properties", nullptr },
+    { 20261015, "shape custom properties", nullptr },
+    { 20261106, "pin custom properties", nullptr },
+    { 20261123, "stacked pin number display", nullptr },
+    { 20261130, "elliptical arc line endings", nullptr },
 };
 
 

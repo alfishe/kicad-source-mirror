@@ -4,9 +4,11 @@
 
 #include <kicadopenapi_registry.h>
 
+#include <drc_rules_downgrade.h>
 #include <embedded_files.h>
 #include <io/kicad/kicad_io_utils.h>
 #include <mmh3_hash.h>
+#include <project/project_file_downgrade.h>
 
 #include <zstd.h>
 
@@ -297,76 +299,36 @@ bool KopenapiLegacyConvertProject( const wxString& aPath, const std::string& aTa
         }
     }
 
+    const DOWNGRADE_TARGET* target = FindDowngradeTarget( wxString::FromUTF8( aTarget ) );
+
+    if( !target )
+    {
+        aError = wxS( "unsupported version for a project: " ) + wxString::FromUTF8( aTarget );
+        return false;
+    }
+
+    if( aDrcExclusions && project.contains( "board" ) && project["board"].contains( "design_settings" ) )
+        project["board"]["design_settings"]["drc_exclusions"] = *aDrcExclusions;
+
+    COMPATIBILITY_REPORT compatibility;
+    DowngradeProjectFileJson( project, *target, compatibility );
+
     std::vector<std::string> changes;
 
-    // Schema versions of 10.0: project 3, board design settings 2, ERC settings 0
-    auto lowerVersion = [&]( nlohmann::json& aSection, int aVersion, const char* aWhat )
+    for( const COMPAT_ENTRY& entry : compatibility.Entries() )
     {
-        if( aSection.is_object() && aSection.contains( "meta" ) && aSection["meta"].is_object()
-            && aSection["meta"].value( "version", 0 ) > aVersion )
+        wxString line = entry.m_feature + wxS( ": " ) + entry.m_detail;
+
+        if( entry.m_bucket == DOWNGRADE_BUCKET::BLOCK )
         {
-            aSection["meta"]["version"] = aVersion;
-            changes.push_back( std::string( aWhat ) + " schema version " + std::to_string( aVersion ) );
-        }
-    };
-
-    if( aTarget == "10.0" )
-    {
-        lowerVersion( project, 3, "project" );
-
-        if( project.contains( "board" ) && project["board"].contains( "design_settings" ) )
-        {
-            nlohmann::json& bds = project["board"]["design_settings"];
-            lowerVersion( bds, 2, "board design settings" );
-
-            if( aDrcExclusions )
-            {
-                bds["drc_exclusions"] = *aDrcExclusions;
-
-                if( !aDrcExclusions->empty() )
-                    changes.push_back( "DRC exclusions written as 10.0 strings (" + std::to_string( aDrcExclusions->size() ) + ")" );
-            }
-            else if( bds.contains( "drc_exclusions" ) && bds["drc_exclusions"].is_array() )
-            {
-                nlohmann::json kept = nlohmann::json::array();
-
-                for( const nlohmann::json& entry : bds["drc_exclusions"] )
-                {
-                    if( !entry.is_object() )
-                        kept.push_back( entry );
-                }
-
-                if( kept.size() != bds["drc_exclusions"].size() )
-                {
-                    changes.push_back( "DRC exclusions dropped (save the board for 10.0 to convert them)" );
-                    bds["drc_exclusions"] = kept;
-                }
-            }
+            aError = aPath + wxS( ": " ) + line;
+            return false;
         }
 
-        if( project.contains( "erc" ) && project["erc"].is_object() )
-        {
-            nlohmann::json& erc = project["erc"];
-            lowerVersion( erc, 0, "ERC settings" );
+        if( entry.m_count > 1 )
+            line << wxS( " (x" ) << entry.m_count << wxS( ")" );
 
-            if( erc.contains( "erc_exclusions" ) && erc["erc_exclusions"].is_array() )
-            {
-                nlohmann::json kept = nlohmann::json::array();
-
-                for( const nlohmann::json& entry : erc["erc_exclusions"] )
-                {
-                    if( !entry.is_object() )
-                        kept.push_back( entry );
-                }
-
-                if( kept.size() != erc["erc_exclusions"].size() )
-                {
-                    changes.push_back( "ERC exclusions dropped (" + std::to_string( erc["erc_exclusions"].size() - kept.size() )
-                                       + "): 10.0 shows those violations again" );
-                    erc["erc_exclusions"] = kept;
-                }
-            }
-        }
+        changes.push_back( std::string( line.ToUTF8() ) );
     }
 
     aReport = { { "file", aPath.ToUTF8().data() }, { "changes", changes } };
@@ -389,6 +351,47 @@ bool KopenapiLegacyConvertProject( const wxString& aPath, const std::string& aTa
     {
         wxRemoveFile( temp );
         aError = wxS( "cannot replace " ) + aPath;
+        return false;
+    }
+
+    return true;
+}
+
+
+bool KopenapiLegacyCopyRules( const wxString& aFrom, const wxString& aTo, const std::string& aTarget,
+                              nlohmann::json& aReport, wxString& aError )
+{
+    const DOWNGRADE_TARGET* target = FindDowngradeTarget( wxString::FromUTF8( aTarget ) );
+    wxString                text;
+
+    {
+        wxFFile in( aFrom, wxS( "rb" ) );
+
+        if( !target || !in.IsOpened() || !in.ReadAll( &text, wxConvUTF8 ) )
+        {
+            aError = wxS( "cannot read " ) + aFrom;
+            return false;
+        }
+    }
+
+    std::vector<std::string> changes;
+    DRC_RULES_FILTER_RESULT  filtered = FilterDrcRulesForTarget( text, *target );
+
+    if( filtered.m_error.IsEmpty() )
+        text = filtered.m_text;
+    else
+        changes.push_back( "copied as it is, it does not parse: " + std::string( filtered.m_error.ToUTF8() ) );
+
+    for( const wxString& rule : filtered.m_dropped )
+        changes.push_back( "rule '" + std::string( rule.ToUTF8() ) + "' commented out: not in " + aTarget );
+
+    aReport = { { "file", aTo.ToUTF8().data() }, { "changes", changes } };
+
+    wxFFile out( aTo, wxS( "wb" ) );
+
+    if( !out.IsOpened() || !out.Write( text, wxConvUTF8 ) || !out.Close() )
+    {
+        aError = wxS( "cannot write " ) + aTo;
         return false;
     }
 

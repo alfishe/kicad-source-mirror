@@ -811,6 +811,7 @@ static KOPENAPI_RESULT h_pcb_stackup_set( KOPENAPI_CONTEXT& aCtx, const nlohmann
     bds.GetStackupDescriptor() = stackup;
     bds.m_HasStackup = true;
     bds.SetBoardThickness( stackup.BuildBoardThicknessFromStackup() );
+    context->GetBoard()->IncrementTimeStamp();
     context->SetContentModified();
 
     return h_pcb_stackup_get( aCtx, nlohmann::json::object() );

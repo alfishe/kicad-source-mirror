@@ -155,29 +155,44 @@ void KopenapiCheckGlobalLibraryTables()
 }
 
 
-void KopenapiEnsureFootprintLibraries( KIWAY* aKiway )
+static void ( *s_footprintAdapterFactory )( KIWAY& ) = nullptr;
+
+
+bool KopenapiSetFootprintAdapterFactory( void ( *aFactory )( KIWAY& ) )
+{
+    s_footprintAdapterFactory = aFactory;
+    return true;
+}
+
+
+LIBRARY_MANAGER_ADAPTER* KopenapiEnsureFootprintAdapter( KIWAY* aKiway )
 {
     if( !PgmOrNull() )
-        return;
+        return nullptr;
 
-    if( aKiway && !Pgm().GetLibraryManager().Adapter( LIBRARY_TABLE_TYPE::FOOTPRINT ) )
+    LIBRARY_MANAGER& manager = Pgm().GetLibraryManager();
+
+    if( aKiway && !manager.Adapter( LIBRARY_TABLE_TYPE::FOOTPRINT ) )
     {
-        // pcbnew's library listing creates the adapter in pcbnew (and loads the libraries)
-        aKiway->KiFACE( KIWAY::FACE_PCB );
+        aKiway->KiFACE( KIWAY::FACE_PCB );   // registers the factory
 
-        if( std::optional<KOPENAPI_METHOD> list = KOPENAPI_REGISTRY::Get().Find( "pcb_lib_list" ) )
-        {
-            KOPENAPI_CONTEXT context;
-            context.kiway = aKiway;
-            list->handler( context, { { "limit", 1 } } );
-        }
+        if( s_footprintAdapterFactory )
+            s_footprintAdapterFactory( *aKiway );
     }
 
-    if( std::optional<LIBRARY_MANAGER_ADAPTER*> adapter = Pgm().GetLibraryManager().Adapter( LIBRARY_TABLE_TYPE::FOOTPRINT );
-        adapter && *adapter )
+    LIBRARY_MANAGER_ADAPTER* adapter = manager.Adapter( LIBRARY_TABLE_TYPE::FOOTPRINT ).value_or( nullptr );
+
+    KopenapiWaitLibraries( adapter );
+    return adapter;
+}
+
+
+void KopenapiEnsureFootprintLibraries( KIWAY* aKiway )
+{
+    if( LIBRARY_MANAGER_ADAPTER* adapter = KopenapiEnsureFootprintAdapter( aKiway ) )
     {
-        ( *adapter )->AsyncLoad();
-        KopenapiWaitLibraries( *adapter );
+        adapter->AsyncLoad();
+        KopenapiWaitLibraries( adapter );
     }
 }
 

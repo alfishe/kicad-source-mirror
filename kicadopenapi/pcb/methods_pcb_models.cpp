@@ -377,12 +377,6 @@ static KOPENAPI_RESULT h_pcb_footprint_model_set( KOPENAPI_CONTEXT& aCtx, const 
 
     commit.Push( _( "Set 3D models (API)" ) );
 
-    if( !aCtx.headless )
-    {
-        if( auto* frame = dynamic_cast<PCB_EDIT_FRAME*>( aCtx.kiway->Player( FRAME_PCB_EDITOR, false ) ) )
-            KopenapiRefresh3D( frame );
-    }
-
     std::sort( changed.begin(), changed.end(),
                []( const nlohmann::json& a, const nlohmann::json& b ) { return KopenapiNaturalLess( a, b ); } );
 

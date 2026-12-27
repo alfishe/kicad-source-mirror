@@ -413,10 +413,7 @@ static KOPENAPI_RESULT h_pcb_silk_tidy( KOPENAPI_CONTEXT& aCtx, const nlohmann::
         if( !aCtx.headless )
         {
             if( auto* frame = SILK_GLOW_TRAITS::Frame( aCtx.kiway ) )
-            {
                 frame->GetCanvas()->Refresh();
-                KopenapiRefresh3D( frame );
-            }
 
             KopenapiGlow<SILK_GLOW_TRAITS>( aCtx.kiway, glowIds, glowIds.size() > 1 ? 120 : 0 );
         }
