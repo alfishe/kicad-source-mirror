@@ -58,6 +58,7 @@
 
 #include "pgm_kicad.h"
 #include <kicadopenapi_journal.h>
+#include <kicadopenapi_memory.h>
 #include <kicadopenapi_service.h>
 #include "kicad_manager_frame.h"
 #include "mergetool_frame.h"
@@ -653,6 +654,9 @@ struct APP_KICAD : public wxApp
 {
     APP_KICAD() : wxApp()
     {
+        // First of all: it may start the program again
+        KOPENAPI_MEMORY::AvoidFaultyAllocator();
+
         SetPgm( &program );
 
         // Init the environment each platform wants

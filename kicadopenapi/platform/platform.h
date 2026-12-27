@@ -146,6 +146,14 @@ AllocatorInfo AllocatorStats();
 /// @return bytes released where the allocator reports it (macOS), else -1
 int64_t AllocatorTrim();
 
+/// @brief For a program's own start, before it does anything else: when small blocks come from an allocator known to
+/// hand out a block that is still in use (the nano zone of macOS before its replacement), the program starts itself
+/// again without it (same process id, arguments and open files). The setting is inherited by the programs it starts.
+void AvoidFaultyAllocator();
+
+/// @brief Whether small blocks come from that allocator
+bool AllocatorFaulty();
+
 /// @brief Runs the calling thread at background priority (macOS QoS utility, Linux nice 10,
 /// Windows below normal)
 void LowerCurrentThreadPriority();

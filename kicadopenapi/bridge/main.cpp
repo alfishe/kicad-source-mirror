@@ -1414,6 +1414,7 @@ void Bridge::Shutdown()
 
 int main(int argc, char** argv)
 {
+    platform::AvoidFaultyAllocator();
     platform::InstallTerminationHandler(OnTermination);
 
     std::optional<Config> cfg = ParseConfig(argc, argv);

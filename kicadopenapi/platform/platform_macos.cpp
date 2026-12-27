@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <crt_externs.h>
 #include <dlfcn.h>
 #include <cstdint>
 #include <libproc.h>
@@ -22,6 +23,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -147,6 +149,34 @@ AllocatorInfo AllocatorStatsMacOS()
 int64_t AllocatorTrimMacOS()
 {
     return (int64_t) malloc_zone_pressure_relief(nullptr, 0);
+}
+
+bool AllocatorFaultyMacOS()
+{
+    // the nano zone's blocks have their own address range
+    void*      block = malloc(16);
+    const bool nano = ((uintptr_t) block >> 44) == 0x6;
+    free(block);
+    return nano;
+}
+
+void AvoidFaultyAllocatorMacOS()
+{
+    static const char* const SWITCH = "MallocNanoZone";
+
+    // read by the system before the first allocation, so it takes a new start; already set: no second try
+    if (!AllocatorFaultyMacOS() || getenv(SWITCH))
+    {
+        return;
+    }
+
+    char     path[PATH_MAX];
+    uint32_t size = sizeof(path);
+
+    if (_NSGetExecutablePath(path, &size) == 0 && setenv(SWITCH, "0", 1) == 0)
+    {
+        execv(path, *_NSGetArgv());
+    }
 }
 
 void LowerCurrentThreadPriorityMacOS()

@@ -20,7 +20,8 @@ static KOPENAPI_RESULT h_memory_trim( KOPENAPI_CONTEXT&, const nlohmann::json& )
 KOPENAPI_REGISTER( "memory_summary",
                    "Memory of the KiCad process now: resident, footprint (what memory pressure counts; "
                    "footprint_kind says which OS figure), peaks, virtual, compressed / swapped, threads; "
-                   "the allocator's live bytes and what it holds from the OS (mapped, retained); unused = "
+                   "the allocator's live bytes and what it holds from the OS (mapped, retained), faulty = it is one known "
+                   "to hand out blocks still in use; unused = "
                    "footprint - live (what a trim can give back); caches (embedded files decoded in memory "
                    "now, decodes, releases); the automatic "
                    "trim (enabled, count, last result). Answers even while KiCad is busy",

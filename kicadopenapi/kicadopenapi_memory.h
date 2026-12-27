@@ -34,6 +34,10 @@ public:
     /// process holds more than aProcessShare of the machine's RAM
     static bool UnderPressure( double aProcessShare );
 
+    /// @brief First call of every program (not of a library or a Python module): may start the program again,
+    /// see kopenapi::platform::AvoidFaultyAllocator
+    static void AvoidFaultyAllocator();
+
     /// @brief Physical RAM of the machine (bytes), -1 when unknown
     static int64_t SystemTotal();
 

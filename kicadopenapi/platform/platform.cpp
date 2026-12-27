@@ -336,6 +336,22 @@ int64_t AllocatorTrim()
 #endif
 }
 
+void AvoidFaultyAllocator()
+{
+#if defined(__APPLE__)
+    AvoidFaultyAllocatorMacOS();
+#endif
+}
+
+bool AllocatorFaulty()
+{
+#if defined(__APPLE__)
+    return AllocatorFaultyMacOS();
+#else
+    return false;
+#endif
+}
+
 THREAD::THREAD(std::size_t stackBytes, std::function<void()> body)
 {
     auto* heapBody = new std::function<void()>(std::move(body));

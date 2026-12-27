@@ -80,6 +80,7 @@ nlohmann::json allocatorJson( const kopenapi::platform::AllocatorInfo& aInfo )
     const bool known = aInfo.live >= 0 && aInfo.mapped >= 0;
 
     return { { "allocator", aInfo.allocator },
+             { "faulty", kopenapi::platform::AllocatorFaulty() },
              { "live", orNull( aInfo.live ) },
              { "mapped", orNull( aInfo.mapped ) },
              { "retained", known ? nlohmann::json( aInfo.mapped - aInfo.live ) : nlohmann::json() },
@@ -281,6 +282,12 @@ void KOPENAPI_MEMORY::StopAutoTrim()
 
     if( finished.joinable() )
         finished.join();
+}
+
+
+void KOPENAPI_MEMORY::AvoidFaultyAllocator()
+{
+    kopenapi::platform::AvoidFaultyAllocator();
 }
 
 

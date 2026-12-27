@@ -41,6 +41,7 @@
 #include <api/api_server.h>
 #include <kicadopenapi_service.h>
 #include <kicadopenapi_journal.h>
+#include <kicadopenapi_memory.h>
 #include <kiway.h>
 #include <build_version.h>
 #include <pgm_base.h>
@@ -195,6 +196,9 @@ struct APP_SINGLE_TOP : public wxApp
 {
     APP_SINGLE_TOP() : wxApp()
     {
+        // First of all: it may start the program again
+        KOPENAPI_MEMORY::AvoidFaultyAllocator();
+
         SetPgm( &program );
 
         // Init the environment each platform wants

@@ -41,6 +41,7 @@
 #include "kicad_manager_frame.h"
 
 #include <build_version.h>
+#include <kicadopenapi_memory.h>
 #include <kiplatform/app.h>
 #include <kiplatform/environment.h>
 #include <locale_io.h>
@@ -783,6 +784,9 @@ struct APP_KICAD_CLI : public wxAppConsole
     APP_KICAD_CLI() :
             wxAppConsole()
     {
+        // First of all: it may start the program again
+        KOPENAPI_MEMORY::AvoidFaultyAllocator();
+
         SetPgm( &program );
 
         // kicad-cli lives in the GUI bundle; it must never activate, show in the Dock or
