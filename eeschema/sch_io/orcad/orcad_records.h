@@ -201,6 +201,7 @@ struct ORCAD_WIRE
     int                      lineWidth = 3;
     int                      lineStyle = 5;
     std::vector<ORCAD_ALIAS> aliases;
+    std::vector<ORCAD_POINT> points; ///< every vertex of a version 0 polyline; empty in later versions
 };
 
 

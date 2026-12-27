@@ -1610,24 +1610,34 @@ std::map<std::string, std::string> ORCAD_CONVERTER::effectiveProps( const ORCAD_
 }
 
 
-bool ORCAD_CONVERTER::hasImplicitPowerPinName( const ORCAD_PLACED_INSTANCE& aInstance, size_t aPinIndex,
-                                              const std::string& aNetName ) const
+std::string ORCAD_CONVERTER::implicitPowerPinName( const ORCAD_PLACED_INSTANCE& aInstance, size_t aPinIndex ) const
 {
     const ORCAD_SYMBOL_DEF* definition = pickVariant( aInstance ).first;
 
     if( !definition || aPinIndex >= aInstance.pins.size() )
-        return false;
+        return {};
 
     size_t index = symbolPinIndex( *definition, aInstance.pins[aPinIndex], aPinIndex );
 
     if( index >= definition->pins.size() )
-        return false;
+        return {};
 
     const ORCAD_SYMBOL_PIN& pin = definition->pins[index];
 
-    return pin.portType == ORCAD_PORT_TYPE::POWER_IN && ( pin.shapeBits & 0x80 ) != 0
-           && pin.hotptX == pin.startX && pin.hotptY == pin.startY && !pin.name.empty()
-           && pin.name.compare( 0, 4, "$PIN" ) != 0 && pin.name == aNetName;
+    if( pin.portType == ORCAD_PORT_TYPE::POWER_IN && ( pin.shapeBits & 0x80 ) != 0 && pin.hotptX == pin.startX
+        && pin.hotptY == pin.startY && pin.name.compare( 0, 4, "$PIN" ) != 0 )
+    {
+        return pin.name;
+    }
+
+    return {};
+}
+
+
+bool ORCAD_CONVERTER::hasImplicitPowerPinName( const ORCAD_PLACED_INSTANCE& aInstance, size_t aPinIndex,
+                                              const std::string& aNetName ) const
+{
+    return !aNetName.empty() && implicitPowerPinName( aInstance, aPinIndex ) == aNetName;
 }
 
 

@@ -222,6 +222,7 @@ private:
     {
         size_t                                                placements = 0;
         std::map<std::string, std::pair<std::string, size_t>> targets;
+        std::set<std::string>                                 nets; ///< every net name a placement got
     };
 
     /** Page counters and rules threaded through a folder hierarchy walk. The defaults are the folder rules. A
@@ -452,6 +453,16 @@ private:
     /** Rename a power symbol to the net most of its placements resolve to. */
     void acceptPowerAliases( const std::map<std::string, POWER_ALIAS_EVIDENCE>& aCandidates );
 
+    /** Collect the off-page connectors of the root pages by the scalar nets they carry. */
+    void prepareOffpageConnectors();
+
+    /** Scalar nets that a bus takes off aPage while other pages reach them by another connector name. A bus
+     *  label does not meet such a connector by name, so these need a global label. Net id -> source name. */
+    std::map<uint32_t, std::string> offpageBusMembers( const ORCAD_RAW_PAGE& aPage ) const;
+
+    /** The net name a hidden power pin needs to reach the power symbols named aName. */
+    std::string placedPowerNetName( const std::string& aName ) const;
+
     /** One root page whose every block opens a single-page child. */
     bool canBuildNativeHierarchy( const ORCAD_RAW_PAGE& aPage, const ORCAD_OCC_SCOPE& aScope ) const;
 
@@ -546,6 +557,8 @@ private:
 
     std::vector<int> placedStackedPinOffsets( const ORCAD_PLACED_INSTANCE& aInstance ) const;
     VECTOR2I placedPinElectricalPosition( const ORCAD_PLACED_INSTANCE& aInstance, size_t aPinIndex ) const;
+    /** The net a hidden power pin joins by its own name, empty for any other pin. */
+    std::string implicitPowerPinName( const ORCAD_PLACED_INSTANCE& aInstance, size_t aPinIndex ) const;
     bool hasImplicitPowerPinName( const ORCAD_PLACED_INSTANCE& aInstance, size_t aPinIndex,
                                   const std::string& aNetName ) const;
 
@@ -623,7 +636,9 @@ private:
     std::map<std::string, std::string>             m_globalNetNames;
     std::map<std::string, std::string>             m_globalNetAliases;
     std::set<std::string>                          m_powerNetNames;
+    std::map<std::string, std::set<std::string>>   m_powerSymbolNets; ///< symbol name -> net names it was placed on
     std::set<std::string>                          m_offpageNetNames;
+    std::map<std::string, std::set<std::string>>   m_offpageNetConnectors; ///< root net -> connectors, buses expanded
     std::set<std::string>                          m_connectedBlockInterfaceNames;
     std::map<std::string, size_t>                  m_occurrenceNetNameScopeCounts;
     std::map<std::string, size_t>                  m_occurrenceNetNameMinDepth;

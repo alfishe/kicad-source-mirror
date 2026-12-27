@@ -23,8 +23,12 @@
 #include <sch_io/orcad/orcad_page.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <optional>
+#include <set>
 #include <utility>
 
+#include <geometry/seg.h>
 #include <ki_exception.h>
 
 #include <sch_io/orcad/orcad_library.h>
@@ -58,6 +62,49 @@ void readStructureList( ORCAD_STRUCT_READER& aReader, std::vector<T>& aTarget )
         ORCAD_READ_RESULT result = aReader.ReadStructure();
         takeRecord( result, aTarget );
     }
+}
+
+
+// A version 0 wire is one polyline; the converter works on straight wires that share its ids
+void splitPolylineWires( std::vector<ORCAD_WIRE>& aWires )
+{
+    std::vector<ORCAD_WIRE> segments;
+
+    for( const ORCAD_WIRE& wire : aWires )
+    {
+        size_t first = segments.size();
+
+        for( size_t i = 1; i < wire.points.size(); ++i )
+        {
+            ORCAD_WIRE segment = wire;
+            segment.points.clear();
+            segment.aliases.clear();
+            segment.x1 = wire.points[i - 1].x;
+            segment.y1 = wire.points[i - 1].y;
+            segment.x2 = wire.points[i].x;
+            segment.y2 = wire.points[i].y;
+            segments.push_back( std::move( segment ) );
+        }
+
+        // An alias stays on the segment it was drawn on
+        for( const ORCAD_ALIAS& alias : wire.aliases )
+        {
+            auto holds = [&]( const ORCAD_WIRE& aSegment )
+            {
+                return SEG( VECTOR2I( aSegment.x1, aSegment.y1 ), VECTOR2I( aSegment.x2, aSegment.y2 ) )
+                        .Contains( VECTOR2I( alias.x, alias.y ) );
+            };
+
+            auto owner = std::find_if( segments.begin() + first, segments.end(), holds );
+
+            if( owner == segments.end() )
+                owner = segments.begin() + first;
+
+            owner->aliases.push_back( alias );
+        }
+    }
+
+    aWires = std::move( segments );
 }
 
 } // namespace
@@ -133,6 +180,9 @@ ORCAD_RAW_PAGE OrcadParsePage( const std::vector<char>& aData, const std::vector
     }
 
     readStructureList( reader, page.wires );
+
+    if( aDialect.polylineWires )
+        splitPolylineWires( page.wires );
 
     // Placed parts; type 13 = part instance, type 12 = hier block instance.
     count = stream.ReadU16();
@@ -326,10 +376,10 @@ static void readOccurrence( ORCAD_STRUCT_READER& aReader, ORCAD_OCC_SCOPE& aScop
     for( uint16_t i = 0; i < pinCount; i++ )
     {
         readOccHeader( aReader, -1 ); // 0x44 scalar / 0x45 bus pin occurrence
-        stream.ReadU32();             // pin occurrence db id
+        uint32_t pinOccurrenceId = stream.ReadU32();
 
-        // The lookahead knows long prefixes only; legacy records always hold an index
-        if( !aReader.Dialect().legacy && isNamedPinOccurrence( stream ) )
+        // The lookahead knows long prefixes only; in legacy records a negative id marks a name
+        if( aReader.Dialect().legacy ? ( pinOccurrenceId >> 31 ) != 0 : isNamedPinOccurrence( stream ) )
             stream.ReadLzt();         // interface signal name
         else
             stream.ReadU16();         // pin index
@@ -434,6 +484,197 @@ static ORCAD_OCC_SCOPE readOccTree( ORCAD_STRUCT_READER& aReader )
     }
 
     return readOccScope( aReader );
+}
+
+
+std::vector<std::string> OrcadSeparateOffpageNets( std::vector<ORCAD_RAW_PAGE>& aPages )
+{
+    auto named = []( const std::vector<ORCAD_GRAPHIC_INST>& aConnectors, const std::string& aKey )
+    {
+        return std::any_of( aConnectors.begin(), aConnectors.end(),
+                            [&]( const ORCAD_GRAPHIC_INST& aConnector )
+                            {
+                                return OrcadLower( aConnector.logicalName ) == aKey;
+                            } );
+    };
+
+    std::set<std::string> keys;
+
+    for( const ORCAD_RAW_PAGE& page : aPages )
+    {
+        for( const ORCAD_GRAPHIC_INST& power : page.globals )
+        {
+            std::string key = OrcadLower( power.logicalName );
+
+            if( !key.empty() && !named( page.offpage, key ) )
+                keys.insert( std::move( key ) );
+        }
+    }
+
+    std::vector<std::string> renamed;
+
+    for( const std::string& key : keys )
+    {
+        std::vector<ORCAD_RAW_PAGE*> pages;
+        std::string                  newName;
+
+        for( ORCAD_RAW_PAGE& page : aPages )
+        {
+            if( !named( page.offpage, key ) )
+                continue;
+
+            pages.push_back( &page );
+
+            std::optional<uint32_t> firstWire;
+
+            for( const ORCAD_WIRE& wire : page.wires )
+            {
+                auto name = page.netmap.find( wire.id );
+
+                if( name != page.netmap.end() && OrcadLower( name->second ) == key )
+                    firstWire = std::min( firstWire.value_or( wire.dbId ), wire.dbId );
+            }
+
+            if( newName.empty() && firstWire )
+            {
+                auto connector = std::find_if( page.offpage.begin(), page.offpage.end(),
+                                               [&]( const ORCAD_GRAPHIC_INST& aConnector )
+                                               {
+                                                   return OrcadLower( aConnector.logicalName ) == key;
+                                               } );
+                newName = connector->logicalName + "_" + std::to_string( *firstWire );
+            }
+        }
+
+        if( newName.empty() )
+            continue;
+
+        auto rename = [&]( std::string& aName )
+        {
+            if( OrcadLower( aName ) == key )
+                aName = newName;
+        };
+
+        for( ORCAD_RAW_PAGE* page : pages )
+        {
+            for( auto& [netId, name] : page->netmap )
+                rename( name );
+
+            for( auto& [netId, names] : page->netAliases )
+                std::for_each( names.begin(), names.end(), rename );
+
+            for( ORCAD_WIRE& wire : page->wires )
+            {
+                for( ORCAD_ALIAS& alias : wire.aliases )
+                    rename( alias.name );
+            }
+
+            for( std::vector<ORCAD_GRAPHIC_INST>* connectors : { &page->offpage, &page->globals } )
+            {
+                for( ORCAD_GRAPHIC_INST& connector : *connectors )
+                {
+                    rename( connector.logicalName );
+
+                    if( auto name = connector.props.find( "Name" ); name != connector.props.end() )
+                        rename( name->second );
+                }
+            }
+        }
+
+        renamed.push_back( newName );
+    }
+
+    return renamed;
+}
+
+
+size_t OrcadBuildOccurrenceTree( const std::vector<ORCAD_RAW_PAGE>& aRootPages, const ORCAD_CHILD_PAGES_FN& aChildPages,
+                                 ORCAD_OCC_SCOPE& aRoot )
+{
+    using PAGES = const std::vector<ORCAD_RAW_PAGE>;
+
+    auto prefixOf = []( const std::string& aReference )
+    {
+        return aReference.substr( 0, aReference.find_last_not_of( "0123456789" ) + 1 );
+    };
+
+    std::map<std::string, unsigned long> highest;
+    std::set<PAGES*>                     placed;
+    size_t                               renamed = 0;
+
+    std::function<void( PAGES&, ORCAD_OCC_SCOPE&, std::vector<PAGES*> )> link =
+            [&]( PAGES& aPages, ORCAD_OCC_SCOPE& aScope, std::vector<PAGES*> aAncestors )
+    {
+        aAncestors.push_back( &aPages );
+
+        for( const ORCAD_RAW_PAGE& page : aPages )
+        {
+            for( const ORCAD_PLACED_INSTANCE& part : page.instances )
+            {
+                std::string    prefix = prefixOf( part.reference );
+                unsigned long& last = highest[prefix];
+                last = std::max( last, std::strtoul( part.reference.c_str() + prefix.size(), nullptr, 10 ) );
+            }
+
+            for( const ORCAD_DRAWN_INSTANCE& block : page.blocks )
+            {
+                auto implementation = block.props.find( "Implementation" );
+
+                if( implementation == block.props.end() || implementation->second.empty() )
+                    continue;
+
+                PAGES* pages = aChildPages( implementation->second );
+
+                if( !pages || std::find( aAncestors.begin(), aAncestors.end(), pages ) != aAncestors.end() )
+                    continue;
+
+                ORCAD_OCC_BLOCK occurrence;
+                occurrence.targetDbId = block.dbId;
+                occurrence.childFolder = implementation->second;
+                link( *pages, occurrence.scope, aAncestors );
+                aScope.blocks.push_back( std::move( occurrence ) );
+            }
+        }
+    };
+
+    // New numbers start above every placed one, so they are given out only after the whole tree is known
+    std::function<void( PAGES&, ORCAD_OCC_SCOPE& )> annotate = [&]( PAGES& aPages, ORCAD_OCC_SCOPE& aScope )
+    {
+        if( !placed.insert( &aPages ).second )
+        {
+            std::map<std::string, std::string> references;
+
+            for( const ORCAD_RAW_PAGE& page : aPages )
+            {
+                for( const ORCAD_PLACED_INSTANCE& part : page.instances )
+                {
+                    std::string prefix = prefixOf( part.reference );
+
+                    if( prefix.size() == part.reference.size() )
+                        continue;
+
+                    // Units of one part share its reference
+                    auto [reference, added] = references.try_emplace( part.reference );
+
+                    if( added )
+                    {
+                        reference->second = prefix + std::to_string( ++highest[prefix] );
+                        ++renamed;
+                    }
+
+                    aScope.partRefs[part.dbId] = reference->second;
+                }
+            }
+        }
+
+        for( ORCAD_OCC_BLOCK& block : aScope.blocks )
+            annotate( *aChildPages( block.childFolder ), block.scope );
+    };
+
+    link( aRootPages, aRoot, {} );
+    annotate( aRootPages, aRoot );
+
+    return renamed;
 }
 
 

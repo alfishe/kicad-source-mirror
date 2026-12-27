@@ -16,7 +16,8 @@ Versions seen in the wild:
 
 | version | era | notes |
 |---------|-----|-------|
-| 1.1 | OrCAD Capture 7.x | has a root `Hierarchy` storage; no `DsnStream` |
+| 0.16 | Capture 7.00 | wires are polylines; no occurrence tree |
+| 1.0, 1.1 | OrCAD Capture 7.x | the occurrence tree is a root `Hierarchy` stream, or absent; no `DsnStream` |
 | 2.0 | Capture 9.x / 10.x | the bulk of legacy files |
 | 2.1 | Capture 10.5 | still produced by users today |
 | 3.2 | Capture 16.x/17.x | what the importer decodes |
@@ -31,6 +32,14 @@ two families differ in three independent ways:
 2. **String indices.**  Version 3 property pairs are `u32`/`u32` into the Library string
    table; version 2 pairs are `u16`/`u16`, with `0xFFFF` meaning "empty".
 3. **String table length.**  Version 3 counts strings with a `u32`; version 2 uses a `u16`.
+
+Versions 0 and 1 share the version 2 framing in every stream, `Cache` included, with these
+differences:
+
+- A display property ends with its color and one uninitialized byte. It stores no display mode.
+- Version 0 stores a wire as `u16` point count and `s32` x, y pairs.
+- Version 0 blocks name their child folder in the implementation string. Parts of a folder
+  placed more than once have one stored reference, so its repeats get new numbers.
 
 ## Cache framing
 
@@ -229,7 +238,13 @@ Open an extracted stream in the Kaitai IDE.
 | `/Packages/<name>` | Part cells, library parts, package |
 | `/Views/<folder>/Schematic` | Page display order |
 | `/Views/<folder>/Pages/<page>` | One page |
-| `/Views/<root>/Hierarchy/Hierarchy` | Occurrence tree |
+| `/Views/<root>/Hierarchy/Hierarchy` | Occurrence tree (version 1: `/Hierarchy`) |
+
+Capture keeps a net with off-page connectors apart from power symbols of the same name on
+other pages: the occurrence tree then lists the name twice, once with a wire object id as
+suffix (`+12V`, `+12V_1600`). A design without a tree gets the same spelling on import.
+Off-page connectors meet by scalar net name: `D[0..5]`, `D[0..15]` and `D0` share `D0`.
+A bus range is written `[a..b]`, `[a:b]` or `[a-b]`.
 
 A Capture schematic folder can contain several pages. A hierarchical block names
 that folder. KiCad uses a wrapper sheet when a block refers to several pages.

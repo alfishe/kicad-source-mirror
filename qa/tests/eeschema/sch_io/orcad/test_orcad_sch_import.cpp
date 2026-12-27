@@ -22,7 +22,10 @@
 #include <richio.h>
 
 #include <font/font.h>
+#include "orcad_dsn_builder.h"
+
 #include <sch_io/orcad/sch_io_orcad.h>
+#include <sch_io/orcad/orcad_cis.h>
 #include <sch_io/orcad/orcad_converter.h>
 #include <sch_io/orcad/orcad_page.h>
 #include <sch_io/orcad/orcad_structures.h>
@@ -31,6 +34,7 @@
 #include <schematic.h>
 #include <import_net_map.h>
 #include <connection_graph.h>
+#include <connectivity/conn_facade.h>
 #include <sch_screen.h>
 #include <sch_sheet.h>
 #include <sch_sheet_pin.h>
@@ -75,6 +79,25 @@ struct ORCAD_SCH_IMPORT_FIXTURE
     }
 
     ~ORCAD_SCH_IMPORT_FIXTURE() { m_schematic.reset(); }
+
+    /** Import a built design; the caller reads m_schematic. */
+    void Load( ORCAD_DSN::DESIGN& aDesign )
+    {
+        std::filesystem::path path = std::filesystem::temp_directory_path()
+                                     / ( KIID().AsStdString() + ".DSN" );
+        aDesign.Save( path );
+
+        try
+        {
+            m_plugin.LoadSchematicFile( wxString( path.string() ), m_schematic.get() );
+        }
+        catch( const IO_ERROR& e )
+        {
+            BOOST_ERROR( e.What() );
+        }
+
+        std::filesystem::remove( path );
+    }
 
     SCH_IO_ORCAD               m_plugin;
     std::unique_ptr<SCHEMATIC> m_schematic;
@@ -7216,5 +7239,479 @@ BOOST_AUTO_TEST_CASE( BlockInSeparateDesignWarns )
     BOOST_CHECK( reporter.GetMessages().Contains( wxS( "'SOFT_PWR_SW'" ) ) );
 }
 
+
+
+// The mark before the values is 0xC0 or 0xBF, and a record may repeat its row of values
+BOOST_AUTO_TEST_CASE( CisPropertyUpdateRecords )
+{
+    auto parse = []( const std::string& aText )
+    {
+        ORCAD_DSN::BYTES out;
+        out.U32( static_cast<uint32_t>( aText.size() ) );
+        out.data.insert( out.data.end(), aText.begin(), aText.end() );
+        return OrcadCisParsePropertyUpdates( out.data );
+    };
+
+    for( const std::string mark : { "\xBF", "\xC0" } )
+    {
+        auto updates = parse( "6321\xB0Value^Power" + mark + "1.0M^1/10W~5124\xB0Value^Power" + mark + "2.0M^1/4W~" );
+        BOOST_REQUIRE_EQUAL( updates.size(), 2 );
+        BOOST_CHECK_EQUAL( updates[6321]["Value"], "1.0M" );
+        BOOST_CHECK_EQUAL( updates[5124]["Power"], "1/4W" );
+
+        updates = parse( "7\xB0Value^Power" + mark + "1K^1W~1K^1W~1K^1W~8\xB0Value^Power" + mark + "2K^2W~" );
+        BOOST_REQUIRE_EQUAL( updates.size(), 2 );
+        BOOST_CHECK_EQUAL( updates[7]["Power"], "1W" );
+        BOOST_CHECK_EQUAL( updates[8]["Value"], "2K" );
+
+        // Rows without any value are no update
+        BOOST_CHECK( parse( "5715\xB0Value^Power^Name" + mark + "^^~^^~^^~5709\xB0Value^Power^Name" + mark + "^^~" )
+                             .empty() );
+
+        // Rows that disagree
+        BOOST_CHECK_THROW( parse( "7\xB0Value^Power" + mark + "1K^1W~3K^1W~8\xB0Value^Power" + mark + "2K^2W~" ),
+                           IO_ERROR );
+    }
+
+    BOOST_CHECK_THROW( parse( "6321\xB0Value^Power|1.0M^1/10W~" ), IO_ERROR );
+}
+
+
+// Version 0 stores a wire as one polyline and has no occurrence tree
+BOOST_AUTO_TEST_CASE( Version0PolylinesAndBlocks )
+{
+    ORCAD_DSN::DESIGN design( 0 );
+    ORCAD_DSN::PAGE   top;
+    top.nets = { { "SIG", 1 } };
+    top.wires = { { 11, 1, { { 100, 100 }, { 300, 100 }, { 300, 300 } }, "SIG" } };
+    top.parts = { { "U1", "BUF", { { 100, 100, 11 } } }, { "U2", "BUF", { { 300, 300, 11 } } } };
+    top.blocks = { ORCAD_DSN::BLOCK{ "CHILD" }, ORCAD_DSN::BLOCK{ "CHILD" } };
+    design.AddPage( "TOP", "P1", top );
+
+    ORCAD_DSN::PAGE child;
+    child.nets = { { "INNER", 2 } };
+    child.wires = { { 21, 2, { { 100, 100 }, { 100, 400 }, { 500, 400 } }, "INNER" } };
+    child.parts = { { "U3", "BUF", { { 100, 100, 21 } } }, { "U4", "BUF", { { 500, 400, 21 } } } };
+    design.AddPage( "CHILD", "C1", child );
+
+    Load( design );
+
+    std::vector<wxString> references;
+
+    for( const std::string& reference : collectImportedRefs( *m_schematic ) )
+        references.push_back( reference );
+
+    std::vector<wxString> expected = { "U1", "U2", "U3", "U4", "U5", "U6" };
+    BOOST_TEST( references == expected, boost::test_tools::per_element() );
+
+    wxString signal = terminalNetName( *m_schematic, wxS( "U1" ), wxS( "1" ) );
+    BOOST_CHECK( !signal.IsEmpty() );
+    BOOST_CHECK_EQUAL( signal, terminalNetName( *m_schematic, wxS( "U2" ), wxS( "1" ) ) );
+
+    wxString first = terminalNetName( *m_schematic, wxS( "U3" ), wxS( "1" ) );
+    wxString second = terminalNetName( *m_schematic, wxS( "U5" ), wxS( "1" ) );
+    BOOST_CHECK_EQUAL( first, terminalNetName( *m_schematic, wxS( "U4" ), wxS( "1" ) ) );
+    BOOST_CHECK_EQUAL( second, terminalNetName( *m_schematic, wxS( "U6" ), wxS( "1" ) ) );
+    BOOST_CHECK_NE( first, second );
+    BOOST_CHECK_NE( first, signal );
+}
+
+
+// A displayed property of a cached symbol must not end the read before the packages
+BOOST_AUTO_TEST_CASE( Version1CacheSuppliesPinNumbers )
+{
+    for( int version : { 0, 1, 2 } )
+    {
+        BOOST_TEST_CONTEXT( "version " << version )
+        {
+            ORCAD_SCH_IMPORT_FIXTURE import;
+            ORCAD_DSN::DESIGN        design( version );
+            ORCAD_DSN::PAGE          page;
+            page.nets = { { "A", 1 }, { "B", 2 } };
+            page.wires = { { 11, 1, { { 100, 100 }, { 50, 100 } }, "A" },
+                           { 12, 2, { { 100, 200 }, { 50, 200 } }, "B" } };
+            page.parts = { { "U1", "GATE", { { 100, 100, 11 }, { 100, 200, 12 } } } };
+            design.AddPackage( "GATE", { { "IN", "7", 0, 0 }, { "OUT", "9", 0, 100 } } );
+            design.AddPage( "TOP", "P1", page );
+            import.Load( design );
+
+            BOOST_CHECK( terminalNetName( *import.m_schematic, wxS( "U1" ), wxS( "7" ) ).EndsWith( wxS( "A" ) ) );
+            BOOST_CHECK( terminalNetName( *import.m_schematic, wxS( "U1" ), wxS( "9" ) ).EndsWith( wxS( "B" ) ) );
+        }
+    }
+}
+
+
+// GND and VSS symbols on one wire are one net, for the hidden pins of either name on every page
+BOOST_AUTO_TEST_CASE( HiddenPowerPinsReachTiedPowerSymbols )
+{
+    for( bool tree : { false, true } )
+    {
+        BOOST_TEST_CONTEXT( ( tree ? "with" : "without" ) << " an occurrence tree" )
+        {
+            ORCAD_SCH_IMPORT_FIXTURE import;
+            ORCAD_DSN::DESIGN        design( 2 );
+            design.AddPackage( "LOAD", { { "A", "1", 0, 0 } } );
+            design.AddPackage( "MCU", { { "IN", "1", 0, 0 }, { "GND", "2", 50, 100, true } } );
+            design.AddPackage( "DSP", { { "IN", "1", 0, 0 }, { "VSS", "2", 50, 100, true } } );
+
+            ORCAD_DSN::PAGE first;
+            first.nets = { { "VSS", 1 }, { "GND", 1 }, { "SIG", 2 } };
+            first.wires = { { 11, 1, { { 100, 100 }, { 200, 100 } }, "" },
+                            { 13, 1, { { 200, 100 }, { 300, 100 } }, "" },
+                            { 12, 2, { { 500, 500 }, { 400, 500 } }, "SIG" } };
+            first.powers = { { "VSS", 200, 100 }, { "GND", 300, 100 } };
+            first.parts = { { "U1", "LOAD", { { 100, 100, 11 } } },
+                            { "U2", "MCU", { { 500, 500, 12 }, { 550, 600, 0, 1 } } } };
+            design.AddPage( "TOP", "P1", first );
+
+            ORCAD_DSN::PAGE second;
+            second.nets = { { "VSS", 5 }, { "OTHER", 6 } };
+            second.wires = { { 21, 6, { { 500, 500 }, { 400, 500 } }, "OTHER" } };
+            second.parts = { { "U3", "DSP", { { 500, 500, 21 }, { 550, 600, 0, 5 } } } };
+            design.AddPage( "TOP", "P2", second );
+
+            if( tree )
+                design.SetOccurrenceNets( { "GND", "SIG", "OTHER" } );
+
+            import.Load( design );
+
+            wxString ground = terminalNetName( *import.m_schematic, wxS( "U1" ), wxS( "1" ) );
+            BOOST_CHECK( ground == wxS( "GND" ) || ground == wxS( "VSS" ) );
+            BOOST_CHECK_EQUAL( ground, terminalNetName( *import.m_schematic, wxS( "U2" ), wxS( "2" ) ) );
+            BOOST_CHECK_EQUAL( ground, terminalNetName( *import.m_schematic, wxS( "U3" ), wxS( "2" ) ) );
+            BOOST_CHECK_NE( ground, terminalNetName( *import.m_schematic, wxS( "U2" ), wxS( "1" ) ) );
+        }
+    }
+}
+
+
+// Version 1 designs keep the occurrence tree, which names the child folder of each block, at the file root
+BOOST_AUTO_TEST_CASE( BlocksFollowOccurrenceTreeOfEachVersion )
+{
+    for( int version : { 1, 2 } )
+    {
+        BOOST_TEST_CONTEXT( "version " << version )
+        {
+            ORCAD_SCH_IMPORT_FIXTURE import;
+            ORCAD_DSN::DESIGN        design( version );
+
+            ORCAD_DSN::PAGE page;
+            page.nets = { { "SIG", 1 } };
+            page.wires = { { 31, 1, { { 100, 550 }, { 1000, 550 } }, "SIG" } };
+            page.parts = { { "U1", "LOAD", { { 100, 550, 31 } } } };
+            page.blocks = { { "CHILD", 77, { { "SIG", 1000, 550, 31 } } } };
+            design.AddPage( "TOP", "P1", page );
+
+            ORCAD_DSN::PAGE child;
+            child.nets = { { "SIG", 1 } };
+            child.wires = { { 41, 1, { { 100, 200 }, { 900, 200 } }, "SIG" } };
+            child.ports = { { "SIG", 100, 200 } };
+            child.parts = { { "U2", "LOAD", { { 900, 200, 41 } } } };
+            design.AddPage( "CHILD", "C1", child );
+            design.SetOccurrenceNets( { "SIG" }, page.blocks, { "SIG" } );
+            import.Load( design );
+
+            wxString signal = terminalNetName( *import.m_schematic, wxS( "U1" ), wxS( "1" ) );
+            BOOST_CHECK( !signal.IsEmpty() );
+            BOOST_CHECK_EQUAL( signal, terminalNetName( *import.m_schematic, wxS( "U2" ), wxS( "1" ) ) );
+        }
+    }
+}
+
+
+// An off-page connector reaches its peers on other pages, not a power symbol of the same name
+BOOST_AUTO_TEST_CASE( OffpageNetStaysApartFromPowerSymbol )
+{
+    for( int version : { 1, 2 } )
+    {
+        BOOST_TEST_CONTEXT( "version " << version )
+        {
+            ORCAD_SCH_IMPORT_FIXTURE import;
+            ORCAD_DSN::DESIGN        design( version );
+
+            for( int i = 1; i <= 3; ++i )
+            {
+                ORCAD_DSN::PAGE page;
+                uint32_t        wire = 1000 + i;
+                page.nets = { { "+12V", 1 } };
+                page.wires = { { wire, 1, { { 100, 100 }, { 300, 100 } }, "" } };
+                page.parts = { { "U" + std::to_string( i ), "LOAD", { { 100, 100, wire } } } };
+                ( i == 1 ? page.powers : page.offpage ) = { { "+12V", 300, 100 } };
+                design.AddPage( "TOP", "P" + std::to_string( i ), page );
+            }
+
+            import.Load( design );
+
+            BOOST_CHECK_EQUAL( terminalNetName( *import.m_schematic, wxS( "U1" ), wxS( "1" ) ), wxS( "+12V" ) );
+            BOOST_CHECK_EQUAL( terminalNetName( *import.m_schematic, wxS( "U2" ), wxS( "1" ) ), wxS( "+12V_1002" ) );
+            BOOST_CHECK_EQUAL( terminalNetName( *import.m_schematic, wxS( "U3" ), wxS( "1" ) ), wxS( "+12V_1002" ) );
+        }
+    }
+}
+
+
+/** The net name in the connectivity engine that netlists and board updates use. */
+static wxString publishedNetName( SCHEMATIC& aSchematic, const wxString& aReference, const wxString& aPinNumber )
+{
+    aSchematic.RebuildConnectivity();
+    SCH_SHEET_LIST sheets = aSchematic.Hierarchy();
+
+    for( const SCH_CONNECTIVITY::NET_GROUP& group : aSchematic.Connectivity().GetNetMap() )
+    {
+        for( const SCH_CONNECTIVITY::NET_VIEW& net : group.instances )
+        {
+            for( SCH_ITEM* item : net.Items() )
+            {
+                if( item->Type() != SCH_PIN_T )
+                    continue;
+
+                SCH_PIN*    pin = static_cast<SCH_PIN*>( item );
+                SCH_SYMBOL* symbol = dynamic_cast<SCH_SYMBOL*>( pin->GetParentSymbol() );
+
+                for( const SCH_SHEET_PATH& sheet : sheets )
+                {
+                    if( symbol && sheet.Path() == net.Instance() && symbol->GetRef( &sheet, false ) == aReference
+                        && pin->GetNumber() == aPinNumber )
+                    {
+                        return group.name;
+                    }
+                }
+            }
+        }
+    }
+
+    return {};
+}
+
+
+/** Wires of nets aFirstNet and aFirstNet + 1 that leave a two-bit bus for the pins of one part. */
+static void addBusTap( ORCAD_DSN::PAGE& aPage, const std::string& aReference, int aX, uint32_t aFirstNet,
+                       const std::string& aPrefix )
+{
+    ORCAD_DSN::PART part{ aReference, "PORT", {} };
+
+    for( int bit = 0; bit < 2; ++bit )
+    {
+        uint32_t id = 100 * static_cast<uint32_t>( aX ) + bit;
+        int      x = aX + 50 * bit;
+        aPage.wires.push_back( { id, aFirstNet + bit, { { x, 400 }, { x, 210 } }, aPrefix + std::to_string( bit ) } );
+        aPage.busEntries.push_back( { 0, 0, { { x, 210 }, { x + 10, 200 } }, "" } );
+        part.pins.push_back( { x, 400, id } );
+    }
+
+    aPage.parts.push_back( std::move( part ) );
+}
+
+
+// Inside the parent page the bus and its taps go by other names than in the occurrence tree and at the block pin
+BOOST_AUTO_TEST_CASE( RenamedBusKeepsTapsAndBlockPin )
+{
+    for( const std::string bus : { "SW-CONF[1..0]", "SW-CONF[1:0]", "SW-CONF[1-0]" } )
+    {
+        BOOST_TEST_CONTEXT( bus )
+        {
+            const std::string        pin = "CONF_SW[1..0]";
+            ORCAD_SCH_IMPORT_FIXTURE import;
+            ORCAD_DSN::DESIGN        design( 2 );
+            ORCAD_DSN::PAGE          page;
+            page.nets = { { "CONF_SW0", 1 }, { "SW-CONF0", 1 }, { "CONF_SW1", 2 },
+                          { "SW-CONF1", 2 }, { bus, 3 },        { pin, 3 } };
+            page.buses = { { 3, { 2, 1 } } };
+            page.wires = { { 31, 3, { { 100, 200 }, { 900, 200 } }, bus, true },
+                           { 32, 3, { { 900, 200 }, { 900, 550 } }, "", true },
+                           { 33, 3, { { 900, 550 }, { 1000, 550 } }, "", true } };
+            page.blocks = { { "CHILD", 77, { { pin, 1000, 550, 33 } } } };
+            addBusTap( page, "U1", 200, 1, "SW-CONF" );
+            addBusTap( page, "U2", 600, 1, "SW-CONF" );
+            design.AddPage( "TOP", "P1", page );
+
+            ORCAD_DSN::PAGE child;
+            child.nets = { { "CONF_SW0", 1 }, { "CONF_SW1", 2 }, { pin, 3 } };
+            child.buses = { { 3, { 2, 1 } } };
+            child.wires = { { 41, 3, { { 100, 200 }, { 900, 200 } }, pin, true } };
+            child.ports = { { pin, 100, 200 } };
+            addBusTap( child, "U3", 200, 1, "CONF_SW" );
+            design.AddPage( "CHILD", "C1", child );
+            design.SetOccurrenceNets( { "CONF_SW0", "CONF_SW1", bus }, page.blocks, { "CONF_SW0", "CONF_SW1", pin } );
+            import.Load( design );
+
+            wxString low = terminalNetName( *import.m_schematic, wxS( "U1" ), wxS( "1" ) );
+            wxString high = terminalNetName( *import.m_schematic, wxS( "U1" ), wxS( "2" ) );
+            BOOST_CHECK( !low.IsEmpty() );
+            BOOST_CHECK_NE( low, high );
+
+            for( const wxString& reference : { wxString( wxS( "U2" ) ), wxString( wxS( "U3" ) ) } )
+            {
+                BOOST_CHECK_EQUAL( low, terminalNetName( *import.m_schematic, reference, wxS( "1" ) ) );
+                BOOST_CHECK_EQUAL( high, terminalNetName( *import.m_schematic, reference, wxS( "2" ) ) );
+            }
+        }
+    }
+}
+
+
+// A net leaves one page inside a bus and enters others by a scalar connector or another range
+BOOST_AUTO_TEST_CASE( OffpageBusMembersReachScalarConnectors )
+{
+    ORCAD_DSN::DESIGN design( 2 );
+
+    const std::vector<std::pair<std::string, int>> buses = { { "D[0..1]", 1 }, { "D[0..3]", 2 } };
+
+    for( const auto& [name, number] : buses )
+    {
+        ORCAD_DSN::PAGE page;
+        page.nets = { { "D0", 1 }, { "D1", 2 }, { name, 9 } };
+        page.buses = { { 9, { 1, 2 } } };
+        page.wires = { { 31, 9, { { 100, 200 }, { 1000, 200 } }, name, true } };
+        page.offpage = { { name, 100, 200 } };
+        addBusTap( page, "U" + std::to_string( number ), 300, 1, "D" );
+        design.AddPage( "TOP", "P" + std::to_string( number ), page );
+    }
+
+    ORCAD_DSN::PAGE scalar;
+    scalar.nets = { { "D0", 1 } };
+    scalar.wires = { { 41, 1, { { 100, 100 }, { 300, 100 } }, "" } };
+    scalar.parts = { { "U3", "LOAD", { { 100, 100, 41 } } } };
+    scalar.offpage = { { "D0", 300, 100 } };
+    design.AddPage( "TOP", "P3", scalar );
+    Load( design );
+
+    for( auto netName : { terminalNetName, publishedNetName } )
+    {
+        wxString low = netName( *m_schematic, wxS( "U1" ), wxS( "1" ) );
+        wxString high = netName( *m_schematic, wxS( "U1" ), wxS( "2" ) );
+        BOOST_CHECK( !low.IsEmpty() );
+        BOOST_CHECK_NE( low, high );
+        BOOST_CHECK_EQUAL( low, netName( *m_schematic, wxS( "U2" ), wxS( "1" ) ) );
+        BOOST_CHECK_EQUAL( high, netName( *m_schematic, wxS( "U2" ), wxS( "2" ) ) );
+        BOOST_CHECK_EQUAL( low, netName( *m_schematic, wxS( "U3" ), wxS( "1" ) ) );
+    }
+}
+
+
+// A wire drawn across another net's pin does not take the pin from its own wire
+BOOST_AUTO_TEST_CASE( WireAcrossForeignPinStaysApart )
+{
+    for( const bool named : { true, false } )
+    {
+        BOOST_TEST_CONTEXT( ( named ? "named" : "unnamed" ) << " nets" )
+        {
+            ORCAD_SCH_IMPORT_FIXTURE import;
+            ORCAD_DSN::DESIGN        design( 2 );
+            ORCAD_DSN::PAGE          page;
+
+            if( named )
+                page.nets = { { "ACROSS", 1 }, { "OWN", 2 } };
+
+            page.wires = { { 11, 1, { { 100, 300 }, { 500, 300 } }, "" },
+                           { 12, 2, { { 300, 300 }, { 300, 500 } }, "" } };
+            page.parts = { { "U1", "LOAD", { { 300, 300, 12 } } },
+                           { "U2", "LOAD", { { 300, 500, 12 } } },
+                           { "U3", "LOAD", { { 100, 300, 11 } } },
+                           { "U4", "LOAD", { { 500, 300, 11 } } } };
+            design.AddPage( "TOP", "P1", page );
+            import.Load( design );
+
+            wxString own = terminalNetName( *import.m_schematic, wxS( "U1" ), wxS( "1" ) );
+            wxString across = terminalNetName( *import.m_schematic, wxS( "U3" ), wxS( "1" ) );
+            BOOST_CHECK( !own.IsEmpty() );
+            BOOST_CHECK_NE( own, across );
+            BOOST_CHECK_EQUAL( own, terminalNetName( *import.m_schematic, wxS( "U2" ), wxS( "1" ) ) );
+            BOOST_CHECK_EQUAL( across, terminalNetName( *import.m_schematic, wxS( "U4" ), wxS( "1" ) ) );
+        }
+    }
+}
+
+
+// Capture joins a wire that ends on a bus by name only
+BOOST_AUTO_TEST_CASE( WireEndingOnBusStaysApart )
+{
+    ORCAD_DSN::DESIGN design( 2 );
+    ORCAD_DSN::PAGE   page;
+    page.nets = { { "D0", 1 }, { "D1", 2 }, { "PAR", 3 }, { "D[0..1]", 9 } };
+    page.buses = { { 9, { 1, 2 } } };
+    page.wires = { { 31, 9, { { 100, 200 }, { 1000, 200 } }, "D[0..1]", true },
+                   { 32, 3, { { 800, 500 }, { 800, 200 } }, "" },
+                   { 33, 3, { { 100, 700 }, { 500, 700 } }, "" } };
+    addBusTap( page, "U1", 300, 1, "D" );
+    addBusTap( page, "U2", 500, 1, "D" );
+    page.parts.push_back( { "U3", "LOAD", { { 800, 500, 32 } } } );
+    page.parts.push_back( { "U4", "LOAD", { { 100, 700, 33 } } } );
+    design.AddPage( "TOP", "P1", page );
+    Load( design );
+
+    for( auto netName : { terminalNetName, publishedNetName } )
+    {
+        wxString data = netName( *m_schematic, wxS( "U1" ), wxS( "1" ) );
+        wxString parity = netName( *m_schematic, wxS( "U3" ), wxS( "1" ) );
+        BOOST_CHECK( !data.IsEmpty() );
+        BOOST_CHECK_EQUAL( data, netName( *m_schematic, wxS( "U2" ), wxS( "1" ) ) );
+        BOOST_CHECK( parity.EndsWith( wxS( "PAR" ) ) );
+        BOOST_CHECK_EQUAL( parity, netName( *m_schematic, wxS( "U4" ), wxS( "1" ) ) );
+    }
+}
+
+
+// The occurrence tree can list a hidden power pin without a wire under a generated name
+BOOST_AUTO_TEST_CASE( HiddenPowerPinOnUnnamedNetConnectsByName )
+{
+    for( const bool namedOnPage : { true, false } )
+    {
+        BOOST_TEST_CONTEXT( ( namedOnPage ? "named" : "unnamed" ) << " on the page" )
+        {
+            ORCAD_SCH_IMPORT_FIXTURE import;
+            ORCAD_DSN::DESIGN        design( 1 );
+            design.AddPackage( "LOAD", { { "A", "1", 0, 0 } } );
+            design.AddPackage( "OSC", { { "OUT", "1", 0, 0 }, { "VCC", "2", 50, 100, true } } );
+
+            ORCAD_DSN::PAGE page;
+            page.nets = { { "VCC", 1 }, { "SIG", 2 }, { "N352751", 5 } };
+            page.wires = { { 11, 1, { { 100, 100 }, { 200, 100 } }, "" },
+                           { 12, 2, { { 500, 500 }, { 400, 500 } }, "SIG" } };
+            page.powers = { { "VCC", 200, 100 } };
+            page.parts = { { "U1", "LOAD", { { 100, 100, 11 } } },
+                           { "U2", "OSC", { { 500, 500, 12 }, { 550, 600, 0, namedOnPage ? 1u : 5u } } } };
+            design.AddPage( "TOP", "P1", page );
+
+            // Generated names are the part's object id and the pin index
+            if( namedOnPage )
+                design.SetOccurrenceNets( { "VCC", "SIG", "N1000011", "N1000021", "N1000031" } );
+            else
+                design.SetOccurrenceNets( { "VCC", "SIG", "N352751" } );
+
+            import.Load( design );
+
+            BOOST_CHECK_EQUAL( terminalNetName( *import.m_schematic, wxS( "U2" ), wxS( "2" ) ), wxS( "VCC" ) );
+            BOOST_CHECK_EQUAL( terminalNetName( *import.m_schematic, wxS( "U1" ), wxS( "1" ) ), wxS( "VCC" ) );
+        }
+    }
+}
+
+// Capture tells two nets of one name apart by a suffix, which either of them can get
+BOOST_AUTO_TEST_CASE( PowerSymbolsOfOnePageShareTheSuffixedNet )
+{
+    ORCAD_DSN::DESIGN design( 2 );
+
+    ORCAD_DSN::PAGE first;
+    first.nets = { { "+12V", 1 } };
+    first.wires = { { 1002, 1, { { 100, 100 }, { 300, 100 } }, "" } };
+    first.powers = { { "+12V", 300, 100 }, { "+12V", 600, 600 } };
+    first.parts = { { "U1", "LOAD", { { 100, 100, 1002 } } }, { "U2", "LOAD", { { 600, 600, 0xFFFFFFFF, 1 } } } };
+    design.AddPage( "TOP", "P1", first );
+
+    ORCAD_DSN::PAGE second;
+    second.nets = { { "+12V", 2 } };
+    second.wires = { { 2002, 2, { { 100, 100 }, { 300, 100 } }, "" } };
+    second.offpage = { { "+12V", 300, 100 } };
+    second.parts = { { "U3", "LOAD", { { 100, 100, 2002 } } } };
+    design.AddPage( "TOP", "P2", second );
+    design.SetOccurrenceNets( { "+12V", "+12V_1002" } );
+    Load( design );
+
+    BOOST_CHECK_EQUAL( terminalNetName( *m_schematic, wxS( "U1" ), wxS( "1" ) ), wxS( "+12V_1002" ) );
+    BOOST_CHECK_EQUAL( terminalNetName( *m_schematic, wxS( "U2" ), wxS( "1" ) ), wxS( "+12V_1002" ) );
+    BOOST_CHECK_EQUAL( terminalNetName( *m_schematic, wxS( "U3" ), wxS( "1" ) ), wxS( "+12V" ) );
+}
 
 BOOST_AUTO_TEST_SUITE_END()

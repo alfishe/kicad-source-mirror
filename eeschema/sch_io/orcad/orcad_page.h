@@ -25,6 +25,7 @@
 #define ORCAD_PAGE_H_
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -47,6 +48,18 @@ std::vector<std::string> OrcadParseSchematicFolderOrder( const std::vector<char>
  * ones throw IO_ERROR. */
 ORCAD_OCC_SCOPE OrcadReadOccurrenceTree( const std::vector<char>& aData, const std::vector<std::string>& aStrings,
                                          const ORCAD_WARN_FN& aWarn, ORCAD_DIALECT aDialect = {} );
+
+/** Off-page connectors do not reach the power symbols of the same name on other pages. Designs that store no
+ * occurrence names get such a net renamed here to "<name>_<wire id>", as Capture does. Returns the new names. */
+std::vector<std::string> OrcadSeparateOffpageNets( std::vector<ORCAD_RAW_PAGE>& aPages );
+
+/** Returns the pages of a schematic folder, the same address on every call, or nullptr if there is none. */
+using ORCAD_CHILD_PAGES_FN = std::function<const std::vector<ORCAD_RAW_PAGE>*( const std::string& aFolder )>;
+
+/** Builds the tree from the placed blocks, for designs that store none. Repeats of a folder get
+ * references of their own; returns how many. */
+size_t OrcadBuildOccurrenceTree( const std::vector<ORCAD_RAW_PAGE>& aRootPages, const ORCAD_CHILD_PAGES_FN& aChildPages,
+                                 ORCAD_OCC_SCOPE& aRoot );
 
 /** True when the page contains hierarchical block instances (DrawnInstance, type 12). */
 inline bool OrcadPageHasHierarchyBlocks( const ORCAD_RAW_PAGE& aPage )

@@ -523,14 +523,13 @@ SCH_SHEET* SCH_IO_ORCAD::LoadSchematicFile( const wxString& aFileName, SCHEMATIC
 
         // Pre-2003 designs use pre-preamble framing, read as the legacy dialect
         bool          isV2 = design.library.versionMajor < 3;
-        ORCAD_DIALECT dialect{ isV2, design.library.versionMajor < 2 };
+        ORCAD_DIALECT dialect = ORCAD_DIALECT::ForVersion( design.library.versionMajor );
 
-        // 'Cache' stream: symbol defs and package pin maps. The legacy cache has only ever been read
-        // with the long display-property layout
+        // 'Cache' stream: symbol defs and package pin maps
         if( const CFB::COMPOUND_FILE_ENTRY* cacheEntry = cfbFile.FindStreamSingleLevel( root, "Cache", true ) )
         {
             OrcadParseCache( readStream( cfbFile, cacheEntry ), design.library.strings, warnFn, design.symbols,
-                             design.packages, ORCAD_DIALECT{ isV2, false } );
+                             design.packages, dialect );
         }
         else
         {
@@ -755,30 +754,81 @@ SCH_SHEET* SCH_IO_ORCAD::LoadSchematicFile( const wxString& aFileName, SCHEMATIC
 
         parseFolderPages( rootFolder, folderEntries[rootFolder], design.pages );
 
-        // Root folder's Hierarchy stream holds whole occurrence tree (part refdes + nested blocks)
-        if( const CFB::COMPOUND_FILE_ENTRY* hierarchyEntry =
-                    cfbFile.FindStream( folderEntries[rootFolder], { "Hierarchy", "Hierarchy" } ) )
+        // The Hierarchy stream holds the whole occurrence tree (part refdes + nested blocks). Version 1 keeps
+        // it at the root of the file, not in the root folder
+        const CFB::COMPOUND_FILE_ENTRY* hierarchyEntry =
+                cfbFile.FindStream( folderEntries[rootFolder], { "Hierarchy", "Hierarchy" } );
+
+        if( !hierarchyEntry && dialect.legacy )
+            hierarchyEntry = cfbFile.FindStreamSingleLevel( root, "Hierarchy", true );
+
+        if( hierarchyEntry )
         {
             std::vector<char> hierarchyData = readStream( cfbFile, hierarchyEntry );
 
             design.occurrenceRoot = OrcadReadOccurrenceTree( hierarchyData, design.library.strings, warnFn, dialect );
+        }
+        else if( design.library.versionMajor < 1 )
+        {
+            // Version 0 designs store no occurrence tree; each block names its child folder itself
+            std::map<std::string, const std::vector<ORCAD_RAW_PAGE>*> children;
 
-            // Block instance dbId -> child folder name, from occurrence tree
-            std::function<void( const ORCAD_OCC_SCOPE& )> collectLinks = [&]( const ORCAD_OCC_SCOPE& aScope )
+            auto childPages = [&]( const std::string& aName ) -> const std::vector<ORCAD_RAW_PAGE>*
             {
-                for( const ORCAD_OCC_BLOCK& block : aScope.blocks )
+                std::string key = OrcadLower( aName );
+
+                if( auto known = children.find( key ); known != children.end() )
+                    return known->second;
+
+                const std::vector<ORCAD_RAW_PAGE>*& pages = children[key];
+
+                for( const auto& [folder, entry] : folderEntries )
                 {
-                    hierarchyLinks[block.targetDbId] = block.childFolder;
-                    collectLinks( block.scope );
+                    if( folder == rootFolder || OrcadLower( folder ) != key )
+                        continue;
+
+                    parseFolderPages( folder, entry, design.childFolderPages[key] );
+                    pages = &design.childFolderPages[key];
+                    break;
                 }
+
+                return pages;
             };
 
-            collectLinks( design.occurrenceRoot );
+            size_t renamed = OrcadBuildOccurrenceTree( design.pages, childPages, design.occurrenceRoot );
 
+            if( renamed )
+            {
+                warnFn( wxString::Format( _( "The design stores no references for repeated hierarchical blocks; "
+                                             "%zu repeated parts were given new ones." ),
+                                          renamed ) );
+            }
         }
+
+        // Block instance dbId -> child folder name, from occurrence tree
+        std::function<void( const ORCAD_OCC_SCOPE& )> collectLinks = [&]( const ORCAD_OCC_SCOPE& aScope )
+        {
+            for( const ORCAD_OCC_BLOCK& block : aScope.blocks )
+            {
+                hierarchyLinks[block.targetDbId] = block.childFolder;
+                collectLinks( block.scope );
+            }
+        };
+
+        collectLinks( design.occurrenceRoot );
 
         if( design.pages.empty() )
             THROW_IO_ERROR( _( "No schematic pages could be read from the design." ) );
+
+        if( isV2 && design.occurrenceRoot.netNames.empty() )
+        {
+            for( const std::string& name : OrcadSeparateOffpageNets( design.pages ) )
+            {
+                warnFn( wxString::Format( _( "Off-page net '%s' was renamed: Capture does not join it with the power "
+                                             "symbols of the same name on other pages." ),
+                                          FromOrcadString( name ) ) );
+            }
+        }
 
         // Parse pages of every block-reachable folder once; instantiated per block occurrence
         // during conversion.
@@ -901,7 +951,7 @@ const std::vector<std::unique_ptr<LIB_SYMBOL>>& SCH_IO_ORCAD::loadOlbSymbols( co
         design.library = OrcadParseLibrary( readStream( cfbFile, libraryEntry ) );
 
         bool          isV2 = design.library.versionMajor < 3;
-        ORCAD_DIALECT dialect{ isV2, design.library.versionMajor < 2 };
+        ORCAD_DIALECT dialect = ORCAD_DIALECT::ForVersion( design.library.versionMajor );
 
         // Parse one stream, tolerating a single bad/oversized stream without aborting the
         // library. Modern streams use preamble-framed cache reader; v2.0 uses short-prefix readers

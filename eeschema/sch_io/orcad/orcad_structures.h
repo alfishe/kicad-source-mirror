@@ -71,11 +71,15 @@ std::optional<size_t> OrcadLongPrefixCount( int aTypeId );
 
 
 /** Legacy (pre-v3) files have short prefixes only, u16 string indices with a 0xFFFF sentinel and
- * nested records in place. Version 1 files also use a shorter display-property body. */
+ * nested records in place. Versions 0 and 1 also use a shorter display-property body, and version 0
+ * stores a wire as one polyline. */
 struct ORCAD_DIALECT
 {
     bool legacy = false;
     bool shortDisplayProp = false;
+    bool polylineWires = false;
+
+    static ORCAD_DIALECT ForVersion( int aMajor ) { return { aMajor < 3, aMajor < 2, aMajor < 1 }; }
 };
 
 

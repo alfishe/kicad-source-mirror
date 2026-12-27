@@ -190,6 +190,24 @@ std::string kicadBusName( std::string aName )
             aName.replace( colon, 1, ".." );
             ++close;
         }
+        else if( size_t dash = aName.find( '-', open + 1 ); dash < close )
+        {
+            auto digits = [&]( size_t aFrom, size_t aTo )
+            {
+                return aFrom < aTo
+                       && std::all_of( aName.begin() + aFrom, aName.begin() + aTo,
+                                       []( unsigned char c )
+                                       {
+                                           return std::isdigit( c );
+                                       } );
+            };
+
+            if( digits( open + 1, dash ) && digits( dash + 1, close ) )
+            {
+                aName.replace( dash, 1, ".." );
+                ++close;
+            }
+        }
 
         open = close + 1;
     }
@@ -222,6 +240,21 @@ std::string kicadOccurrenceNetName( std::string aName )
         aName.erase( 0, aName.find_last_of( '/' ) + 1 );
 
     return kicadElectricalNetName( std::move( aName ) );
+}
+
+
+/** "N" and the lowest wire object id of the net. */
+static std::string generatedWireNetName( const ORCAD_RAW_PAGE& aPage, uint32_t aNetId )
+{
+    uint32_t objectId = std::numeric_limits<uint32_t>::max();
+
+    for( const ORCAD_WIRE& wire : aPage.wires )
+    {
+        if( wire.id == aNetId )
+            objectId = std::min( objectId, wire.dbId );
+    }
+
+    return "N" + std::to_string( objectId );
 }
 
 
@@ -781,7 +814,7 @@ static std::string scopedHierBusName( const std::string& aName, uint32_t aOccurr
 }
 
 
-/** A vector bus name "PREFIX[first..last]" (or ':' as separator); last may be below first */
+/** A vector bus name "PREFIX[first..last]" (or ':' or '-' as separator); last may be below first */
 struct BUS_RANGE
 {
     std::string prefix;
@@ -806,19 +839,12 @@ struct BUS_RANGE
 
 std::optional<BUS_RANGE> BUS_RANGE::Parse( const std::string& aName )
 {
-    size_t open = aName.find( '[' );
-    size_t dots = open == std::string::npos ? std::string::npos : aName.find( "..", open + 1 );
-    size_t separatorSize = 2;
+    const std::string name = kicadBusName( aName );
+    size_t            open = name.find( '[' );
+    size_t            dots = open == std::string::npos ? std::string::npos : name.find( "..", open + 1 );
+    size_t            close = dots == std::string::npos ? std::string::npos : name.find( ']', dots + 2 );
 
-    if( dots == std::string::npos && open != std::string::npos )
-    {
-        dots = aName.find( ':', open + 1 );
-        separatorSize = 1;
-    }
-
-    size_t close = dots == std::string::npos ? std::string::npos : aName.find( ']', dots + separatorSize );
-
-    if( open == std::string::npos || dots == std::string::npos || close != aName.size() - 1 )
+    if( open == std::string::npos || dots == std::string::npos || close != name.size() - 1 )
         return std::nullopt;
 
     auto parseIndex = []( std::string_view aText, int& aValue )
@@ -831,14 +857,13 @@ std::optional<BUS_RANGE> BUS_RANGE::Parse( const std::string& aName )
 
     BUS_RANGE range;
 
-    if( !parseIndex( std::string_view( aName ).substr( open + 1, dots - open - 1 ), range.first )
-        || !parseIndex( std::string_view( aName ).substr( dots + separatorSize, close - dots - separatorSize ),
-                        range.last ) )
+    if( !parseIndex( std::string_view( name ).substr( open + 1, dots - open - 1 ), range.first )
+        || !parseIndex( std::string_view( name ).substr( dots + 2, close - dots - 2 ), range.last ) )
     {
         return std::nullopt;
     }
 
-    range.prefix = aName.substr( 0, open );
+    range.prefix = name.substr( 0, open );
     return range;
 }
 
@@ -1048,6 +1073,83 @@ static std::set<uint32_t> pageNetIdsNamed( const ORCAD_RAW_PAGE& aPage, std::str
     }
 
     return netIds;
+}
+
+
+static std::string offpageConnectorName( const ORCAD_GRAPHIC_INST& aConnector )
+{
+    return kicadBusName( trimmed( aConnector.logicalName ) );
+}
+
+
+/** The bus range an off-page connector carries. A page counts bus members in 16 bits, so a wider range is junk. */
+static std::optional<BUS_RANGE> offpageBusRange( const std::string& aName )
+{
+    std::optional<BUS_RANGE> range = BUS_RANGE::Parse( aName );
+    return range && range->Count() <= std::numeric_limits<uint16_t>::max() ? range : std::nullopt;
+}
+
+
+void ORCAD_CONVERTER::prepareOffpageConnectors()
+{
+    for( const ORCAD_RAW_PAGE& page : m_design.pages )
+    {
+        for( const ORCAD_GRAPHIC_INST& connector : page.offpage )
+        {
+            std::string name = OrcadLower( offpageConnectorName( connector ) );
+
+            if( std::optional<BUS_RANGE> range = offpageBusRange( name ) )
+            {
+                for( int64_t i = 0; i < range->Count(); ++i )
+                    m_offpageNetConnectors[range->prefix + std::to_string( range->At( i ) )].insert( name );
+            }
+            else if( !name.empty() )
+            {
+                m_offpageNetConnectors[name].insert( name );
+            }
+        }
+    }
+}
+
+
+std::map<uint32_t, std::string> ORCAD_CONVERTER::offpageBusMembers( const ORCAD_RAW_PAGE& aPage ) const
+{
+    std::map<uint32_t, std::string> members;
+
+    for( const ORCAD_GRAPHIC_INST& connector : aPage.offpage )
+    {
+        std::optional<BUS_RANGE> range = offpageBusRange( offpageConnectorName( connector ) );
+
+        if( !range )
+            continue;
+
+        std::set<uint32_t> busIds = pageNetIdsNamed( aPage, trimmed( connector.logicalName ) );
+
+        for( const ORCAD_NET_GROUP& group : aPage.netGroups )
+        {
+            if( !busIds.count( group.id ) )
+                continue;
+
+            for( uint32_t netId : group.members )
+            {
+                for( const std::string& name : pageNetNames( aPage, netId ) )
+                {
+                    auto connectors = m_offpageNetConnectors.find( OrcadLower( name ) );
+
+                    if( connectors == m_offpageNetConnectors.end() || connectors->second.size() < 2 )
+                        continue;
+
+                    for( int64_t i = 0; i < range->Count(); ++i )
+                    {
+                        if( OrcadIEquals( range->prefix + std::to_string( range->At( i ) ), name ) )
+                            members.emplace( netId, name );
+                    }
+                }
+            }
+        }
+    }
+
+    return members;
 }
 
 
@@ -1702,6 +1804,7 @@ void ORCAD_CONVERTER::recordPowerAlias( std::map<std::string, POWER_ALIAS_EVIDEN
 
     POWER_ALIAS_EVIDENCE& evidence = aCandidates[OrcadLower( aSourceName )];
     ++evidence.placements;
+    evidence.nets.insert( aElectricalName );
 
     if( !isPowerNetName( aElectricalName ) || OrcadIEquals( aSourceName, aElectricalName ) )
         return;
@@ -1716,6 +1819,8 @@ void ORCAD_CONVERTER::acceptPowerAliases( const std::map<std::string, POWER_ALIA
 {
     for( const auto& [sourceName, evidence] : aCandidates )
     {
+        m_powerSymbolNets[sourceName] = evidence.nets;
+
         if( evidence.targets.size() != 1 )
             continue;
 
@@ -1724,6 +1829,23 @@ void ORCAD_CONVERTER::acceptPowerAliases( const std::map<std::string, POWER_ALIA
         if( target.second * 2 > evidence.placements )
             m_globalNetAliases[sourceName] = target.first;
     }
+}
+
+
+std::string ORCAD_CONVERTER::placedPowerNetName( const std::string& aName ) const
+{
+    auto nets = m_powerSymbolNets.find( OrcadLower( trimmed( aName ) ) );
+
+    if( nets == m_powerSymbolNets.end() || nets->second.empty() )
+        return aName;
+
+    std::set<std::string> names;
+
+    for( const std::string& net : nets->second )
+        names.insert( canonicalGlobalNetName( net ) );
+
+    // Power symbols are global: all of one name are one net, so any name they were placed under reaches it
+    return names.count( aName ) ? aName : *names.begin();
 }
 
 
@@ -1736,6 +1858,7 @@ SCH_SHEET* ORCAD_CONVERTER::Convert( SCH_SHEET* aRootSheet )
         m_preExistingItems.insert( item );
 
     prepareGlobalNetNames();
+    prepareOffpageConnectors();
     prepareSymbols();
     prepareOccurrenceNets();
 
@@ -4780,6 +4903,19 @@ std::string ORCAD_CONVERTER::resolvePowerNet( const ORCAD_RAW_PAGE& aPage, const
         return aName ? *aName : std::string();
     };
 
+    // The occurrence name of the only net on this page that has the name of the symbol
+    auto pageOccurrenceName = [&]() -> const std::string*
+    {
+        std::set<uint32_t> netIds = pageNetIdsNamed( aPage, logicalName );
+
+        if( netIds.size() != 1 )
+            return nullptr;
+
+        auto names = occurrenceNamesByPageNetId.find( *netIds.begin() );
+        return names != occurrenceNamesByPageNetId.end() && names->second.size() == 1 ? *names->second.begin()
+                                                                                      : nullptr;
+    };
+
     if( m_scope.occ )
     {
         std::set<const std::string*> generatedNamesAtPin;
@@ -4821,6 +4957,10 @@ std::string ORCAD_CONVERTER::resolvePowerNet( const ORCAD_RAW_PAGE& aPage, const
 
         if( net.empty() && !logicalName.empty() )
         {
+            // The tree may list the net of this page with a suffix and an unrelated one by the plain name
+            if( const std::string* name = pageOccurrenceName() )
+                return occurrenceElectricalName( name );
+
             std::set<const std::string*> matchingNames;
 
             for( const auto& [occurrenceId, occurrenceName] : m_scope.occ->netNames )
@@ -4910,17 +5050,10 @@ std::string ORCAD_CONVERTER::resolvePowerNet( const ORCAD_RAW_PAGE& aPage, const
 
     if( m_scope.occ && !authoritativeOccurrenceNet )
     {
-        std::set<uint32_t> matchingNetIds = pageNetIdsNamed( aPage, trimmed( aInst.logicalName ) );
-
-        if( matchingNetIds.size() == 1 )
+        if( const std::string* name = pageOccurrenceName() )
         {
-            auto names = occurrenceNamesByPageNetId.find( *matchingNetIds.begin() );
-
-            if( names != occurrenceNamesByPageNetId.end() && names->second.size() == 1 )
-            {
-                net = occurrenceElectricalName( *names->second.begin() );
-                authoritativeOccurrenceNet = true;
-            }
+            net = occurrenceElectricalName( name );
+            authoritativeOccurrenceNet = true;
         }
     }
 
@@ -5947,6 +6080,54 @@ void ORCAD_CONVERTER::placeWires( const ORCAD_RAW_PAGE& aPage, SCH_SCREEN* aScre
             explicitlyAliasedNets.insert( wire.id );
     }
 
+    // Off-page connectors of a child page stay inside their folder; the hierarchy code names those nets
+    std::map<uint32_t, std::string> offpageMembers;
+
+    if( !aHierarchical && !aNestedHierarchy && !m_scope.namedFlatNets && !m_scope.generatedFlatNets )
+        offpageMembers = offpageBusMembers( aPage );
+
+    // Scalar nets of each bus, by the names its own aliases give them
+    std::set<std::pair<uint32_t, std::string>> busMemberNames;
+
+    for( const ORCAD_WIRE& wire : aPage.wires )
+    {
+        if( !wire.isBus || wire.aliases.empty() )
+            continue;
+
+        auto group = std::find_if( aPage.netGroups.begin(), aPage.netGroups.end(),
+                                   [&]( const ORCAD_NET_GROUP& aGroup )
+                                   {
+                                       return aGroup.id == wire.id;
+                                   } );
+
+        if( group == aPage.netGroups.end() )
+            continue;
+
+        for( const ORCAD_ALIAS& alias : wire.aliases )
+        {
+            std::optional<BUS_RANGE> range = BUS_RANGE::Parse( trimmed( alias.name ) );
+
+            if( !range || range->Count() != static_cast<int64_t>( group->members.size() ) )
+                continue;
+
+            for( int64_t i = 0; i < range->Count(); ++i )
+            {
+                std::string member = range->prefix + std::to_string( range->At( i ) );
+
+                for( uint32_t netId : group->members )
+                {
+                    auto names = aPage.netAliases.find( netId );
+
+                    if( names != aPage.netAliases.end()
+                        && std::count( names->second.begin(), names->second.end(), member ) )
+                    {
+                        busMemberNames.emplace( netId, member );
+                    }
+                }
+            }
+        }
+    }
+
     // Generated nets can exist only in the occurrence table, with no serialized page-net name.
     std::map<uint32_t, std::string> generatedSourceNames = aPage.netmap;
 
@@ -6265,7 +6446,8 @@ void ORCAD_CONVERTER::placeWires( const ORCAD_RAW_PAGE& aPage, SCH_SCREEN* aScre
         }
     }
 
-    std::set<VECTOR2I> electricalContacts;
+    std::set<VECTOR2I>                                electricalContacts;
+    std::map<std::pair<int, int>, std::set<uint32_t>> pinWireObjects; ///< wire object ids by pin position
 
     for( const ORCAD_WIRE& wire : aPage.wires )
     {
@@ -6276,7 +6458,11 @@ void ORCAD_CONVERTER::placeWires( const ORCAD_RAW_PAGE& aPage, SCH_SCREEN* aScre
     for( const ORCAD_PLACED_INSTANCE& instance : aPage.instances )
     {
         for( size_t index = 0; index < instance.pins.size(); ++index )
-            electricalContacts.insert( placedPinElectricalPosition( instance, index ) );
+        {
+            VECTOR2I position = placedPinElectricalPosition( instance, index );
+            electricalContacts.insert( position );
+            pinWireObjects[{ position.x, position.y }].insert( instance.pins[index].wordA );
+        }
     }
 
     for( const auto* connectors : { &aPage.globals, &aPage.ports, &aPage.offpage } )
@@ -6334,10 +6520,50 @@ void ORCAD_CONVERTER::placeWires( const ORCAD_RAW_PAGE& aPage, SCH_SCREEN* aScre
 
                     // Only electrical contacts need isolation; a plain X has no KiCad junction.
                     size_t cutIndex = netNamesById.count( vertical.id ) ? verticalIndex : horizontalIndex;
+                    bool   foreignWire = false;
 
-                    if( netNamesById.count( aPage.wires[cutIndex].id ) )
+                    // The wire a pin is stored on stays whole; the one drawn across it is cut
+                    if( auto objects = pinWireObjects.find( { vertical.x1, y } ); objects != pinWireObjects.end() )
+                    {
+                        bool ownsVertical = objects->second.count( vertical.dbId );
+
+                        if( ownsVertical != static_cast<bool>( objects->second.count( horizontal.dbId ) ) )
+                        {
+                            cutIndex = ownsVertical ? horizontalIndex : verticalIndex;
+                            foreignWire = true;
+                        }
+                    }
+
+                    if( foreignWire || netNamesById.count( aPage.wires[cutIndex].id ) )
                         cutsByWire[cutIndex].emplace_back( vertical.x1, y );
                 }
+            }
+        }
+    }
+
+    // Capture joins a wire and a bus by name only. In KiCad their contact makes them one item group
+    for( const ORCAD_WIRE& bus : aPage.wires )
+    {
+        if( !bus.isBus )
+            continue;
+
+        for( size_t wireIndex = 0; wireIndex < aPage.wires.size(); ++wireIndex )
+        {
+            const ORCAD_WIRE& wire = aPage.wires[wireIndex];
+
+            if( wire.isBus )
+                continue;
+
+            for( const VECTOR2I& end : { VECTOR2I( wire.x1, wire.y1 ), VECTOR2I( wire.x2, wire.y2 ) } )
+            {
+                if( rawPointOnSegment( end.x, end.y, bus ) )
+                    cutsByWire[wireIndex].push_back( end );
+            }
+
+            for( const VECTOR2I& end : { VECTOR2I( bus.x1, bus.y1 ), VECTOR2I( bus.x2, bus.y2 ) } )
+            {
+                if( rawPointOnSegment( end.x, end.y, wire ) )
+                    cutsByWire[wireIndex].push_back( end );
             }
         }
     }
@@ -6532,6 +6758,10 @@ void ORCAD_CONVERTER::placeWires( const ORCAD_RAW_PAGE& aPage, SCH_SCREEN* aScre
             else if( globalInterfaceNamesByNetId[wire.id].size() == 1 )
                 names.insert( *globalInterfaceNamesByNetId[wire.id].begin() );
 
+            // Pieces of a cut wire without a name meet by the name Capture would generate
+            if( names.empty() && cutsByWire.count( wireIndex ) )
+                names.insert( generatedWireNetName( aPage, wire.id ) );
+
             if( hierBusNames )
             {
                 std::vector<std::string> sourceNames( names.begin(), names.end() );
@@ -6619,8 +6849,10 @@ void ORCAD_CONVERTER::placeWires( const ORCAD_RAW_PAGE& aPage, SCH_SCREEN* aScre
                                  && isPowerNetName( *netName->second )
                                  && canonicalGlobalNetName( alias.name ) != *netName->second );
 
+            // The occurrence name replaces an alias, except one by which the wire enters a bus of this page
             if( !mappedBusAlias && occurrenceNamesByNetId.count( wire.id ) && netName != netNamesById.end()
-                && canonicalGlobalNetName( alias.name ) != canonicalGlobalNetName( *netName->second ) )
+                && canonicalGlobalNetName( alias.name ) != canonicalGlobalNetName( *netName->second )
+                && !busMemberNames.count( { wire.id, electricalName } ) )
             {
                 electrical = false;
             }
@@ -6656,7 +6888,26 @@ void ORCAD_CONVERTER::placeWires( const ORCAD_RAW_PAGE& aPage, SCH_SCREEN* aScre
 
             if( electrical )
             {
-                SCH_LABEL* label = new SCH_LABEL( OrcadDbuToIu( anchor.x, anchor.y ), electricalText );
+                SCH_LABEL_BASE* label = nullptr;
+                auto            offpage = offpageMembers.find( wire.id );
+
+                if( offpage != offpageMembers.end() && OrcadIEquals( offpage->second, trimmed( alias.name ) ) )
+                {
+                    SCH_GLOBALLABEL* global =
+                            new SCH_GLOBALLABEL( OrcadDbuToIu( anchor.x, anchor.y ), electricalText );
+                    global->SetShape( LABEL_FLAG_SHAPE::L_BIDI );
+
+                    if( SCH_FIELD* refs = global->GetField( FIELD_T::INTERSHEET_REFS ) )
+                        refs->SetVisible( false );
+
+                    offpageMembers.erase( offpage );
+                    label = global;
+                }
+                else
+                {
+                    label = new SCH_LABEL( OrcadDbuToIu( anchor.x, anchor.y ), electricalText );
+                }
+
                 label->SetSpinStyle( ( quadrant == 1 || quadrant == 3 ) ? SPIN_STYLE::UP : SPIN_STYLE::RIGHT );
                 label->SetTextSize( textSize( fontId ) );
                 applyFont( label, fontId );
@@ -6707,6 +6958,13 @@ void ORCAD_CONVERTER::placeWires( const ORCAD_RAW_PAGE& aPage, SCH_SCREEN* aScre
 
     m_currentImplicitPowerPins.clear();
     std::map<std::pair<int, int>, std::string> generatedWirelessNets;
+    std::set<std::string>                      pageGlobalNames;
+
+    for( const ORCAD_GRAPHIC_INST& global : aPage.globals )
+        pageGlobalNames.insert( OrcadLower( powerNet( aPage, global ) ) );
+
+    for( const OFFPAGE_NET& offpage : offpageNets( aPage ) )
+        pageGlobalNames.insert( OrcadLower( offpage.net ) );
 
     for( const ORCAD_PLACED_INSTANCE& instance : aPage.instances )
     {
@@ -6812,6 +7070,21 @@ void ORCAD_CONVERTER::placeWires( const ORCAD_RAW_PAGE& aPage, SCH_SCREEN* aScre
                     name = sourceNet->second;
             }
 
+            // A source net with several names is reached by the name of a power symbol on it
+            if( name.empty() && ambiguousNetIds.count( pin.wordB ) )
+            {
+                if( auto power = resolvedPowerNamesByNetId.find( pin.wordB ); power != resolvedPowerNamesByNetId.end() )
+                {
+                    auto own = std::find_if( power->second.begin(), power->second.end(),
+                                             [&]( const std::string& aPower )
+                                             {
+                                                 return hasImplicitPowerPinName( instance, pinIndex, aPower );
+                                             } );
+
+                    name = own != power->second.end() ? *own : *power->second.begin();
+                }
+            }
+
             if( name.empty() && !generatedWirelessNets.count( { electricalPosition.x, electricalPosition.y } )
                 && definition && pin.pinIndex > 0 && static_cast<size_t>( pin.pinIndex ) <= definition->pins.size() )
             {
@@ -6823,6 +7096,18 @@ void ORCAD_CONVERTER::placeWires( const ORCAD_RAW_PAGE& aPage, SCH_SCREEN* aScre
 
             if( name.empty() )
                 continue;
+
+            // A hidden power pin on a net that Capture left unnamed still connects by its own name
+            if( isImplicitGeneratedName( name ) && !pinTouchesWire( pin ) )
+            {
+                if( std::string pinName = implicitPowerPinName( instance, pinIndex ); !pinName.empty() )
+                    name = std::move( pinName );
+            }
+
+            bool sourcePower = isPowerNetName( name );
+
+            if( sourcePower && !occurrenceNames.count( name ) )
+                name = placedPowerNetName( name );
 
             std::string scopedName = name;
 
@@ -6861,6 +7146,20 @@ void ORCAD_CONVERTER::placeWires( const ORCAD_RAW_PAGE& aPage, SCH_SCREEN* aScre
                 && hasImplicitPowerPinName( instance, pinIndex, scopedName ) )
             {
                 m_currentImplicitPowerPins.insert( &pin );
+                continue;
+            }
+
+            // Only a global label takes the pin to a power net that has no symbol or connector on this page
+            if( sourcePower && scopedName == name && !pageGlobalNames.count( OrcadLower( name ) ) )
+            {
+                SCH_GLOBALLABEL* global = new SCH_GLOBALLABEL(
+                        OrcadDbuToIu( electricalPosition.x, electricalPosition.y ), FromOrcadString( name ) );
+                global->SetShape( LABEL_FLAG_SHAPE::L_BIDI );
+
+                if( SCH_FIELD* refs = global->GetField( FIELD_T::INTERSHEET_REFS ) )
+                    refs->SetVisible( false );
+
+                appendPageItem( aScreen, global );
                 continue;
             }
 

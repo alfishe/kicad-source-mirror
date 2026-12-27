@@ -1038,7 +1038,7 @@ types:
       type_id is 0x44 for a scalar pin occurrence and 0x45 for a bus pin occurrence.  Interface
       signal occurrences (for example differential-pair names) carry an lzt name where the
       u2 pin index would be; OrcadReadOccurrenceTree() tells the two apart by lookahead.
-      Legacy records always hold the index.
+      A legacy record holds the name when db_id is negative.
     seq:
       - id: header
         type: occ_header
@@ -1768,6 +1768,7 @@ types:
         type: u2
       - id: color
         type: u1
+        doc: Version 0 and 1 records end here with one uninitialized byte.
       - id: disp_mode
         type: u2
       - id: terminator
@@ -1800,6 +1801,9 @@ types:
         type: lzt
 
   wire_v2:
+    doc: |
+      Version 0 stores a polyline instead: after color come u2 num_points and that many s4 x, y
+      pairs, with no unknown byte before num_aliases.
     seq:
       - id: prefix
         type: short_prefix_v2
@@ -2209,8 +2213,9 @@ types:
     doc: |
       A group's UpdateStorageGroupDataStream or UpdateStorageSubGroupDataStream.  Records are
       '~'-separated; each is a decimal occurrence id, 0xB0, '^'-separated property names,
-      0xC0, '^'-separated values.  The two lists must be the same length and no name may be
-      empty.
+      0xBF or 0xC0 (the byte differs between Capture releases), '^'-separated values.  The two
+      lists must be the same length and no name may be empty.  The row of values can repeat after
+      a '~' without a new header; a row of empty values holds no update.
     seq:
       - id: len_payload
         type: u4

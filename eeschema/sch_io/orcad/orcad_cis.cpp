@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <string_view>
 #include <boost/algorithm/string/split.hpp>
 
 #include <ki_exception.h>
@@ -114,9 +115,9 @@ std::map<uint32_t, ORCAD_CIS_PROPERTIES> OrcadCisParsePropertyUpdates( const std
     std::map<uint32_t, ORCAD_CIS_PROPERTIES> result;
     std::string                              text = payload( aData );
     constexpr char                           namesMark = static_cast<char>( 0xB0 );
-    constexpr char                           valuesMark = static_cast<char>( 0xC0 );
+    constexpr std::string_view               valuesMarks = "\xBF\xC0"; // the byte differs between Capture releases
 
-    // Values may contain '~', so only the final '~' or one before another "<id>°<names>À" header ends a record
+    // Values may contain '~', so only the final '~' or one before another "<id>°<names>" header ends a record
     auto closesRecord = [&]( size_t aTilde )
     {
         if( aTilde + 1 == text.size() )
@@ -130,7 +131,7 @@ std::map<uint32_t, ORCAD_CIS_PROPERTIES> OrcadCisParsePropertyUpdates( const std
         if( digits == aTilde + 1 || digits >= text.size() || text[digits] != namesMark )
             return false;
 
-        size_t values = text.find( valuesMark, digits );
+        size_t values = text.find_first_of( valuesMarks, digits );
         return values != std::string::npos && text.find( '~', digits ) > values;
     };
 
@@ -139,7 +140,10 @@ std::map<uint32_t, ORCAD_CIS_PROPERTIES> OrcadCisParsePropertyUpdates( const std
     while( start < text.size() )
     {
         size_t namesAt = text.find( namesMark, start );
-        size_t valuesAt = namesAt == std::string::npos ? std::string::npos : text.find( valuesMark, namesAt + 1 );
+        size_t valuesAt = std::string::npos;
+
+        if( namesAt != std::string::npos )
+            valuesAt = text.find_first_of( valuesMarks, namesAt + 1 );
 
         if( valuesAt == std::string::npos )
             THROW_IO_ERROR( wxS( "OrCAD CIS property update is malformed" ) );
@@ -152,8 +156,26 @@ std::map<uint32_t, ORCAD_CIS_PROPERTIES> OrcadCisParsePropertyUpdates( const std
         uint32_t occurrence =
                 decimal( text.substr( start, namesAt - start ), wxS( "OrCAD CIS occurrence ID is invalid" ) );
         std::vector<std::string> names = split( text.substr( namesAt + 1, valuesAt - namesAt - 1 ), '^' );
-        std::vector<std::string> values =
-                split( text.substr( valuesAt + 1, end == std::string::npos ? end : end - valuesAt - 1 ), '^' );
+        std::string rows = text.substr( valuesAt + 1, end == std::string::npos ? end : end - valuesAt - 1 );
+        std::vector<std::string> values = split( rows, '^' );
+
+        // A record may repeat its row of values; rows that disagree leave no single value to import
+        if( names.size() > 1 && values.size() > names.size()
+            && ( values.size() - 1 ) % ( names.size() - 1 ) == 0 )
+        {
+            size_t                   rowCount = ( values.size() - 1 ) / ( names.size() - 1 );
+            std::vector<std::string> repeats = split( rows, '~' );
+
+            if( repeats.size() == rowCount
+                && std::all_of( repeats.begin(), repeats.end(),
+                                [&]( const std::string& aRow )
+                                {
+                                    return aRow == repeats.front();
+                                } ) )
+            {
+                values = split( repeats.front(), '^' );
+            }
+        }
 
         start = end == std::string::npos ? text.size() : end + 1;
 
@@ -163,6 +185,17 @@ std::map<uint32_t, ORCAD_CIS_PROPERTIES> OrcadCisParsePropertyUpdates( const std
             if( start < text.size() )
                 THROW_IO_ERROR( wxS( "OrCAD CIS property names and values have different counts" ) );
 
+            continue;
+        }
+
+        // A row of only empty values holds no update; it would otherwise blank the part's value and footprint
+        if( values.size() > 1
+            && std::all_of( values.begin(), values.end(),
+                            []( const std::string& aValue )
+                            {
+                                return aValue.empty();
+                            } ) )
+        {
             continue;
         }
 

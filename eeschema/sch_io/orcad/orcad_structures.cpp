@@ -407,11 +407,11 @@ ORCAD_DISPLAY_PROP OrcadReadDisplayProp( ORCAD_STRUCT_READER& aReader, const ORC
     prop.fontIdx = rotFont & 0x3FFF;
     prop.rotation = ( rotFont >> 14 ) & 0x3;
 
-    // Version 1 bodies store no display mode; 0x100 shows the value
+    // Version 0 and 1 bodies store no display mode; 0x100 shows the value
     if( aReader.Dialect().shortDisplayProp )
     {
-        ds.ReadU8();
         prop.color = ds.ReadU8();
+        ds.ReadU8(); // uninitialized
         prop.dispMode = 0x100;
     }
     else
@@ -449,11 +449,34 @@ ORCAD_WIRE OrcadReadWire( ORCAD_STRUCT_READER& aReader, const ORCAD_PREFIXES& aP
     wire.dbId = ds.ReadU32();
     wire.id = ds.ReadU32();
     wire.color = static_cast<int>( ds.ReadU32() );
-    wire.x1 = ds.ReadI32();
-    wire.y1 = ds.ReadI32();
-    wire.x2 = ds.ReadI32();
-    wire.y2 = ds.ReadI32();
-    ds.Skip( 1 );
+
+    if( aReader.Dialect().polylineWires )
+    {
+        uint16_t pointCount = aReader.ReadCount();
+
+        if( pointCount < 2 )
+            THROW_IO_ERRORF( wxS( "OrCAD wire polyline: %u points" ), pointCount );
+
+        for( int i = 0; i < pointCount; i++ )
+        {
+            int x = ds.ReadI32();
+            int y = ds.ReadI32();
+            wire.points.push_back( { x, y } );
+        }
+
+        wire.x1 = wire.points.front().x;
+        wire.y1 = wire.points.front().y;
+        wire.x2 = wire.points.back().x;
+        wire.y2 = wire.points.back().y;
+    }
+    else
+    {
+        wire.x1 = ds.ReadI32();
+        wire.y1 = ds.ReadI32();
+        wire.x2 = ds.ReadI32();
+        wire.y2 = ds.ReadI32();
+        ds.Skip( 1 );
+    }
 
     uint16_t aliasCount = ds.ReadU16();
 
