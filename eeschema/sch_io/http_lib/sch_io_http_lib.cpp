@@ -330,6 +330,23 @@ void SCH_IO_HTTP_LIB::cacheLib( const wxString& aLibraryPath )
         categoryData[category.id] = std::move( cached );
     }
 
+    // The parts take their symbols from other libraries, which may not have been read yet
+    std::set<wxString> referenced;
+
+    for( const HTTP_LIB_CATEGORY& category : categoryData | std::views::values )
+    {
+        for( const HTTP_LIB_PART& part : category.cachedParts )
+        {
+            LIB_ID symbolId;
+            symbolId.Parse( part.symbolIdStr );
+
+            if( symbolId.IsValid() )
+                referenced.insert( symbolId.GetLibNickname().wx_str() );
+        }
+    }
+
+    m_adapter->LoadReferencedLibraries( referenced );
+
     size_t signature = computeSignature( categoryData );
 
     {

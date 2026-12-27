@@ -259,6 +259,39 @@ void SCH_IO_DATABASE::GetDefaultSymbolFields( std::vector<wxString>& aNames )
 }
 
 
+std::vector<LIB_ID> SCH_IO_DATABASE::symbolIdsOf( const DATABASE_LIB_TABLE& aTable,
+                                                  const DATABASE_CONNECTION::ROW& aRow,
+                                                  std::vector<wxString>* aInvalid )
+{
+    std::vector<LIB_ID> ids;
+    auto                it = aRow.find( aTable.symbols_col );
+
+    if( it == aRow.end() )
+        return ids;
+
+    const std::string* symbols = std::any_cast<std::string>( &it->second );
+
+    if( !symbols )
+        return ids;
+
+    wxStringTokenizer tokenizer( wxString::FromUTF8( *symbols ), ";\t\r\n", wxTOKEN_STRTOK );
+
+    while( tokenizer.HasMoreTokens() )
+    {
+        wxString token = tokenizer.GetNextToken();
+        LIB_ID   id;
+        id.Parse( std::string( token.ToUTF8() ) );
+
+        if( id.IsValid() )
+            ids.push_back( id );
+        else if( aInvalid )
+            aInvalid->push_back( token );
+    }
+
+    return ids;
+}
+
+
 size_t SCH_IO_DATABASE::computeSignature( const TABLE_RESULT_LIST& aTableResults ) const
 {
     size_t signature = 0;
@@ -279,22 +312,13 @@ size_t SCH_IO_DATABASE::computeSignature( const TABLE_RESULT_LIST& aTableResults
 
             hash_combine( signature, rowSignature );
 
-            if( auto it = result.find( table->symbols_col ); it != result.end() )
+            for( const LIB_ID& symbolId : symbolIdsOf( *table, result ) )
             {
-                if( const std::string* str = std::any_cast<std::string>( &it->second ) )
-                {
-                    LIB_ID symbolId;
-                    symbolId.Parse( *str );
+                const UTF8& nickname = symbolId.GetLibNickname();
+                hash_combine( signature, std::string_view( nickname.c_str() ) );
 
-                    if( symbolId.IsValid() )
-                    {
-                        const UTF8& nickname = symbolId.GetLibNickname();
-                        hash_combine( signature, std::string_view( nickname.c_str() ) );
-
-                        if( std::optional<int> libHash = m_adapter->GetLibraryModifyHash( nickname ) )
-                            hash_combine( signature, *libHash );
-                    }
-                }
+                if( std::optional<int> libHash = m_adapter->GetLibraryModifyHash( nickname ) )
+                    hash_combine( signature, *libHash );
             }
         }
     }
@@ -547,6 +571,23 @@ void SCH_IO_DATABASE::cacheLib( const std::shared_ptr<DATABASE_CONNECTION>& aCon
             tableResults.emplace_back( &table, std::move( results ) );
         }
     }
+
+    if( m_loadCancelled.load() )
+        THROW_IO_ERROR( _( "Database library load cancelled" ) );
+
+    // The rows take their symbols from other libraries, which may not have been read yet
+    std::set<wxString> referenced;
+
+    for( const auto& [table, rows] : tableResults )
+    {
+        for( const DATABASE_CONNECTION::ROW& row : rows )
+        {
+            for( const LIB_ID& symbolId : symbolIdsOf( *table, row ) )
+                referenced.insert( symbolId.GetLibNickname().wx_str() );
+        }
+    }
+
+    m_adapter->LoadReferencedLibraries( referenced );
 
     if( m_loadCancelled.load() )
         THROW_IO_ERROR( _( "Database library load cancelled" ) );
@@ -1200,28 +1241,14 @@ std::unique_ptr<LIB_SYMBOL>  SCH_IO_DATABASE::loadSymbolFromRow( const wxString&
 
     if( aRow.contains( aTable.symbols_col ) )
     {
-        std::string symbols = std::any_cast<std::string>( aRow.at( aTable.symbols_col ) );
-        wxString    symbolsStr = wxString( symbols.c_str(), wxConvUTF8 );
-        wxStringTokenizer tokenizer( symbolsStr, ";\t\r\n", wxTOKEN_STRTOK );
+        std::vector<wxString> invalid;
+        std::vector<LIB_ID>   symbolIds = symbolIdsOf( aTable, aRow, &invalid );
 
-        std::vector<LIB_ID> symbolIds;
-
-        while( tokenizer.HasMoreTokens() )
+        for( const wxString& token : invalid )
         {
-            wxString token = tokenizer.GetNextToken();
-            LIB_ID   id;
-            id.Parse( std::string( token.ToUTF8() ) );
-
-            if( id.IsValid() )
-            {
-                symbolIds.push_back( id );
-            }
-            else
-            {
-                reportIssue( PREVIEW_ISSUE::FIELD::SYMBOLS,
-                             wxString::Format( _( "'%s' is not a symbol; expected Library:Symbol." ), token ),
-                             RPT_SEVERITY_WARNING );
-            }
+            reportIssue( PREVIEW_ISSUE::FIELD::SYMBOLS,
+                         wxString::Format( _( "'%s' is not a symbol; expected Library:Symbol." ), token ),
+                         RPT_SEVERITY_WARNING );
         }
 
         // A row's Symbols column may resolve back into the same database library (issue #24249,

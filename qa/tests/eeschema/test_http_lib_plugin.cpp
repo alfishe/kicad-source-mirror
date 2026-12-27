@@ -31,6 +31,7 @@
 #include <qa_utils/wx_utils/unit_test_utils.h>
 
 #include "http_lib_fake_server.h"
+#include "referenced_libraries_fixture.h"
 
 
 BOOST_AUTO_TEST_SUITE( HttpLibPlugin )
@@ -312,6 +313,25 @@ BOOST_AUTO_TEST_CASE( DescriptionFieldNotClobberedByEmptySummary )
 
     BOOST_REQUIRE( r10k );
     BOOST_CHECK_EQUAL( r10k->GetDescription(), wxString( wxS( "Field description" ) ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( PartTakesSymbolFromLibraryNotLoadedYet )
+{
+    REFERENCED_LIBRARIES_FIXTURE libs;
+    libs.AddSymbols( "Device", { "R" } );
+    libs.WriteTable();
+
+    HTTP_PLUGIN_HARNESS harness;
+    harness.manager.LoadProjectTables( libs.Path(), { LIBRARY_TABLE_TYPE::SYMBOL } );
+    harness.server.SetResponse( RootUrl + "parts/res-10k.json",
+                                { 200, R"({ "id": "res-10k", "name": "R_10K", "symbolIdStr": "Device:R",
+  "fields": { "value": { "value": "10k" } } })" } );
+
+    std::unique_ptr<LIB_SYMBOL> symbol( harness.plugin.LoadSymbol( httpLibSettingsPath(), wxS( "R_10K" ) ) );
+
+    BOOST_REQUIRE( symbol );
+    BOOST_CHECK_EQUAL( symbol->GetGraphicalPins().size(), 2u );
 }
 
 

@@ -2560,6 +2560,104 @@ std::shared_future<void> LIBRARY_MANAGER_ADAPTER::LoadInBackground( const std::v
 }
 
 
+bool LIBRARY_MANAGER_ADAPTER::claimWaitsFor( std::thread::id aThread, std::thread::id aTarget ) const
+{
+    // Ends, since a wait that would close a circle is never entered
+    while( aThread != aTarget )
+    {
+        auto wait = m_claimWaits.find( aThread );
+
+        if( wait == m_claimWaits.end() )
+            return false;
+
+        auto claim = m_claims.find( wait->second );
+
+        // Released already, and its waiter is about to wake
+        if( claim == m_claims.end() )
+            return false;
+
+        aThread = claim->second;
+    }
+
+    return true;
+}
+
+
+LIBRARY_MANAGER_ADAPTER::LOAD_CLAIM::LOAD_CLAIM( LIBRARY_MANAGER_ADAPTER& aAdapter, const LOADING_KEY& aKey ) :
+        m_adapter( aAdapter ),
+        m_key( aKey )
+{
+    const std::thread::id self = std::this_thread::get_id();
+    std::unique_lock      lock( m_adapter.m_claimMutex );
+
+    while( true )
+    {
+        auto claim = m_adapter.m_claims.find( m_key );
+
+        if( claim == m_adapter.m_claims.end() )
+            break;
+
+        if( m_adapter.claimWaitsFor( claim->second, self ) )
+            return;
+
+        m_waited = true;
+        m_adapter.m_claimWaits[self] = m_key;
+        m_adapter.m_claimCV.wait( lock );
+        m_adapter.m_claimWaits.erase( self );
+    }
+
+    m_adapter.m_claims[m_key] = self;
+    m_owned = true;
+}
+
+
+LIBRARY_MANAGER_ADAPTER::LOAD_CLAIM::~LOAD_CLAIM()
+{
+    if( !m_owned )
+        return;
+
+    {
+        std::lock_guard lock( m_adapter.m_claimMutex );
+        m_adapter.m_claims.erase( m_key );
+    }
+
+    m_adapter.m_claimCV.notify_all();
+}
+
+
+void LIBRARY_MANAGER_ADAPTER::LoadReferencedLibraries( const std::set<wxString>& aNicknames )
+{
+    for( const wxString& nickname : aNicknames )
+    {
+        if( m_cancelling.load() )
+            return;
+
+        std::optional<LIBRARY_TABLE_ROW*> row = GetRow( nickname );
+
+        if( !row || ( *row )->Disabled() )
+            continue;
+
+        const LIBRARY_TABLE_SCOPE scope = ( *row )->Scope();
+
+        {
+            const std::map<wxString, LIB_DATA>& libs = scope == LIBRARY_TABLE_SCOPE::GLOBAL ? globalLibs()
+                                                                                             : m_libraries;
+            std::shared_lock lock( scopeMutex( scope ) );
+
+            if( auto it = libs.find( nickname ); it != libs.end() )
+            {
+                const LOAD_STATUS status = it->second.status.load_status;
+
+                if( status == LOAD_STATUS::LOADED || status == LOAD_STATUS::LOAD_ERROR )
+                    continue;
+            }
+        }
+
+        loadQueued( { nickname, scope, getUri( *row ) } );
+    }
+}
+
+
 void LIBRARY_MANAGER_ADAPTER::AsyncLoad()
 {
     // Waits out a global reload on another thread, which frees the rows this would queue
@@ -2739,7 +2837,12 @@ bool LIBRARY_MANAGER_ADAPTER::loadQueuedRow( const LOAD_WORK& aWork )
 
     if( result.has_value() )
     {
-        LIB_DATA* lib = *result;
+        LIB_DATA*  lib = *result;
+        LOAD_CLAIM claim( *this, { aWork.nickname, aWork.scope } );
+
+        // This library's load is what the chain of loads on this thread started from
+        if( !claim.Owned() )
+            return true;
 
         // Listed while enumerating so a cancel can reach the plugin; the cancel flag is read
         // after listing, so either the abort sees the entry or the worker sees the flag
@@ -2774,6 +2877,10 @@ bool LIBRARY_MANAGER_ADAPTER::loadQueuedRow( const LOAD_WORK& aWork )
 
                 // A caller that needed the library at once loaded it already, and reading it again would hide it
                 if( lib->status.load_status == LOAD_STATUS::LOADED )
+                    return true;
+
+                // The thread waited for has just found the library cannot be read
+                if( claim.Waited() && lib->status.load_status == LOAD_STATUS::LOAD_ERROR )
                     return true;
 
                 lib->status.load_status = LOAD_STATUS::LOADING;

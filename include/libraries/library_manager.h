@@ -21,12 +21,14 @@
 #ifndef LIBRARY_MANAGER_H
 #define LIBRARY_MANAGER_H
 
+#include <condition_variable>
 #include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -195,6 +197,13 @@ public:
     /// AsyncLoad's queue.  The future is ready once they are; the loads belong to the adapter
     /// (BlockUntilLoaded and AbortAsyncLoad wait for them), so a caller may stop waiting early.
     std::shared_future<void> LoadInBackground( const std::vector<wxString>& aNicknames );
+
+    /**
+     * Loads on the calling thread the named libraries that are enabled and were not loaded yet, for a library built
+     * from their contents. One that another thread is loading is waited for; one whose load waits, directly or
+     * through others, for a load on this thread is left out. Libraries that failed to load are not tried again.
+     */
+    void LoadReferencedLibraries( const std::set<wxString>& aNicknames );
 
     virtual std::optional<LIB_STATUS> LoadOne( LIB_DATA* aLib ) = 0;
 
@@ -378,6 +387,32 @@ protected:
 
     using LOADING_KEY = std::pair<wxString, LIBRARY_TABLE_SCOPE>;
 
+    /**
+     * The right to load one library, held by one thread at a time. A thread asking for a library another one is
+     * loading waits, except when that wait would close a circle of libraries referring to each other.
+     */
+    class KICOMMON_API LOAD_CLAIM
+    {
+    public:
+        LOAD_CLAIM( LIBRARY_MANAGER_ADAPTER& aAdapter, const LOADING_KEY& aKey );
+        ~LOAD_CLAIM();
+
+        LOAD_CLAIM( const LOAD_CLAIM& ) = delete;
+        LOAD_CLAIM& operator=( const LOAD_CLAIM& ) = delete;
+
+        /// False when the load in progress waits for this thread, or is this thread's own
+        bool Owned() const { return m_owned; }
+
+        /// True when another thread was loading the library first
+        bool Waited() const { return m_waited; }
+
+    private:
+        LIBRARY_MANAGER_ADAPTER& m_adapter;
+        LOADING_KEY              m_key;
+        bool                     m_owned = false;
+        bool                     m_waited = false;
+    };
+
     /// The libraries an async worker is enumerating right now
     std::vector<LOADING_KEY> loadingSnapshot();
 
@@ -404,6 +439,12 @@ protected:
     std::mutex            m_loadingMutex;
     std::set<LOADING_KEY> m_loading;
 
+    /// Which thread loads each library, and which library each waiting thread waits for
+    std::mutex                              m_claimMutex;
+    std::condition_variable                 m_claimCV;
+    std::map<LOADING_KEY, std::thread::id>  m_claims;
+    std::map<std::thread::id, LOADING_KEY>  m_claimWaits;
+
     std::atomic_bool m_abort;
 
     /// Set with m_abort by an abort that cancels, so only such an abort turns a failed load into INVALID
@@ -425,6 +466,10 @@ protected:
     std::mutex          m_loadMutex;
 
 private:
+    /// True when aThread is aTarget or waits, through any number of loads, for one aTarget is running.
+    /// The caller holds m_claimMutex.
+    bool claimWaitsFor( std::thread::id aThread, std::thread::id aTarget ) const;
+
     /// True when aTables is empty, meaning every table, or names this adapter's type
     bool handles( std::initializer_list<LIBRARY_TABLE_TYPE> aTables ) const;
 

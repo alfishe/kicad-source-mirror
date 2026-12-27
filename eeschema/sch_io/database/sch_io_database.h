@@ -175,6 +175,10 @@ private:
 
     void cacheLib( const std::shared_ptr<DATABASE_CONNECTION>& aConn );
 
+    /// The valid entries of a row's symbols column; the others are appended to aInvalid when it is given
+    static std::vector<LIB_ID> symbolIdsOf( const DATABASE_LIB_TABLE& aTable, const DATABASE_CONNECTION::ROW& aRow,
+                                            std::vector<wxString>* aInvalid = nullptr );
+
     size_t computeSignature( const TABLE_RESULT_LIST& aTableResults ) const;
 
     bool  materializeCache( const TABLE_RESULT_LIST& aTableResults,

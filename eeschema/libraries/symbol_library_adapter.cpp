@@ -88,6 +88,8 @@ void SYMBOL_LIBRARY_ADAPTER::enumerateLibrary( LIB_DATA* aLib, const wxString& a
 
 std::optional<LIB_STATUS> SYMBOL_LIBRARY_ADAPTER::LoadOne( LIB_DATA* aLib )
 {
+    LOAD_CLAIM claim( *this, { aLib->row->Nickname(), aLib->row->Scope() } );
+
     setStatus( aLib, { LOAD_STATUS::LOADING } );
 
     std::lock_guard pluginGuard( pluginMutex( aLib->row->Nickname() ) );
