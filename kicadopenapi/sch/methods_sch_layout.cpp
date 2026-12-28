@@ -45,6 +45,7 @@ struct BOXED
     bool        field = false;   ///< a part's field text (labels sit on wires by design)
     std::string owner;   ///< reference of the part it belongs to ("" for labels / texts)
     nlohmann::json what;
+    int         label = 0;       ///< a label's text height, 0 for everything else
 };
 
 
@@ -99,7 +100,8 @@ static KOPENAPI_RESULT h_sch_layout_check( KOPENAPI_CONTEXT& aCtx, const nlohman
             const std::string text = str( UnescapeString( static_cast<SCH_TEXT*>( item )->GetText() ) );
             items.push_back( { item->GetBoundingBox(), "text", false, std::string(),
                                { { "label", labelKind( item->Type() ) ? labelKind( item->Type() ) : "text" },
-                                 { "text", text }, { "uuid", str( item->m_Uuid.AsString() ) } } } );
+                                 { "text", text }, { "uuid", str( item->m_Uuid.AsString() ) } },
+                               labelKind( item->Type() ) ? static_cast<SCH_TEXT*>( item )->GetTextHeight() : 0 } );
         }
     }
 
@@ -135,6 +137,13 @@ static KOPENAPI_RESULT h_sch_layout_check( KOPENAPI_CONTEXT& aCtx, const nlohman
 
             if( area < minArea )
                 continue;
+
+            // the frames of labels on neighbouring pins touch, their texts are apart
+            if( a.label && b.label
+                && std::min( overlap.GetWidth(), overlap.GetHeight() ) < std::min( a.label, b.label ) / 3.0 )
+            {
+                continue;
+            }
 
             const std::string kind = a.kind == "body" && b.kind == "body" ? "body_on_body"
                                      : a.kind == "text" && b.kind == "text" ? "text_on_text"

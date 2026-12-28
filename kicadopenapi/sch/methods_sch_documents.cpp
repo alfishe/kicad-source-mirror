@@ -185,6 +185,7 @@ static nlohmann::json documentStatus( KOPENAPI_CONTEXT& aCtx )
     return { { "domain", "sch" },
              { "path", context->GetCurrentFileName().ToStdString() },
              { "project", context->Prj().GetProjectFullName().ToStdString() },
+             { "project_read_only", context->Prj().IsReadOnly() },
              { "unsaved", isModified( *context ) },
              { "mode", aCtx.headless ? "headless" : "gui" } };
 }

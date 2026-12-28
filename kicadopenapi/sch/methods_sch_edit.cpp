@@ -1852,6 +1852,18 @@ static KOPENAPI_RESULT h_sch_new( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
 
     file.Close();
 
+    // The editor opens a schematic without a project file read-only as a project, and never writes one
+    wxFileName project( fn );
+    project.SetExt( FILEEXT::ProjectFileExtension );
+
+    if( !project.FileExists() )
+    {
+        wxFFile projectFile( project.GetFullPath(), wxS( "w" ) );
+
+        if( !projectFile.IsOpened() || !projectFile.Write( wxS( "{\n}\n" ) ) )
+            return KOPENAPI_RESULT::Error( 500, "cannot write " + str( project.GetFullPath() ) );
+    }
+
     std::optional<KOPENAPI_METHOD> open = KOPENAPI_REGISTRY::Get().Find( "sch_open" );
 
     if( !open )

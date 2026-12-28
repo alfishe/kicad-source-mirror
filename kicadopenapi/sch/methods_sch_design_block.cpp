@@ -578,6 +578,21 @@ KOPENAPI_RESULT placeSchematicFile( KOPENAPI_CONTEXT& aCtx, SCH_CONTEXT& aContex
             glow.push_back( item->m_Uuid );
     }
 
+    // the loader put the items on the sheet, so the commit does not add them to the editor's view
+    auto* frame = !aCtx.headless && aCtx.kiway ? static_cast<SCH_EDIT_FRAME*>( aCtx.kiway->Player( FRAME_SCH, false ) )
+                                               : nullptr;
+
+    if( frame && frame->GetScreen() == screen )
+    {
+        KIGFX::VIEW* view = frame->GetCanvas()->GetView();
+
+        for( SCH_ITEM* item : added )
+        {
+            if( !view->HasItem( item ) )
+                view->Add( item );
+        }
+    }
+
     KopenapiSchPushEdit( commit, schematic, aUndo, aCtx.kiway, glow );
 
     nlohmann::json refs = nlohmann::json::array();
