@@ -26,6 +26,7 @@
 #include <wx/utils.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -225,6 +226,24 @@ static EDA_BASE_FRAME* projectManagerFrame( KOPENAPI_CONTEXT& aCtx )
 }
 
 
+/// @brief The build's own program for one that runs from a snapshot of it (platform::RunSnapshot:
+/// <dir>/run-snapshots/<stamp>/<rest> is a copy of <dir>/<rest>); aExe itself when it is no snapshot
+static std::filesystem::path originalProgram( const std::filesystem::path& aExe )
+{
+    for( std::filesystem::path stamp = aExe.parent_path(); stamp.has_relative_path(); stamp = stamp.parent_path() )
+    {
+        if( stamp.parent_path().filename() != "run-snapshots" )
+            continue;
+
+        const std::filesystem::path original = stamp.parent_path().parent_path() / aExe.lexically_relative( stamp );
+        std::error_code             ec;
+        return std::filesystem::exists( original, ec ) ? original : aExe;
+    }
+
+    return aExe;
+}
+
+
 static KOPENAPI_RESULT h_app_restart( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
 {
     EDA_BASE_FRAME* manager = projectManagerFrame( aCtx );
@@ -304,8 +323,8 @@ static KOPENAPI_RESULT h_app_restart( KOPENAPI_CONTEXT& aCtx, const nlohmann::js
     if( managerMode != "show" && managerMode != "hide" )
         return KOPENAPI_RESULT::Error( 400, "manager: show, hide or keep" );
 
-    const std::string exe = wxStandardPaths::Get().GetExecutablePath().ToStdString( wxConvUTF8 );
-    const int         port = KICAD_OPENAPI_SERVICE::CurrentPort();
+    const wxString exe = wxStandardPaths::Get().GetExecutablePath();
+    const int      port = KICAD_OPENAPI_SERVICE::CurrentPort();
 
     // same checks as app_quit (unsaved documents, library editors) before anything starts
     KOPENAPI_RESULT quit = h_app_quit( aCtx, aArgs );
@@ -314,7 +333,16 @@ static KOPENAPI_RESULT h_app_restart( KOPENAPI_CONTEXT& aCtx, const nlohmann::js
         return quit;
 
     // the successor waits for this process to exit, then takes the same port
-    std::vector<std::string> argv = { exe };
+    std::vector<std::string> argv = { exe.ToStdString( wxConvUTF8 ) };
+
+    // a process running from a snapshot goes on in one of the build as it is now
+    const std::filesystem::path running( exe.ToStdWstring() );
+
+    if( const std::filesystem::path original = originalProgram( running ); original != running )
+    {
+        std::string note;
+        argv.front() = kopenapi::platform::RunSnapshot( original, note ).string();
+    }
 
     if( manager )
     {
