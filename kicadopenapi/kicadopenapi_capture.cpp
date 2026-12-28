@@ -61,10 +61,13 @@ int pasteCanvases( wxWindow* aRoot, wxWindow* aWindow, wxImage& aImage, double a
 
             if( w > 0 && h > 0 )
             {
+                // before scaling, which drops the colour of what is see-through
+                if( canvas.HasAlpha() )
+                    canvas.ClearAlpha();
+
                 if( canvas.GetWidth() != w || canvas.GetHeight() != h )
                     canvas.Rescale( w, h, wxIMAGE_QUALITY_HIGH );
 
-                canvas.ClearAlpha();
                 aImage.Paste( canvas, std::lround( origin.x * aScale ), std::lround( origin.y * aScale ) );
                 pasted++;
             }

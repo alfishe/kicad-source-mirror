@@ -102,6 +102,10 @@ static KOPENAPI_RESULT h_pcb_view_capture( KOPENAPI_CONTEXT& aCtx, const nlohman
     if( !image.IsOk() )
         return KOPENAPI_RESULT::Error( 500, "the canvas could not be read (not OpenGL, or not drawn yet)" );
 
+    // opaque as on screen: scaling drops the colour of what is see-through
+    if( image.HasAlpha() )
+        image.ClearAlpha();
+
     nlohmann::json result = KopenapiImageResult( image, std::clamp( aArgs.value( "max_width", 1600 ), 200, 8000 ) );
     result["editor"] = editor;
     return KOPENAPI_RESULT::Ok( result );
@@ -410,6 +414,35 @@ void KopenapiPcbBrighten( PCB_BASE_FRAME* aFrame, EDA_ITEM* aItem, bool aOn )
     if( aItem->Type() == PCB_FOOTPRINT_T )
         static_cast<FOOTPRINT*>( aItem )->RunOnChildren( [&]( BOARD_ITEM* aChild ) { one( aChild ); },
                                                          RECURSE_MODE::RECURSE );
+}
+
+
+bool KopenapiPcbOnShownLayer( PCB_BASE_FRAME* aFrame, EDA_ITEM* aItem )
+{
+    BOARD_ITEM* item = dynamic_cast<BOARD_ITEM*>( aItem );
+
+    if( !item || !aFrame->GetBoard() )
+        return true;
+
+    LSET shown = aFrame->GetBoard()->GetVisibleLayers();
+
+    if( aFrame->GetDisplayOptions().m_ContrastModeDisplay == HIGH_CONTRAST_MODE::HIDDEN )
+        shown &= LSET( { aFrame->GetActiveLayer() } );
+
+    bool children = false;
+    bool any = false;
+
+    item->RunOnChildren(
+            [&]( BOARD_ITEM* aChild )
+            {
+                children = true;
+                any = any || ( aChild->GetLayerSet() & shown ).any();
+            },
+            RECURSE_MODE::RECURSE );
+
+    const LSET own = item->GetLayerSet();
+
+    return any || ( !children && ( own.none() || ( own & shown ).any() ) );
 }
 
 

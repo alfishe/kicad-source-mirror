@@ -5,6 +5,7 @@
 /// courtyard (bodies cover silk), off exposed copper (pads, vias), clear of other silk and inside
 /// the board, as close to their own part as possible, upright (0 or 90 degrees).
 #include "kopenapi_pcb.h"
+#include "kopenapi_pcb_glow.h"
 
 #include <api/pcb_context.h>
 #include <board.h>
@@ -12,7 +13,6 @@
 #include <board_design_settings.h>
 #include <footprint.h>
 #include <frame_type.h>
-#include <kicadopenapi_glow_view.h>
 #include <kicadopenapi_util.h>
 #include <kiway.h>
 #include <pad.h>
@@ -44,28 +44,6 @@ std::string str( const wxString& aText )
 {
     return aText.ToStdString( wxConvUTF8 );
 }
-
-
-struct SILK_GLOW_TRAITS
-{
-    using FRAME = PCB_EDIT_FRAME;
-
-    static FRAME* Frame( KIWAY* aKiway )
-    {
-        return aKiway ? dynamic_cast<PCB_EDIT_FRAME*>( aKiway->Player( FRAME_PCB_EDITOR, false ) ) : nullptr;
-    }
-
-    static EDA_ITEM* Resolve( FRAME* aFrame, const KIID& aId )
-    {
-        return aFrame->GetBoard() ? aFrame->GetBoard()->ResolveItem( aId, true ) : nullptr;
-    }
-
-    static void Brighten( FRAME* aFrame, EDA_ITEM* aItem, bool aOn ) { KopenapiPcbBrighten( aFrame, aItem, aOn ); }
-
-    static BOX2I Box( EDA_ITEM* aItem ) { return aItem->GetBoundingBox(); }
-    static int   Mm() { return pcbIUScale.mmToIU( 1.0 ); }
-    static void  ItemColour( FRAME*, bool, std::optional<KIGFX::COLOR4D>& ) {}
-};
 
 
 /// @brief Obstacles for silk on one side of the board
@@ -412,10 +390,10 @@ static KOPENAPI_RESULT h_pcb_silk_tidy( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
         if( !aCtx.headless )
         {
-            if( auto* frame = SILK_GLOW_TRAITS::Frame( aCtx.kiway ) )
+            if( auto* frame = PCB_GLOW_TRAITS::Frame( aCtx.kiway ) )
                 frame->GetCanvas()->Refresh();
 
-            KopenapiGlow<SILK_GLOW_TRAITS>( aCtx.kiway, glowIds, glowIds.size() > 1 ? 120 : 0 );
+            KopenapiGlow<PCB_GLOW_TRAITS>( aCtx.kiway, glowIds, glowIds.size() > 1 ? 120 : 0 );
         }
     }
 

@@ -86,6 +86,7 @@ struct ANNOTATION
     std::string       kind;
     std::string       text;
     std::string       group;
+    std::string       page;                ///< the page it belongs to (host's), empty: every page
     std::string       onOrphan = "keep";   ///< keep (greyed at the last place), hide, remove
     ANCHOR            target;
     ANCHOR            to;
@@ -186,6 +187,12 @@ public:
     POINTER&                 Pointer() { return m_pointer; }
     const KOPENAPI_ANNOTATION_HOST& Host() const { return m_host; }
 
+    /// @brief The canvas shows the annotation's page
+    bool OnPage( const ANNOTATION& aNote ) const
+    {
+        return aNote.page.empty() || !m_host.page || m_host.page() == aNote.page;
+    }
+
     /// @brief Resolve every anchor, drop expired / orphan-removed annotations, draw, schedule
     void Redraw();
 
@@ -210,7 +217,12 @@ private:
     void ensureOverlay( KIGFX::VIEW* aView )
     {
         if( m_overlay && m_overlayCanvas && m_overlayCanvas.get() == m_frame->GetCanvas() && m_overlayView == aView )
+        {
+            if( !aView->HasItem( m_overlay.get() ) )
+                aView->Add( m_overlay.get() );   // showing another page empties the view
+
             return;
+        }
 
         dropOverlay();
         m_overlay = aView->MakeOverlay();
@@ -599,6 +611,9 @@ void LAYER::Redraw()
         ANNOTATION& note = *notePtr;
         double      alpha = 1.0;
 
+        if( !OnPage( note ) )
+            continue;
+
         if( note.ttl > 0 )
         {
             alpha = std::min( 1.0, ( note.ttl - seconds( now - note.created ) ) / 0.4 );
@@ -860,6 +875,13 @@ nlohmann::json describe( const KOPENAPI_ANNOTATION_HOST& aHost, const ANNOTATION
              { "target_box_mm", box( aNote.lastTarget ) },
              { "to_box_mm", box( aNote.lastTo ) } };
 }
+
+
+/// @brief The page a new annotation belongs to; a key hint is about the whole window
+std::string pageOf( const KOPENAPI_ANNOTATION_HOST& aHost, const ANNOTATION& aNote )
+{
+    return aHost.page && aNote.kind != "key_hint" ? aHost.page() : std::string();
+}
 } // namespace
 
 
@@ -898,6 +920,10 @@ KOPENAPI_RESULT KopenapiAnnotate( const KOPENAPI_ANNOTATION_HOST& aHost, const n
 
         if( std::string bad = applyFields( aHost, spec, *it ); !bad.empty() )
             return KOPENAPI_RESULT::Error( 400, "update " + id + ": " + bad );
+
+        // placed anew: on the page shown now
+        if( spec.contains( "target" ) || spec.contains( "to" ) || spec.contains( "area" ) || spec.contains( "attach" ) )
+            it->page = pageOf( aHost, *it );
     }
 
     for( const nlohmann::json& spec : aArgs.value( "add", nlohmann::json::array() ) )
@@ -911,6 +937,7 @@ KOPENAPI_RESULT KopenapiAnnotate( const KOPENAPI_ANNOTATION_HOST& aHost, const n
         if( std::string bad = applyFields( aHost, spec, note ); !bad.empty() )
             return KOPENAPI_RESULT::Error( 400, "add: " + bad );
 
+        note.page = pageOf( aHost, note );
         note.id = spec.value( "id", "a" + std::to_string( s_nextId++ ) );
         std::erase_if( notes, [&]( const ANNOTATION& n ) { return n.id == note.id; } );
         notes.push_back( note );
@@ -922,7 +949,10 @@ KOPENAPI_RESULT KopenapiAnnotate( const KOPENAPI_ANNOTATION_HOST& aHost, const n
     nlohmann::json list = nlohmann::json::array();
 
     for( const ANNOTATION& note : layer->Annotations() )
+    {
         list.push_back( describe( aHost, note ) );
+        list.back()["shown"] = layer->OnPage( note );
+    }
 
     return KOPENAPI_RESULT::Ok( { { "added", added }, { "annotations", list } } );
 }

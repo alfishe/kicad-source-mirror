@@ -49,6 +49,11 @@ class wxString;
 /// current sheet, else the root
 std::optional<SCH_SHEET_PATH> KopenapiSchTargetSheet( SCH_CONTEXT& aContext, const nlohmann::json& aArgs );
 
+class SCH_EDIT_FRAME;
+
+/// @brief An editor action takes "sheet" only as the one shown: 404 for no such sheet, 409 for another
+std::optional<KOPENAPI_RESULT> KopenapiSchOnShownSheet( SCH_EDIT_FRAME* aFrame, const nlohmann::json& aArgs );
+
 /// @brief First free reference number for a prefix ("C" -> "C4") over all sheet instances and aTaken
 /// (the references handed out before, extended with the one returned)
 wxString KopenapiSchNextFreeRef( SCHEMATIC* aSchematic, const wxString& aPrefix, std::set<wxString>& aTaken );

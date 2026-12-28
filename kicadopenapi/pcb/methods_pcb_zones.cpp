@@ -9,6 +9,7 @@
 /// area: a ZONE with SetIsRuleArea and its do-not-allow flags; update and delete go through the zone
 /// methods by uuid.
 #include "kopenapi_pcb.h"
+#include "kopenapi_pcb_glow.h"
 
 #include <api/pcb_context.h>
 #include <kicadopenapi_jobs.h>
@@ -24,7 +25,6 @@
 #include <pcb_track.h>
 #include <geometry/shape_poly_set.h>
 #include <geometry/shape_rect.h>
-#include <kicadopenapi_glow_view.h>
 #include <kiway.h>
 #include <netinfo.h>
 #include <pcb_edit_frame.h>
@@ -60,28 +60,6 @@ double mm2( double aIU2 )
 {
     return std::round( aIU2 / ( pcbIUScale.IU_PER_MM * pcbIUScale.IU_PER_MM ) * 10.0 ) / 10.0;
 }
-
-
-struct ZONE_GLOW_TRAITS
-{
-    using FRAME = PCB_EDIT_FRAME;
-
-    static FRAME* Frame( KIWAY* aKiway )
-    {
-        return aKiway ? dynamic_cast<PCB_EDIT_FRAME*>( aKiway->Player( FRAME_PCB_EDITOR, false ) ) : nullptr;
-    }
-
-    static EDA_ITEM* Resolve( FRAME* aFrame, const KIID& aId )
-    {
-        return aFrame->GetBoard() ? aFrame->GetBoard()->ResolveItem( aId, true ) : nullptr;
-    }
-
-    static void Brighten( FRAME* aFrame, EDA_ITEM* aItem, bool aOn ) { KopenapiPcbBrighten( aFrame, aItem, aOn ); }
-
-    static BOX2I Box( EDA_ITEM* aItem ) { return aItem->GetBoundingBox(); }
-    static int   Mm() { return pcbIUScale.mmToIU( 1.0 ); }
-    static void  ItemColour( FRAME*, bool, std::optional<KIGFX::COLOR4D>& ) {}
-};
 
 
 double toMm( int aIU )
@@ -410,7 +388,7 @@ nlohmann::json fill( KOPENAPI_CONTEXT& aCtx, PCB_CONTEXT& aContext, const std::v
     {
         KopenapiKeepUiAlive();
 
-        if( auto* frame = ZONE_GLOW_TRAITS::Frame( aCtx.kiway ) )
+        if( auto* frame = PCB_GLOW_TRAITS::Frame( aCtx.kiway ) )
             frame->GetCanvas()->Refresh();
 
         std::vector<KIID> ids;
@@ -418,7 +396,7 @@ nlohmann::json fill( KOPENAPI_CONTEXT& aCtx, PCB_CONTEXT& aContext, const std::v
         for( ZONE* zone : aZones )
             ids.push_back( zone->m_Uuid );
 
-        KopenapiGlow<ZONE_GLOW_TRAITS>( aCtx.kiway, ids, ids.size() > 1 ? 300 : 0 );
+        KopenapiGlow<PCB_GLOW_TRAITS>( aCtx.kiway, ids, ids.size() > 1 ? 300 : 0 );
     }
 
     KopenapiKeepUiAlive();
@@ -996,11 +974,11 @@ nlohmann::json pushKeepout( KOPENAPI_CONTEXT& aCtx, PCB_CONTEXT& aContext, BOARD
 
     if( !aCtx.headless && aCtx.kiway )
     {
-        if( auto* frame = ZONE_GLOW_TRAITS::Frame( aCtx.kiway ) )
+        if( auto* frame = PCB_GLOW_TRAITS::Frame( aCtx.kiway ) )
             frame->GetCanvas()->Refresh();
 
         if( !aRemoved )
-            KopenapiGlow<ZONE_GLOW_TRAITS>( aCtx.kiway, { aZone->m_Uuid }, 0 );
+            KopenapiGlow<PCB_GLOW_TRAITS>( aCtx.kiway, { aZone->m_Uuid }, 0 );
     }
 
     return answer;

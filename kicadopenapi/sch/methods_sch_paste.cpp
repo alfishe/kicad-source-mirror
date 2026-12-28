@@ -4,6 +4,7 @@
 /// The editor's own paste reads it (schematic content or a text item), so its checks are the same: a
 /// long text item is confirmed by confirm (the editor asks in its infobar).
 #include "kopenapi_sch.h"
+#include "kopenapi_sch_model.h"
 
 #include <api/sch_context.h>
 #include <base_units.h>
@@ -47,6 +48,9 @@ static KOPENAPI_RESULT h_sch_paste( KOPENAPI_CONTEXT& aCtx, const nlohmann::json
         if( !frame )
             return KopenapiNoSchematic();
 
+        if( std::optional<KOPENAPI_RESULT> refused = KopenapiSchOnShownSheet( frame, aArgs ) )
+            return *refused;
+
         // the editor's paste of this text: the pasted items follow the pointer to be placed
         KICAD_OPENAPI_SERVICE::SetConfirmPrompts( confirm );
         const bool ran = frame->GetToolManager()->GetTool<SCH_EDITOR_CONTROL>()->PasteText( text );
@@ -78,7 +82,7 @@ static KOPENAPI_RESULT h_sch_paste( KOPENAPI_CONTEXT& aCtx, const nlohmann::json
 
     return KOPENAPI_RESULT::Ok( { { "pasted", "text" },
                                   { "uuid", item->m_Uuid.AsStdString() },
-                                  { "sheet", std::string( sheet->PathHumanReadable().ToUTF8() ) } } );
+                                  { "sheet", kopenapi_sch::sheetPath( *sheet ) } } );
 }
 
 
@@ -91,7 +95,7 @@ KOPENAPI_REGISTER( "sch_paste",
                    R"json({"type":"object","required":["text"],"properties":{
                         "text":{"type":"string"},
                         "confirm":{"type":"boolean","default":false,"description":"answer yes to the long text question"},
-                        "sheet":{"type":"string","description":"headless: the sheet instance path (sch_sheet_list)"},
+                        "sheet":{"type":"string","description":"the sheet path (sch_sheet_list), default the root; in the editor only the one it shows (sch_view_zoom sheet shows another)"},
                         "x_mm":{"type":"number","default":0},"y_mm":{"type":"number","default":0}}})json"_json,
                    false, h_sch_paste );
 

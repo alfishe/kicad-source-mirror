@@ -97,6 +97,10 @@ class EDA_ITEM;
 /// a recolour only, the cached geometry stays
 void KopenapiPcbBrighten( PCB_BASE_FRAME* aFrame, EDA_ITEM* aItem, bool aOn );
 
+/// @brief Some of the item (a footprint, a group: of its children) lies on a layer the board view
+/// shows now: visible, and the active one when inactive layers are hidden
+bool KopenapiPcbOnShownLayer( PCB_BASE_FRAME* aFrame, EDA_ITEM* aItem );
+
 /// @brief The board's custom design rules as the file on disk is now: the DRC engine is set up
 /// again when the .kicad_dru changed (written, added, removed) since this board's rules were last
 /// read here, as KiCad's DRC dialog re-reads it on every run.  Returns false with aError when the

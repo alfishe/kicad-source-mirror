@@ -500,7 +500,7 @@ static KOPENAPI_RESULT h_sch_bus_list( KOPENAPI_CONTEXT& aCtx, const nlohmann::j
 
     for( const BUS_GROUP& g : collectBuses( context->GetSchematic() ) )
     {
-        if( !KopenapiGlob( sheetGlob, sheetPath( g.path ) ) )
+        if( !sheetMatches( sheetGlob, g.path ) )
             continue;
 
         if( !nameGlob.empty()

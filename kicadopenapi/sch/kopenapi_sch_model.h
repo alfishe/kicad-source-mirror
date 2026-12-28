@@ -53,6 +53,13 @@ const char* portDirection( const SCH_SHEET_PIN* aPin );
 
 std::string sheetPath( const SCH_SHEET_PATH& aPath );
 
+/// @brief The sheet instance named aWanted: its path as sch_sheet_list gives it, or as ERC and nets
+/// write it ("/" the root, "/Power/", the outer slashes optional); nothing when there is none
+std::optional<SCH_SHEET_PATH> findSheet( const SCH_SHEET_LIST& aHierarchy, const std::string& aWanted );
+
+/// @brief aGlob matches the sheet's path in either of these forms (an empty glob: every sheet)
+bool sheetMatches( const std::string& aGlob, const SCH_SHEET_PATH& aPath );
+
 SCH_SYMBOL* pinSymbol( const SCH_PIN* aPin );
 
 /// @brief A power symbol that names a rail (+5V, GND); PWR_FLAG is a power symbol only marking a net for ERC

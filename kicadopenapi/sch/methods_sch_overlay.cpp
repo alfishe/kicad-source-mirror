@@ -110,6 +110,7 @@ KOPENAPI_RESULT h_sch_overlay( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aAr
     host.scale = &schIUScale;
     host.frame = frame;
     host.resolve = [frame]( const std::string& aRef ) { return resolveSchematicItem( frame, aRef ); };
+    host.page = [frame]() { return frame->GetCurrentSheet().Path().AsString().ToStdString( wxConvUTF8 ); };
     host.linear = [frame]( const std::string& aRef ) { return schematicItemLinear( frame, aRef ); };
 
     return KopenapiAnnotate( host, aArgs );

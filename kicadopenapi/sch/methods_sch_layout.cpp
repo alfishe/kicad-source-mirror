@@ -63,21 +63,10 @@ static KOPENAPI_RESULT h_sch_layout_check( KOPENAPI_CONTEXT& aCtx, const nlohman
     if( !context )
         return KopenapiNoSchematic();
 
-    const SCH_SHEET_LIST          hierarchy = context->GetSchematic()->Hierarchy();
-    const std::string             wanted = aArgs.value( "sheet", std::string() );
-    std::optional<SCH_SHEET_PATH> sheet;
+    const std::optional<SCH_SHEET_PATH> sheet = KopenapiSchTargetSheet( *context, aArgs );
 
-    for( const SCH_SHEET_PATH& path : hierarchy )
-    {
-        if( wanted.empty() ? !sheet.has_value() : sheetPath( path ) == wanted )
-            sheet = path;
-    }
-
-    if( !wanted.empty() && !sheet )
+    if( !sheet )
         return KOPENAPI_RESULT::Error( 404, "sheet not found (see sch_sheet_list)" );
-
-    if( wanted.empty() && context->GetCurrentSheet() )
-        sheet = context->GetCurrentSheet();
 
     std::vector<BOXED> items;
 

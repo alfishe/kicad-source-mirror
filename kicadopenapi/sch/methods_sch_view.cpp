@@ -1,6 +1,7 @@
 /// @file methods_sch_view.cpp
 /// @brief kicadopenapi schematic view: sch_view_zoom (fit the drawing, an area, symbols; smooth).
 #include "kopenapi_sch.h"
+#include "kopenapi_sch_model.h"
 
 #include <frame_type.h>
 #include <kicadopenapi_keepalive.h>
@@ -12,6 +13,9 @@
 #include <sch_edit_frame.h>
 #include <sch_screen.h>
 #include <sch_symbol.h>
+#include <schematic.h>
+#include <tool/tool_manager.h>
+#include <tools/sch_actions.h>
 
 #include <cmath>
 
@@ -22,6 +26,17 @@ static KOPENAPI_RESULT h_sch_view_zoom( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
     if( !frame || !frame->GetCanvas() || !frame->IsShown() || !frame->GetScreen() )
         return KOPENAPI_RESULT::Error( 409, "no schematic editor window open" );
+
+    if( const std::string wanted = aArgs.value( "sheet", std::string() ); !wanted.empty() )
+    {
+        std::optional<SCH_SHEET_PATH> sheet = kopenapi_sch::findSheet( frame->Schematic().Hierarchy(), wanted );
+
+        if( !sheet )
+            return KOPENAPI_RESULT::Error( 404, "sheet not found (see sch_sheet_list)" );
+
+        if( *sheet != frame->GetCurrentSheet() )
+            frame->GetToolManager()->RunAction<SCH_SHEET_PATH*>( SCH_ACTIONS::changeSheet, &*sheet );
+    }
 
     KOPENAPI_REMOTE_GUARD remote( frame );
     SCH_SCREEN*  screen = frame->GetScreen();
@@ -81,7 +96,28 @@ static KOPENAPI_RESULT h_sch_view_zoom( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
     const BOX2D v = frame->GetCanvas()->GetView()->GetViewport();
     auto        mm = []( double x ) { return std::round( x / schIUScale.IU_PER_MM * 100 ) / 100; };
-    return KOPENAPI_RESULT::Ok( { { "viewport_mm", { mm( v.GetLeft() ), mm( v.GetTop() ), mm( v.GetRight() ), mm( v.GetBottom() ) } } } );
+    return KOPENAPI_RESULT::Ok( { { "sheet", kopenapi_sch::sheetPath( frame->GetCurrentSheet() ) },
+                                  { "viewport_mm", { mm( v.GetLeft() ), mm( v.GetTop() ), mm( v.GetRight() ), mm( v.GetBottom() ) } } } );
+}
+
+
+std::optional<KOPENAPI_RESULT> KopenapiSchOnShownSheet( SCH_EDIT_FRAME* aFrame, const nlohmann::json& aArgs )
+{
+    const std::string wanted = aArgs.value( "sheet", std::string() );
+
+    if( wanted.empty() )
+        return std::nullopt;
+
+    const std::optional<SCH_SHEET_PATH> sheet = kopenapi_sch::findSheet( aFrame->Schematic().Hierarchy(), wanted );
+
+    if( !sheet )
+        return KOPENAPI_RESULT::Error( 404, "sheet not found (see sch_sheet_list)" );
+
+    if( *sheet == aFrame->GetCurrentSheet() )
+        return std::nullopt;
+
+    return KOPENAPI_RESULT::Error( 409, "the editor shows " + kopenapi_sch::sheetPath( aFrame->GetCurrentSheet() )
+                                                + ", not this sheet (sch_view_zoom sheet shows it)" );
 }
 
 
@@ -95,10 +131,11 @@ KOPENAPI_REGISTER_CANVAS_RENDER( KopenapiRenderGal );
 KOPENAPI_REGISTER( "sch_view_zoom",
                    "Move the schematic editor's view (camera, zoom, pan): fit what is drawn on the sheet, an "
                    "area in mm, or symbols by reference; margin; smooth by default (animate_ms, 0 jumps); "
-                   "manual control paused for the move; GUI only",
+                   "manual control paused for the move; sheet shows that sheet first; GUI only",
                    R"json({"type":"object","properties":{
                         "area_mm":{"type":"array","items":{"type":"number"},"description":"[x0, y0, x1, y1]"},
                         "refs":{"type":"array","items":{"type":"string"}},
+                        "sheet":{"type":"string","description":"sheet path from sch_sheet_list: the editor shows it, default the one shown"},
                         "margin_mm":{"type":"number","default":5},
                         "animate_ms":{"type":"integer","default":600,"maximum":5000}}})json"_json,
                    true, h_sch_view_zoom, 300 );   // animations record on video time: slow while recording

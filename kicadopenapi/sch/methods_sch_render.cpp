@@ -47,22 +47,10 @@ static KOPENAPI_RESULT h_sch_render( KOPENAPI_CONTEXT& aCtx, const nlohmann::jso
         return KopenapiNoSchematic();
 
     SCHEMATIC*           schematic = context->GetSchematic();
-    const SCH_SHEET_LIST hierarchy = schematic->Hierarchy();
+    const std::optional<SCH_SHEET_PATH> sheet = KopenapiSchTargetSheet( *context, aArgs );
 
-    std::optional<SCH_SHEET_PATH> sheet;
-    const std::string             wanted = aArgs.value( "sheet", std::string() );
-
-    for( const SCH_SHEET_PATH& path : hierarchy )
-    {
-        if( wanted.empty() ? !sheet.has_value() : sheetPath( path ) == wanted )
-            sheet = path;
-    }
-
-    if( !wanted.empty() && !sheet )
+    if( !sheet )
         return KOPENAPI_RESULT::Error( 404, "sheet not found (see sch_sheet_list)" );
-
-    if( !sheet && context->GetCurrentSheet() )
-        sheet = context->GetCurrentSheet();
 
     const int  dpi = std::clamp( aArgs.value( "dpi", 150 ), 30, 600 );
     const bool crop = aArgs.value( "crop", true );
@@ -134,7 +122,7 @@ static KOPENAPI_RESULT h_sch_render( KOPENAPI_CONTEXT& aCtx, const nlohmann::jso
         image = KopenapiCropToContent( image, dpi / 6 );
 
     nlohmann::json result = KopenapiImageResult( image );
-    result["sheet"] = sheet ? sheetPath( *sheet ) : std::string();
+    result["sheet"] = sheetPath( *sheet );
     result["dpi"] = dpi;
     return KOPENAPI_RESULT::Ok( result );
 }
@@ -165,6 +153,10 @@ static KOPENAPI_RESULT h_sch_view_capture( KOPENAPI_CONTEXT& aCtx, const nlohman
 
     if( !frame->GetCanvas()->GetScreenshot( image ) || !image.IsOk() )
         return KOPENAPI_RESULT::Error( 500, "the canvas could not be read (not OpenGL, or not drawn yet)" );
+
+    // opaque as on screen: scaling drops the colour of what is see-through
+    if( image.HasAlpha() )
+        image.ClearAlpha();
 
     nlohmann::json result = KopenapiImageResult( image, std::clamp( aArgs.value( "max_width", 1600 ), 200, 8000 ) );
     result["editor"] = editor;

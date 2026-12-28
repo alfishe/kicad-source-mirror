@@ -104,13 +104,7 @@ std::optional<SCH_SHEET_PATH> targetSheet( SCH_CONTEXT& aContext, const nlohmann
     if( wanted.empty() )
         return aContext.GetCurrentSheet().value_or( hierarchy.front() );
 
-    for( const SCH_SHEET_PATH& path : hierarchy )
-    {
-        if( sheetPath( path ) == wanted || ( wanted == "/" && path.size() == hierarchy.front().size() ) )
-            return path;
-    }
-
-    return std::nullopt;
+    return findSheet( hierarchy, wanted );
 }
 
 
@@ -481,6 +475,8 @@ struct SCH_GLOW_TRAITS
 
         aFrame->UpdateItem( aItem );
     }
+
+    static bool Shown( FRAME*, EDA_ITEM* ) { return true; }
 
     static BOX2I Box( EDA_ITEM* aItem ) { return aItem->GetBoundingBox(); }
 

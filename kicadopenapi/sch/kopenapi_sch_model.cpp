@@ -65,6 +65,45 @@ std::string sheetPath( const SCH_SHEET_PATH& aPath )
 }
 
 
+/// @brief A sheet path between slashes: "Power", "/Power" and "/Power/" are "/Power/"
+static std::string slashed( const std::string& aPath )
+{
+    std::string path = aPath.starts_with( '/' ) ? aPath : "/" + aPath;
+    return path.ends_with( '/' ) ? path : path + "/";
+}
+
+
+std::optional<SCH_SHEET_PATH> findSheet( const SCH_SHEET_LIST& aHierarchy, const std::string& aWanted )
+{
+    if( aWanted.empty() )
+        return std::nullopt;
+
+    for( const SCH_SHEET_PATH& path : aHierarchy )
+    {
+        if( sheetPath( path ) == aWanted )
+            return path;
+    }
+
+    for( const SCH_SHEET_PATH& path : aHierarchy )
+    {
+        if( slashed( str( path.PathHumanReadable() ) ) == slashed( aWanted ) )
+            return path;
+    }
+
+    return std::nullopt;
+}
+
+
+bool sheetMatches( const std::string& aGlob, const SCH_SHEET_PATH& aPath )
+{
+    if( KopenapiGlob( aGlob, sheetPath( aPath ) ) )
+        return true;
+
+    const std::string slashes = slashed( str( aPath.PathHumanReadable() ) );
+    return KopenapiGlob( aGlob, slashes ) || ( slashes.size() > 1 && KopenapiGlob( aGlob, slashes.substr( 0, slashes.size() - 1 ) ) );
+}
+
+
 SCH_SYMBOL* pinSymbol( const SCH_PIN* aPin )
 {
     return dynamic_cast<SCH_SYMBOL*>( const_cast<SCH_PIN*>( aPin )->GetParentSymbol() );

@@ -13,6 +13,7 @@
 #include "tier_plan.h"
 #include "part_fanout.h"
 #include "kopenapi_pcb.h"
+#include "kopenapi_pcb_glow.h"
 #include "route_grid.h"
 #include "route_timeline.h"
 #include "board_delta.h"
@@ -41,7 +42,6 @@
 #include <footprint.h>
 #include <geometry/shape.h>
 #include <geometry/shape_poly_set.h>
-#include <kicadopenapi_glow_view.h>
 #include <kicadopenapi_util.h>
 #include <kiway.h>
 #include <netclass.h>
@@ -1392,29 +1392,6 @@ std::optional<PAD*> findPad( BOARD* aBoard, const std::string& aRefPad, PAD* aNo
 
 namespace
 {
-
-/// @brief Board editor glow for routes (no frame headless)
-struct ROUTE_GLOW_TRAITS
-{
-    using FRAME = PCB_EDIT_FRAME;
-
-    static FRAME* Frame( KIWAY* aKiway )
-    {
-        return aKiway ? dynamic_cast<PCB_EDIT_FRAME*>( aKiway->Player( FRAME_PCB_EDITOR, false ) ) : nullptr;
-    }
-
-    static EDA_ITEM* Resolve( FRAME* aFrame, const KIID& aId )
-    {
-        return aFrame->GetBoard() ? aFrame->GetBoard()->ResolveItem( aId, true ) : nullptr;
-    }
-
-    static void Brighten( FRAME* aFrame, EDA_ITEM* aItem, bool aOn ) { KopenapiPcbBrighten( aFrame, aItem, aOn ); }
-
-    static BOX2I Box( EDA_ITEM* aItem ) { return aItem->GetBoundingBox(); }
-    static int   Mm() { return pcbIUScale.mmToIU( 1.0 ); }
-    static void  ItemColour( FRAME*, bool, std::optional<KIGFX::COLOR4D>& ) {}
-};
-
 
 /// @brief The way out of a fine-pitch pad on the edge of its package whose connection is still to be
 /// routed: room for a track and a via in front of the pad; copper of another net across it walls
@@ -4994,10 +4971,10 @@ void showRoutes( KOPENAPI_CONTEXT& aCtx, const std::vector<KIID>& aAdded )
     if( aCtx.headless || !aCtx.kiway )
         return;
 
-    if( auto* frame = ROUTE_GLOW_TRAITS::Frame( aCtx.kiway ) )
+    if( auto* frame = PCB_GLOW_TRAITS::Frame( aCtx.kiway ) )
         frame->GetCanvas()->Refresh();
 
-    KopenapiGlow<ROUTE_GLOW_TRAITS>( aCtx.kiway, aAdded, aAdded.size() > 1 ? 150 : 0 );
+    KopenapiGlow<PCB_GLOW_TRAITS>( aCtx.kiway, aAdded, aAdded.size() > 1 ? 150 : 0 );
 }
 
 
@@ -15984,11 +15961,11 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         // GUI, for watching: each accepted route is drawn before the next one starts
         if( ok && stepMs > 0 && !aQuiet && !aCtx.headless && aCtx.kiway )
         {
-            if( auto* frame = ROUTE_GLOW_TRAITS::Frame( aCtx.kiway ) )
+            if( auto* frame = PCB_GLOW_TRAITS::Frame( aCtx.kiway ) )
             {
                 std::vector<KIID> mine( added.begin() + glowFrom, added.end() );
                 glowFrom = added.size();
-                KopenapiGlow<ROUTE_GLOW_TRAITS>( aCtx.kiway, mine, 0 );
+                KopenapiGlow<PCB_GLOW_TRAITS>( aCtx.kiway, mine, 0 );
                 frame->GetCanvas()->Refresh();
 
                 // the UI keeps running (paint, glow, recordings) while the step shows

@@ -2,6 +2,7 @@
 /// @brief kicadopenapi schematic editor selection: sch_select (the editor's selection tool, or the
 /// items' selection flags headless, which the selection-scoped tools read)
 #include "kopenapi_sch.h"
+#include "kopenapi_sch_model.h"
 
 #include <api/sch_context.h>
 #include <sch_sheet_path.h>
@@ -93,8 +94,8 @@ static KOPENAPI_RESULT h_sch_select( KOPENAPI_CONTEXT& aCtx, const nlohmann::jso
         if( !tool )
             return KOPENAPI_RESULT::Error( 409, "the schematic editor has no selection tool" );
 
-        if( aArgs.contains( "sheet" ) )
-            return KOPENAPI_RESULT::Error( 400, "sheet: the editor selects on its current sheet" );
+        if( std::optional<KOPENAPI_RESULT> refused = KopenapiSchOnShownSheet( frame, aArgs ) )
+            return *refused;
 
         std::vector<SCH_ITEM*> items;
 
@@ -162,6 +163,6 @@ KOPENAPI_REGISTER( "sch_select",
                    R"json({"type":"object","properties":{
                         "refs":{"type":"array","items":{"type":"string"}},
                         "uuids":{"type":"array","items":{"type":"string"},"description":"whole uuids or unique prefixes (4+ characters)"},
-                        "sheet":{"type":"string","description":"headless: the sheet path (sch_sheet_list)"},
+                        "sheet":{"type":"string","description":"the sheet path (sch_sheet_list); in the editor only the one it shows (sch_view_zoom sheet shows another)"},
                         "clear":{"type":"boolean","default":true}}})json"_json,
                    false, h_sch_select );

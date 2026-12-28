@@ -3,6 +3,7 @@
 /// fields option, symbol selection, net highlight, a symbol moved and undone) for the generic driver
 /// in kicadopenapi_view_bench.h. Runs on the sheet shown, or switches to another one and back.
 #include "kopenapi_sch.h"
+#include "kopenapi_sch_model.h"
 
 #include <frame_type.h>
 #include <kicadopenapi_keepalive.h>
@@ -74,7 +75,7 @@ static KOPENAPI_RESULT h_sch_view_benchmark( KOPENAPI_CONTEXT& aCtx, const nlohm
                     target = path;
                 }
             }
-            else if( KopenapiGlob( want, path.PathHumanReadable().ToStdString( wxConvUTF8 ) )
+            else if( kopenapi_sch::sheetMatches( want, path )
                      || KopenapiGlob( want, wxFileName( pathScreen->GetFileName() ).GetFullName().ToStdString( wxConvUTF8 ) ) )
             {
                 target = path;

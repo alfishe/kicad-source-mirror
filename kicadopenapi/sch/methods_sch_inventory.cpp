@@ -374,14 +374,15 @@ static KOPENAPI_RESULT h_sch_sheet_list( KOPENAPI_CONTEXT& aCtx, const nlohmann:
     if( !context )
         return KopenapiNoSchematic();
 
-    const std::string glob = aArgs.value( "path", std::string() );
-    std::vector<nlohmann::json> rows;
+    const std::string                   glob = aArgs.value( "path", std::string() );
+    const std::optional<SCH_SHEET_PATH> shown = context->GetCurrentSheet();
+    std::vector<nlohmann::json>         rows;
 
     for( const SCH_SHEET_PATH& path : context->GetSchematic()->Hierarchy() )
     {
         const std::string human = sheetPath( path );
 
-        if( !KopenapiGlob( glob, human ) )
+        if( !sheetMatches( glob, path ) )
             continue;
 
         int symbols = 0;
@@ -404,6 +405,7 @@ static KOPENAPI_RESULT h_sch_sheet_list( KOPENAPI_CONTEXT& aCtx, const nlohmann:
                           { "page", str( path.GetPageNumber() ) },
                           { "symbols", symbols },
                           { "ports", ports },
+                          { "shown", shown && *shown == path },
                           { "uuid_path", str( path.Path().AsString() ) } } );
     }
 
@@ -435,7 +437,7 @@ static KOPENAPI_RESULT h_sch_symbol_list( KOPENAPI_CONTEXT& aCtx, const nlohmann
     {
         const std::string sheet = sheetPath( path );
 
-        if( !KopenapiGlob( sheetGlob, sheet ) )
+        if( !sheetMatches( sheetGlob, path ) )
             continue;
 
         for( SCH_ITEM* item : path.LastScreen()->Items().OfType( SCH_SYMBOL_T ) )
@@ -903,7 +905,7 @@ KOPENAPI_REGISTER( "sch_stats",
 
 KOPENAPI_REGISTER( "sch_sheet_list",
                    "List sheet instances of the hierarchy: path, name, file, page, symbol count, ports "
-                   "(sheet pins with direction); filter by path glob; paginated",
+                   "(sheet pins with direction), shown (the one on the editor's canvas; GUI); filter by path glob; paginated",
                    KopenapiPagedSchema( R"json({"path":{"type":"string","description":"glob on the human path, e.g. /CPU*"}})json"_json ),
                    false, h_sch_sheet_list );
 

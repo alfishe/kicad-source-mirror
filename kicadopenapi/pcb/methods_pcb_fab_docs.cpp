@@ -5,6 +5,7 @@
 /// and the generated documentation of Place > Board Characteristics / Stackup Table / Drill
 /// Chart / Drill Map; one commit per call.
 #include "kopenapi_pcb.h"
+#include "kopenapi_pcb_glow.h"
 
 #include <api/pcb_context.h>
 #include <board.h>
@@ -13,7 +14,6 @@
 #include <board_tables/generated_table_refresh.h>
 #include <board_tables/generated_table_schema.h>
 #include <frame_type.h>
-#include <kicadopenapi_glow_view.h>
 #include <kiway.h>
 #include <pcb_dimension.h>
 #include <pcb_drill_chart.h>
@@ -70,37 +70,15 @@ VECTOR2I point( const nlohmann::json& aPoint )
 }
 
 
-struct FAB_GLOW_TRAITS
-{
-    using FRAME = PCB_EDIT_FRAME;
-
-    static FRAME* Frame( KIWAY* aKiway )
-    {
-        return aKiway ? dynamic_cast<PCB_EDIT_FRAME*>( aKiway->Player( FRAME_PCB_EDITOR, false ) ) : nullptr;
-    }
-
-    static EDA_ITEM* Resolve( FRAME* aFrame, const KIID& aId )
-    {
-        return aFrame->GetBoard() ? aFrame->GetBoard()->ResolveItem( aId, true ) : nullptr;
-    }
-
-    static void Brighten( FRAME* aFrame, EDA_ITEM* aItem, bool aOn ) { KopenapiPcbBrighten( aFrame, aItem, aOn ); }
-
-    static BOX2I Box( EDA_ITEM* aItem ) { return aItem->GetBoundingBox(); }
-    static int   Mm() { return pcbIUScale.mmToIU( 1.0 ); }
-    static void  ItemColour( FRAME*, bool, std::optional<KIGFX::COLOR4D>& ) {}
-};
-
-
 void glow( KOPENAPI_CONTEXT& aCtx, const std::vector<KIID>& aIds )
 {
     if( aCtx.headless )
         return;
 
-    if( auto* frame = FAB_GLOW_TRAITS::Frame( aCtx.kiway ) )
+    if( auto* frame = PCB_GLOW_TRAITS::Frame( aCtx.kiway ) )
         frame->GetCanvas()->Refresh();
 
-    KopenapiGlow<FAB_GLOW_TRAITS>( aCtx.kiway, aIds, 0 );
+    KopenapiGlow<PCB_GLOW_TRAITS>( aCtx.kiway, aIds, 0 );
 }
 
 

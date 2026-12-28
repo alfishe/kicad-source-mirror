@@ -8,6 +8,7 @@
 /// is none, connectors along the board edges, the rest by KiCad's own autoplacer (AR_AUTOPLACER:
 /// a placement matrix inside the outline, ratsnest cost).
 #include "kopenapi_pcb.h"
+#include "kopenapi_pcb_glow.h"
 #include "kopenapi_pcb_templates.h"
 #include "../kopenapi_support_roles.h"
 #include "rail_plan.h"
@@ -35,7 +36,6 @@
 #include <footprint.h>
 #include <geometry/shape_poly_set.h>
 #include <geometry/seg.h>
-#include <kicadopenapi_glow_view.h>
 #include <kicadopenapi_util.h>
 #include <kiway.h>
 #include <pad.h>
@@ -93,33 +93,10 @@ double areaMm2( double aIU2 )
 }
 
 
-/// @brief Board editor glow (no frame headless)
-struct PLACE_GLOW_TRAITS
-{
-    using FRAME = PCB_EDIT_FRAME;
-
-    static FRAME* Frame( KIWAY* aKiway )
-    {
-        return aKiway ? dynamic_cast<PCB_EDIT_FRAME*>( aKiway->Player( FRAME_PCB_EDITOR, false ) ) : nullptr;
-    }
-
-    static EDA_ITEM* Resolve( FRAME* aFrame, const KIID& aId )
-    {
-        return aFrame->GetBoard() ? aFrame->GetBoard()->ResolveItem( aId, true ) : nullptr;
-    }
-
-    static void Brighten( FRAME* aFrame, EDA_ITEM* aItem, bool aOn ) { KopenapiPcbBrighten( aFrame, aItem, aOn ); }
-
-    static BOX2I Box( EDA_ITEM* aItem ) { return aItem->GetBoundingBox(); }
-    static int   Mm() { return pcbIUScale.mmToIU( 1.0 ); }
-    static void  ItemColour( FRAME*, bool, std::optional<KIGFX::COLOR4D>& ) {}
-};
-
-
 void glow( KOPENAPI_CONTEXT& aCtx, const std::vector<KIID>& aItems )
 {
     if( !aCtx.headless )
-        KopenapiGlow<PLACE_GLOW_TRAITS>( aCtx.kiway, aItems, aItems.size() > 1 ? 300 : 0 );
+        KopenapiGlow<PCB_GLOW_TRAITS>( aCtx.kiway, aItems, aItems.size() > 1 ? 300 : 0 );
 }
 
 
@@ -1261,7 +1238,7 @@ void refreshGui( KOPENAPI_CONTEXT& aCtx, BOARD* aBoard )
     if( aCtx.headless )
         return;
 
-    if( auto* frame = PLACE_GLOW_TRAITS::Frame( aCtx.kiway ) )
+    if( auto* frame = PCB_GLOW_TRAITS::Frame( aCtx.kiway ) )
     {
         if( frame->GetBoard() == aBoard )
         {

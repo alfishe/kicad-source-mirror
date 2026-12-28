@@ -57,6 +57,7 @@ inline KIGFX::COLOR4D KopenapiGlowColour( double aAlpha )
 ///   static FRAME*    Frame( KIWAY* )                      the open editor, or nullptr (headless)
 ///   static EDA_ITEM* Resolve( FRAME*, const KIID& )       item by uuid, or nullptr
 ///   static void      Brighten( FRAME*, EDA_ITEM*, bool )  set / clear the item's brightening
+///   static bool      Shown( FRAME*, EDA_ITEM* )           false when the editor hides it (a layer switched off)
 ///   static BOX2I     Box( EDA_ITEM* )                     extent for the halo
 ///   static int       Mm()                                 internal units per mm
 ///   static void      ItemColour( FRAME*, bool aGlow, std::optional<KIGFX::COLOR4D>& aSaved )
@@ -121,6 +122,10 @@ public:
             m_overlayView = view;
             m_overlayCanvas = frame->GetCanvas();
         }
+        else if( !view->HasItem( m_overlay.get() ) )
+        {
+            view->Add( m_overlay.get() );   // showing another sheet empties the view
+        }
 
         m_overlay->Clear();
 
@@ -130,8 +135,7 @@ public:
         {
             EDA_ITEM* item = strength > 0 ? TRAITS::Resolve( frame, id ) : nullptr;
 
-            // hidden from the view (a replay over the canvas): no halo around what is not shown
-            if( !item || ( item->viewPrivData() && !view->IsVisible( item ) ) )
+            if( !item || !drawn( view, item ) || !TRAITS::Shown( frame, item ) )
                 continue;
 
             const BOX2I box = TRAITS::Box( item );
@@ -160,6 +164,19 @@ public:
     }
 
 private:
+    /// @brief The view draws the item now, itself or as part of its parent (a symbol's field): not one
+    /// of another sheet, nor one hidden from the view (a replay over the canvas)
+    static bool drawn( const KIGFX::VIEW* aView, const EDA_ITEM* aItem )
+    {
+        for( const EDA_ITEM* item = aItem; item; item = item->GetParent() )
+        {
+            if( aView->HasItem( item ) )
+                return aView->IsVisible( item );
+        }
+
+        return false;
+    }
+
     /// @brief Unregister the overlay from its view while that view exists; when the canvas (and
     /// with it the view) is already gone the overlay still points at the freed view, so it is
     /// abandoned instead of destroyed (its destructor would unlink itself from that view)

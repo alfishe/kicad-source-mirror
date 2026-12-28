@@ -35,6 +35,8 @@ struct KOPENAPI_ANNOTATION_HOST
     /// @brief The item's linear map (rotation, mirroring) as { xx, xy, yx, yy }: a vector v in the
     /// item's frame is ( xx * v.x + xy * v.y, yx * v.x + yy * v.y ); nothing when it has none
     std::function<std::optional<std::array<double, 4>>( const std::string& aRef )> linear;
+    /// @brief The page the canvas shows (a schematic's sheet); not set when there is only one
+    std::function<std::string()> page;
 };
 
 
