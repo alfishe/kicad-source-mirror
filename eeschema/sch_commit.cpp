@@ -769,13 +769,16 @@ void SCH_COMMIT::RevertToCheckpoint( int aCheckpoint )
         if( !schematic )
             schematic = item->Schematic();
 
+        // the view holds the items of the sheet shown only
+        const bool shown = view && ( !frame || screen == frame->GetScreen() );
+
         switch( changeType )
         {
         case CHT_ADD:
             if( !( changeFlags & CHT_DONE ) )
                 break;
 
-            if( view )
+            if( shown )
                 view->Remove( item );
 
             screen->Remove( item );
@@ -790,7 +793,7 @@ void SCH_COMMIT::RevertToCheckpoint( int aCheckpoint )
 
             item->ClearFlags( STRUCT_DELETED );
 
-            if( view )
+            if( shown )
                 view->Add( item );
 
             screen->Append( item );
@@ -801,7 +804,7 @@ void SCH_COMMIT::RevertToCheckpoint( int aCheckpoint )
         {
             wxCHECK2( copy, break );
 
-            if( view )
+            if( shown )
                 view->Remove( item );
 
             bool unselect = !item->IsSelected();
@@ -866,7 +869,7 @@ void SCH_COMMIT::RevertToCheckpoint( int aCheckpoint )
 
             item->SetConnectivityDirty();
 
-            if( view )
+            if( shown )
                 view->Add( item );
 
             itemsChanged.push_back( item );
