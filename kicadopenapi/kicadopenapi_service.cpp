@@ -730,6 +730,9 @@ static KOPENAPI_RESULT runInMain( const std::shared_ptr<std::atomic<bool>>& aAli
 /// @brief How late the GUI main thread serves its native events (KICAD_OPENAPI_MAIN_PROBE=1): a
 /// 20 ms timer on the main thread; each sample is how much later than due it fired, the wait a
 /// paint or a wheel event has too.  GET /api/v1/main_loop reads it (?reset=1 clears).
+/// ?wheel=MS turns the wheel over the shown editor's canvas every MS (0: off), ?drag=MS drags it with the right
+/// button: "input" tells how long after it was due each one was on the canvas, painted (seen at the ticks, so
+/// to 20 ms), and since when one waits.
 /// (A posted call, CallAfter, would measure wx's own queue, which yields for paint and input skip.)
 class MAIN_LOOP_PROBE : public wxTimer
 {
@@ -748,17 +751,50 @@ public:
         const double late = std::chrono::duration<double, std::milli>( now - m_last ).count() - INTERVAL_MS;
         m_last = now;
 
-        std::lock_guard<std::mutex> lock( m_mutex );
+        {
+            std::lock_guard<std::mutex> lock( m_mutex );
 
-        if( m_samples.size() < MAX_SAMPLES )
-            m_samples.push_back( std::max( 0.0, late ) );
+            if( m_samples.size() < MAX_SAMPLES )
+                m_samples.push_back( std::max( 0.0, late ) );
+        }
+
+        input( now, std::chrono::duration<double, std::milli>( std::max( 0.0, late ) ) );
+    }
+
+    /// @brief Any thread
+    void Input( KOPENAPI_NAVIGATION::INPUT aInput, int aEveryMs )
+    {
+        m_input = aInput;
+        m_inputEveryMs = std::max( 0, aEveryMs );
     }
 
     nlohmann::json Json( bool aReset )
     {
         std::lock_guard<std::mutex> lock( m_mutex );
-        std::vector<double>         v = m_samples;
-        nlohmann::json              out = { { "n", v.size() }, { "interval_ms", INTERVAL_MS } };
+        nlohmann::json              out = summary( m_samples );
+        out["interval_ms"] = INTERVAL_MS;
+        out["input"] = summary( m_inputs );
+
+        if( m_inputDue )
+        {
+            out["input"]["waiting_ms"] = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - *m_inputDue ).count();
+            out["input"]["waiting_for"] = m_viewChanged ? "paint" : "view";
+        }
+
+        if( aReset )
+        {
+            m_samples.clear();
+            m_inputs.clear();
+        }
+
+        return out;
+    }
+
+private:
+    static nlohmann::json summary( std::vector<double> aSamples )
+    {
+        std::vector<double>& v = aSamples;
+        nlohmann::json       out = { { "n", v.size() } };
 
         if( !v.empty() )
         {
@@ -773,19 +809,84 @@ public:
             out["over_250ms"] = std::count_if( v.begin(), v.end(), []( double x ) { return x > 250; } );
         }
 
-        if( aReset )
-            m_samples.clear();
-
         return out;
     }
 
-private:
+    static std::optional<KOPENAPI_NAVIGATION::VIEW_STATE> shownView( const KOPENAPI_NAVIGATION*& aOf )
+    {
+        for( const KOPENAPI_NAVIGATION& n : KopenapiNavigation() )
+        {
+            aOf = &n;
+
+            if( auto shown = n.view() )
+                return shown;
+        }
+
+        return std::nullopt;
+    }
+
+    /// @brief The input under way is over once the view changed and is painted
+    void settle()
+    {
+        const KOPENAPI_NAVIGATION* of = nullptr;
+        const auto                 shown = shownView( of );
+
+        std::lock_guard<std::mutex> lock( m_mutex );
+        m_viewChanged = shown && shown->at != m_viewBefore.at;
+
+        if( !m_viewChanged || shown->paints == m_viewBefore.paints )
+            return;
+
+        m_inputs.push_back( std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - *m_inputDue ).count() );
+        m_inputDue.reset();
+    }
+
+    /// @brief Main thread, each tick
+    void input( std::chrono::steady_clock::time_point aNow, std::chrono::duration<double, std::milli> aLate )
+    {
+        if( m_inputDue )
+        {
+            settle();
+            return;
+        }
+
+        const int                  every = m_inputEveryMs;
+        const KOPENAPI_NAVIGATION* of = nullptr;
+
+        if( every == 0 || aNow - m_inputSent < std::chrono::milliseconds( every ) )
+            return;
+
+        const auto shown = shownView( of );
+
+        if( !shown )
+            return;
+
+        {
+            std::lock_guard<std::mutex> lock( m_mutex );
+            m_inputDue = aNow - std::chrono::duration_cast<std::chrono::steady_clock::duration>( aLate );
+        }
+
+        m_viewBefore = *shown;
+        m_inputSent = aNow;
+        m_forth = !m_forth;
+        of->input( m_input, m_forth );
+        settle();
+    }
+
     static constexpr int    INTERVAL_MS = 20;
     static constexpr size_t MAX_SAMPLES = 1 << 20;
 
     std::chrono::steady_clock::time_point m_last;
     std::mutex                            m_mutex;
     std::vector<double>                   m_samples;
+    std::vector<double>                   m_inputs;
+    std::atomic<KOPENAPI_NAVIGATION::INPUT> m_input{ KOPENAPI_NAVIGATION::INPUT::WHEEL };
+    std::atomic<int>                      m_inputEveryMs{ 0 };
+    bool                                  m_forth = false;
+    KOPENAPI_NAVIGATION::VIEW_STATE       m_viewBefore;   ///< before the input under way
+    bool                                  m_viewChanged = false;
+    std::chrono::steady_clock::time_point m_inputSent;
+    std::optional<std::chrono::steady_clock::time_point> m_inputDue;   ///< an input not painted yet
 };
 
 
@@ -2382,6 +2483,13 @@ void KICAD_OPENAPI_SERVICE::IMPL::registerRoutes()
     server->Get( "/api/v1/main_loop",
                  [this]( const httplib::Request& req, httplib::Response& res )
                  {
+                     for( const auto& [name, input] : { std::pair( "wheel", KOPENAPI_NAVIGATION::INPUT::WHEEL ),
+                                                        std::pair( "drag", KOPENAPI_NAVIGATION::INPUT::RIGHT_DRAG ) } )
+                     {
+                         if( mainProbe && req.has_param( name ) )
+                             mainProbe->Input( input, std::atoi( req.get_param_value( name ).c_str() ) );
+                     }
+
                      if( !mainProbe )
                          reply( res, KOPENAPI_RESULT::Error( 404, "start the GUI with KICAD_OPENAPI_MAIN_PROBE=1" ) );
                      else

@@ -4,6 +4,8 @@
 #include <kicadopenapi_journal.h>
 #include <kicadopenapi_keepalive.h>
 
+#include <scoped_set_reset.h>
+
 #include <wx/app.h>
 #include <wx/event.h>
 #include <wx/eventfilter.h>
@@ -23,6 +25,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <vector>
 
 
 namespace
@@ -182,6 +185,13 @@ void requestStop( const std::string& aWhy )
 }
 
 
+std::vector<KOPENAPI_NAVIGATION>& navigations()
+{
+    static std::vector<KOPENAPI_NAVIGATION> navigations;
+    return navigations;
+}
+
+
 /// @brief While a job runs: view navigation passes, other input is dropped, Esc stops the job, a
 /// window close is refused and stops it (the window closes when asked again afterwards)
 class JOB_FILTER : public wxEventFilter
@@ -206,6 +216,9 @@ public:
             return Event_Skip;
         }
 
+        if( type == wxEVT_GESTURE_ZOOM || type == wxEVT_GESTURE_PAN )
+            return navigate( aEvent ) ? Event_Processed : Event_Skip;
+
         if( aEvent.GetEventCategory() != wxEVT_CATEGORY_USER_INPUT )
             return Event_Skip;
 
@@ -224,11 +237,30 @@ public:
             || type == wxEVT_MIDDLE_UP || type == wxEVT_MIDDLE_DCLICK || type == wxEVT_ENTER_WINDOW
             || type == wxEVT_LEAVE_WINDOW )
         {
-            return Event_Skip;
+            return navigate( aEvent ) ? Event_Processed : Event_Skip;
         }
+
+        // a drag with the right button pans where the settings say so; it opens no menu
+        if( type == wxEVT_RIGHT_DOWN || type == wxEVT_RIGHT_UP )
+            return navigate( aEvent ) ? Event_Processed : Event_Ignore;
 
         return Event_Ignore;
     }
+
+private:
+    /// @brief True when a canvas took the event; what it dispatches itself passes through here as well
+    bool navigate( wxEvent& aEvent )
+    {
+        if( m_navigating || !wxThread::IsMain() )
+            return false;
+
+        SCOPED_SET_RESET<bool> navigating( m_navigating, true );
+
+        return std::any_of( navigations().begin(), navigations().end(),
+                            [&]( const KOPENAPI_NAVIGATION& n ) { return n.handle( aEvent ); } );
+    }
+
+    bool m_navigating = false;
 };
 
 
@@ -520,6 +552,18 @@ bool KopenapiJobRunning()
 {
     std::lock_guard<std::mutex> lock( g_mutex );
     return g_current != nullptr;
+}
+
+
+void KopenapiAddNavigation( KOPENAPI_NAVIGATION aNavigation )
+{
+    navigations().push_back( std::move( aNavigation ) );
+}
+
+
+const std::vector<KOPENAPI_NAVIGATION>& KopenapiNavigation()
+{
+    return navigations();
 }
 
 

@@ -2,12 +2,15 @@
 /// @brief Editor actions and injected input for the API (see kicadopenapi_editor_input.h).
 #include <kicadopenapi_annotations.h>
 #include <kicadopenapi_editor_input.h>
+#include <kicadopenapi_jobs.h>
 #include <kicadopenapi_keepalive.h>
 #include <kicadopenapi_service.h>
 
 #include <base_units.h>
 #include <class_draw_panel_gal.h>
+#include <core/profile.h>
 #include <eda_draw_frame.h>
+#include <gal/graphics_abstraction_layer.h>
 #include <hotkeys_basic.h>
 #include <kiplatform/ui.h>
 #include <math/util.h>
@@ -19,6 +22,7 @@
 #include <view/wx_view_controls.h>
 
 #include <wx/app.h>
+#include <wx/scopeguard.h>
 #include <wx/utils.h>
 
 #include <algorithm>
@@ -459,11 +463,141 @@ std::string runStep( const TARGET& aTarget, const nlohmann::json& aStep )
 
     return "a step is one of move, click, dclick, down, up, select, drag, key, wait_ms";
 }
+
+
 std::map<EDA_DRAW_FRAME*, KOPENAPI_KEY_HANDLER>& keyHandlers()
 {
     static auto* s_handlers = new std::map<EDA_DRAW_FRAME*, KOPENAPI_KEY_HANDLER>();
     return *s_handlers;
 }
+
+
+/// @brief View navigation on an editor's canvas while a job runs: the view controls move the view and the
+/// canvas repaints right here.  The tools are left out, as a worker may be reading the document
+bool navigateDuringJob( wxEvent& aEvent )
+{
+    auto* window = dynamic_cast<wxWindow*>( aEvent.GetEventObject() );
+    auto* canvas = dynamic_cast<EDA_DRAW_PANEL_GAL*>( window );
+
+    // the OpenGL and Cairo backends are a child window that covers the canvas
+    if( !canvas && window )
+    {
+        canvas = dynamic_cast<EDA_DRAW_PANEL_GAL*>( window->GetParent() );
+
+        if( canvas && dynamic_cast<wxWindow*>( canvas->GetGAL() ) != window )
+            canvas = nullptr;
+    }
+
+    if( !canvas )
+        return false;
+
+    {
+        TOOL_DISPATCHER* dispatcher = canvas->GetEventDispatcher();
+        canvas->SetEventDispatcher( nullptr );
+        wxON_BLOCK_EXIT_OBJ1( *canvas, EDA_DRAW_PANEL_GAL::SetEventDispatcher, dispatcher );
+
+        canvas->ProcessWindowEvent( aEvent );
+    }
+
+    canvas->Refresh();
+
+    if( EDA_DRAW_FRAME* frame = canvas->GetParentEDAFrame() )
+        frame->UpdateStatusBar();
+
+    return true;
+}
+
+
+/// @brief The canvas of the shown editor, the board's first; null when none is shown
+EDA_DRAW_PANEL_GAL* shownCanvas()
+{
+    EDA_DRAW_PANEL_GAL* found = nullptr;
+
+    for( wxWindow* window : wxTopLevelWindows )
+    {
+        auto* frame = dynamic_cast<EDA_DRAW_FRAME*>( window );
+
+        if( frame && frame->IsShown() && frame->GetCanvas() && ( !found || frame->IsType( FRAME_PCB_EDITOR ) ) )
+            found = frame->GetCanvas();
+    }
+
+    return found;
+}
+
+
+void probeInput( KOPENAPI_NAVIGATION::INPUT aInput, bool aForth )
+{
+    EDA_DRAW_PANEL_GAL* canvas = shownCanvas();
+
+    if( !canvas || KIPLATFORM::UI::GetInjectedPointer() )
+        return;
+
+    auto*         backend = dynamic_cast<wxWindow*>( canvas->GetGAL() );
+    wxWindow*     target = backend ? backend : canvas;
+    const wxPoint centre( canvas->GetClientSize().x / 2, canvas->GetClientSize().y / 2 );
+
+    auto send = [&]( wxEventType aType, const wxPoint& aAt, bool aRightHeld )
+    {
+        wxMouseEvent event( aType );
+        event.SetEventObject( target );
+        event.SetPosition( aAt );
+        event.SetRightDown( aRightHeld );
+
+        if( aType == wxEVT_MOUSEWHEEL )
+        {
+            event.m_wheelAxis = wxMOUSE_WHEEL_VERTICAL;
+            event.m_wheelDelta = 120;
+            event.m_wheelRotation = aForth ? 120 : -120;
+            event.m_linesPerAction = 1;
+        }
+
+        target->ProcessWindowEvent( event );
+    };
+
+    if( aInput == KOPENAPI_NAVIGATION::INPUT::WHEEL )
+    {
+        send( wxEVT_MOUSEWHEEL, centre, false );
+        return;
+    }
+
+    // outside a job the tools would take the button too, and open their menu
+    if( !KopenapiJobRunning() )
+        return;
+
+    // the view controls ask the platform where the pointer is
+    const wxPoint                    to = centre + wxPoint( aForth ? 40 : -40, 0 );
+    KIPLATFORM::UI::INJECTED_POINTER pointer;
+    pointer.right = true;
+    pointer.screenPosition = canvas->ClientToScreen( to );
+    KIPLATFORM::UI::SetInjectedPointer( &pointer );
+
+    send( wxEVT_RIGHT_DOWN, centre, true );
+    send( wxEVT_MOTION, to, true );
+    send( wxEVT_RIGHT_UP, to, false );
+
+    KIPLATFORM::UI::SetInjectedPointer( nullptr );
+}
+
+
+std::optional<KOPENAPI_NAVIGATION::VIEW_STATE> shownView()
+{
+    EDA_DRAW_PANEL_GAL* canvas = shownCanvas();
+
+    if( !canvas )
+        return std::nullopt;
+
+    const KIGFX::VIEW& view = *canvas->GetView();
+    return KOPENAPI_NAVIGATION::VIEW_STATE{ { view.GetScale(), view.GetCenter().x, view.GetCenter().y },
+                                            canvas->m_PaintEventCounter->Count() };
+}
+
+
+[[maybe_unused]] const bool g_navigationRegistered = []()
+{
+    KopenapiAddNavigation( { navigateDuringJob, probeInput, shownView } );
+    return true;
+}();
+
 } // namespace
 
 

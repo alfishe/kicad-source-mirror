@@ -27,6 +27,7 @@
 #include <geometry/shape_poly_set.h>
 #include <geometry/shape_segment.h>
 #include <kicadopenapi_jobs.h>
+#include <kicadopenapi_keepalive.h>
 #include <kicadopenapi_util.h>
 #include <pad.h>
 #include <ratsnest/ratsnest_data.h>
@@ -2270,7 +2271,18 @@ static KOPENAPI_RESULT oracleRun( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
 
 static KOPENAPI_RESULT h_pcb_route_oracle( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
 {
-    return oracleRun( aCtx, aArgs, nullptr );
+    std::shared_ptr<PCB_CONTEXT> context = KopenapiPcbContext( aCtx );
+
+    if( !context )
+        return KopenapiNoBoard();
+
+    // changed rules are read here, on the owner: what follows only reads the board
+    if( std::string rulesError; !KopenapiDesignRulesFromDisk( context->GetBoard(), &rulesError ) )
+        return KOPENAPI_RESULT::Error( 422, rulesError );
+
+    KOPENAPI_RESULT result;
+    KopenapiCompute( [&]() { result = oracleRun( aCtx, aArgs, nullptr ); } );
+    return result;
 }
 
 
@@ -2839,20 +2851,24 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
     // 0 every net, a net code that net only (its own copper), 0xFFFF none
     std::vector<std::vector<uint16_t>> ownTrack( classes.size() ), ownVia( classes.size() );
 
-    for( size_t c = 0; c < classes.size(); ++c )
-    {
-        ownTrack[c].assign( cells * L, 0 );
-        ownVia[c].assign( vias ? cells : 0, 0 );
-
-        rasteriseObstacles( board, layers, grid, outline, diag, maxError, classes[c], 0, { PES }, aArgs.value( "zones_yield", true ),
-                [&]( int aOwner, int aLayer, size_t aCell, uint8_t )
+    KopenapiCompute(
+            [&]()
+            {
+                for( size_t c = 0; c < classes.size(); ++c )
                 {
-                    uint16_t& o = aLayer < 0 ? ownVia[c][aCell] : ownTrack[c][(size_t) aLayer * cells + aCell];
-                    const uint16_t v = aOwner > 0 && aOwner < 0xFFFF ? (uint16_t) aOwner : 0xFFFF;
-                    o = o == 0 ? v : ( o == v ? o : 0xFFFF );
-                },
-                &yieldTracks );
-    }
+                    ownTrack[c].assign( cells * L, 0 );
+                    ownVia[c].assign( vias ? cells : 0, 0 );
+
+                    rasteriseObstacles( board, layers, grid, outline, diag, maxError, classes[c], 0, { PES }, aArgs.value( "zones_yield", true ),
+                            [&]( int aOwner, int aLayer, size_t aCell, uint8_t )
+                            {
+                                uint16_t& o = aLayer < 0 ? ownVia[c][aCell] : ownTrack[c][(size_t) aLayer * cells + aCell];
+                                const uint16_t v = aOwner > 0 && aOwner < 0xFFFF ? (uint16_t) aOwner : 0xFFFF;
+                                o = o == 0 ? v : ( o == v ? o : 0xFFFF );
+                            },
+                            &yieldTracks );
+                }
+            } );
 
     if( region.size() > 1 )
     {
@@ -2981,6 +2997,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
 
     std::vector<std::vector<EXIT>> exitsOf( jobs.size() );
 
+    KopenapiCompute( [&]()
     {
         const bool zonesYield = aArgs.value( "zones_yield", true );
 
@@ -3090,7 +3107,7 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                 }
             }
         }
-    }
+    } );
 
     const double buildMs = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - started ).count();
 
@@ -4812,17 +4829,21 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             break;
         }
 
-        // a net with no way within the limits in its window looks past it before it takes one over them
-        if( ( !route( job, 0.f ) || job.over ) && !job.wide && work <= workCap && !halted )
-        {
-            job.wide = true;
-            route( job, 0.f );
-        }
+        KopenapiCompute(
+                [&]()
+                {
+                    // a net with no way within the limits in its window looks past it before it takes one over them
+                    if( ( !route( job, 0.f ) || job.over ) && !job.wide && work <= workCap && !halted )
+                    {
+                        job.wide = true;
+                        route( job, 0.f );
+                    }
+
+                    claim( job, 1 );
+                } );
 
         stopped = halted;
         job.overAlways = job.over > 0;
-
-        claim( job, 1 );
         job.routedAt = ++step;
         routedLast++;
     }
@@ -4988,14 +5009,22 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
             }
 
             std::vector<size_t> before = statesOf( job ), viasBefore = job.viaCells;
-            claim( job, -1 );
-            const auto   netStarted = std::chrono::steady_clock::now();
+            double       netMs = 0;
             const double workBefore = work;
             const int    searchesBefore = searches;
-            route( job, present );
+
+            KopenapiCompute(
+                    [&]()
+                    {
+                        claim( job, -1 );
+                        const auto netStarted = std::chrono::steady_clock::now();
+                        route( job, present );
+                        netMs = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - netStarted ).count();
+                        claim( job, 1 );
+                    } );
+
             stopped = halted;
             job.overAlways = job.overAlways && job.over > 0;
-            const double netMs = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - netStarted ).count();
 
             if( netMs > slowestMs )
             {
@@ -5006,7 +5035,6 @@ static KOPENAPI_RESULT h_pcb_route_oracle_joint( KOPENAPI_CONTEXT& aCtx, const n
                             { "sharing", job.conflicts } };
             }
 
-            claim( job, 1 );
             job.routedAt = ++step;
             routedLast++;
 

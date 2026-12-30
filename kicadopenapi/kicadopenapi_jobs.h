@@ -12,9 +12,15 @@
 #include <kicommon.h>
 #include <kicadopenapi_registry.h>
 
+#include <array>
 #include <chrono>
 #include <functional>
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
+
+class wxEvent;
 
 
 /// @brief At a safe point of a call that runs as a job: records the progress (phase, aDone of
@@ -81,6 +87,40 @@ KICOMMON_API void KopenapiStopAll( const std::string& aWhy );
 
 /// @brief A job runs now (its input filter is installed).  Any thread
 KICOMMON_API bool KopenapiJobRunning();
+
+/// @brief An editor kiface's canvases as the job's input filter and the main-loop probe reach them.
+/// Main thread
+struct KOPENAPI_NAVIGATION
+{
+    /// While a job runs, view navigation (wheel, magnify, touch gestures, pointer moves, middle and right button)
+    /// is offered here first: a kiface that knows the window moves the view and repaints before it
+    /// returns, without the editor's tools, and answers true.  Needed where a canvas only posts its
+    /// mouse events: a yield that leaves wx's own queue alone would hold them until the job's next
+    /// safe point
+    std::function<bool( wxEvent& aEvent )> handle;
+
+    enum class INPUT
+    {
+        WHEEL,
+        RIGHT_DRAG
+    };
+
+    /// Probe: one input to the shown editor's canvas, by the way a real one takes (the wheel one notch, a
+    /// drag some pixels, only while a job runs; aForth: the direction)
+    std::function<void( INPUT aInput, bool aForth )> input;
+
+    struct VIEW_STATE
+    {
+        std::array<double, 3> at{};   ///< zoom and centre
+        unsigned long long    paints = 0;
+    };
+
+    /// Probe: that canvas' view and the paints so far; nullopt: none shown
+    std::function<std::optional<VIEW_STATE>()> view;
+};
+
+KICOMMON_API void KopenapiAddNavigation( KOPENAPI_NAVIGATION aNavigation );
+KICOMMON_API const std::vector<KOPENAPI_NAVIGATION>& KopenapiNavigation();
 
 /// @brief An API call or job runs now (no one to answer a question in a dialog).  Any thread
 KICOMMON_API bool KopenapiCallActive();
