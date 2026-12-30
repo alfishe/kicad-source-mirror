@@ -260,21 +260,30 @@ static KOPENAPI_RESULT h_pcb_silk_tidy( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 
         OBSTACLES obs = collect( board, bottom, gap, moving );
 
+        // Texts that stay are in the way of every text placed below
+        std::vector<FOOTPRINT*> toPlace;
+
         for( FOOTPRINT* fp : order )
         {
             if( fp->IsFlipped() != bottom )
                 continue;
 
+            if( onlyBad && problems( obs, &fp->Reference() ).empty() )
+            {
+                obs.silk.push_back( inkBox( &fp->Reference() ).GetInflated( gap ) );
+                kept++;
+            }
+            else
+            {
+                toPlace.push_back( fp );
+            }
+        }
+
+        for( FOOTPRINT* fp : toPlace )
+        {
             PCB_FIELD&               ref = fp->Reference();
             nlohmann::json           why;
             std::vector<std::string> before = problems( obs, &ref, aArgs.value( "explain", false ) ? &why : nullptr );
-
-            if( onlyBad && before.empty() )
-            {
-                obs.silk.push_back( inkBox( &ref ).GetInflated( gap ) );
-                kept++;
-                continue;
-            }
 
             const SHAPE_POLY_SET& crt = fp->GetCourtyard( bottom ? B_CrtYd : F_CrtYd );
             const BOX2I           body = crt.OutlineCount() ? crt.BBox() : fp->GetBoundingBox( false );
@@ -1108,7 +1117,7 @@ static KOPENAPI_RESULT h_pcb_silk_fit( KOPENAPI_CONTEXT& aCtx, const nlohmann::j
     double       minScale = thickness > 0 ? minStroke / thickness : 0.0;
 
     if( isText )
-        minScale = std::max( { minScale, minHeight / size, minHeight / width } );
+        minScale = std::max( minScale, minHeight / size );
 
     const double maxScale = std::max( aArgs.value( "max_scale", 1.0 ), 1e-3 );
     const int    gap = iu( std::max( 0.0, aArgs.value( "gap_mm", 0.5 ) ) );

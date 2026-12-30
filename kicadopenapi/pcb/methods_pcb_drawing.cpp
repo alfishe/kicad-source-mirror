@@ -577,10 +577,26 @@ static KOPENAPI_RESULT h_pcb_text_update( KOPENAPI_CONTEXT& aCtx, const nlohmann
         found = drawingsByUuid( context->GetBoard(), nlohmann::json::array( { aArgs.value( "uuid", std::string() ) } ), missing );
         t = found.empty() ? nullptr : dynamic_cast<PCB_TEXT*>( found.front() );
 
+        // a text of a footprint, as pcb_drc names it
+        for( FOOTPRINT* fp : context->GetBoard()->Footprints() )
+        {
+            for( BOARD_ITEM* item : fp->GraphicalItems() )
+            {
+                if( !t && str( item->m_Uuid.AsString() ) == aArgs.value( "uuid", std::string() ) )
+                {
+                    t = dynamic_cast<PCB_TEXT*>( item );
+                    found.push_back( fp );
+                }
+            }
+        }
+
         if( !t )
-            return KOPENAPI_RESULT::Error( 404, "uuid: a board text (pcb_drawing_list kind text), or ref (+ field) for a "
-                                                "footprint's reference / value" );
+            return KOPENAPI_RESULT::Error( 404, "uuid: a text of the board (pcb_drawing_list kind text) or of a footprint "
+                                                "(pcb_drc names it), or ref (+ field) for a reference / value" );
     }
+
+    if( aArgs.contains( "visible" ) && t->Type() != PCB_FIELD_T )
+        return KOPENAPI_RESULT::Error( 422, "visible: only a footprint's fields can be hidden; delete or move this text" );
 
     if( std::optional<KOPENAPI_RESULT> refused = lockedRefusal( found, aArgs ) )
         return *refused;
@@ -665,7 +681,7 @@ KOPENAPI_REGISTER( "pcb_items_move",
                    false, h_pcb_items_move );
 
 KOPENAPI_REGISTER( "pcb_text_update",
-                   "Edit a board text by uuid, or a footprint's reference / value (ref, field): text, visible, "
+                   "Edit a text of the board or of a footprint by uuid, or a footprint's reference / value (ref, field): text, visible, "
                    "position (x_mm / y_mm or dx_mm / dy_mm), height "
                    "(size_mm keeps the glyph proportions and stroke ratio), glyph width (narrower / wider), "
                    "stroke, angle, bold; answers its boxes (check with pcb_silk_fit / pcb_drc)",

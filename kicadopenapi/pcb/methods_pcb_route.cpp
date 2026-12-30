@@ -24755,6 +24755,19 @@ std::vector<PCB_TRACK*> selectTracks( BOARD* aBoard, const nlohmann::json& aArgs
 
         const std::vector<PCB_TRACK*> path = copperBetween( aBoard, *a, *z );
         between = std::set<PCB_TRACK*>( path.begin(), path.end() );
+
+        // joined where no end point lies on the other item, e.g. a track whose copper only reaches a pad's corner
+        if( between->empty() )
+        {
+            aBoard->BuildConnectivity();
+            aBoard->GetConnectivity()->RecalculateRatsnest();
+
+            for( const KIID& id : copperPath( aBoard, *a, *z ).items )
+            {
+                if( PCB_TRACK* track = dynamic_cast<PCB_TRACK*>( aBoard->ResolveItem( id, true ) ) )
+                    between->insert( track );
+            }
+        }
     }
 
     if( aArgs.contains( "region" ) && !regionOf( aArgs ) )
