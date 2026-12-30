@@ -772,6 +772,17 @@ nlohmann::json mergeConflicts( BOARD* aBoard, const nlohmann::json& aBefore, con
 }
 
 
+/// @brief copper_conflicts cut to the limit: copper that stays before pour fills a refill moves away
+void capConflicts( nlohmann::json& aOut, const KOPENAPI_LIST_CAP& aCap )
+{
+    if( aOut.contains( "copper_conflicts" ) )
+    {
+        aCap.PutPreferring( aOut, "copper_conflicts", aOut["copper_conflicts"],
+                            []( const nlohmann::json& aRow ) { return aRow.value( "kind", std::string() ) != "zone"; } );
+    }
+}
+
+
 /// @brief on_copper for moved footprints, before their commit is pushed: refuse (true: the caller
 /// reverts), rip (the unlocked conflicting tracks / vias removed in the same commit, listed in
 /// aOut.ripped; their nets in aRippedNets), report (nothing here)
@@ -1178,9 +1189,13 @@ nlohmann::json placementReport( BOARD* aBoard, const std::set<const FOOTPRINT*>*
     double airwires = 0;
     int    edgesCount = 0;
 
-    for( int net = 1; net < (int) aBoard->GetNetCount(); ++net )
+    // the codes have gaps after a netlist update: the highest one may lie past the number of nets
+    for( const NETINFO_ITEM* net : aBoard->GetNetInfo() )
     {
-        if( RN_NET* rn = connectivity->GetRatsnestForNet( net ) )
+        if( net->GetNetCode() <= 0 )
+            continue;
+
+        if( RN_NET* rn = connectivity->GetRatsnestForNet( net->GetNetCode() ) )
         {
             for( const CN_EDGE& edge : rn->GetEdges() )
             {
@@ -6222,6 +6237,7 @@ static KOPENAPI_RESULT h_pcb_footprint_move( KOPENAPI_CONTEXT& aCtx, const nlohm
     }
 
     report["moved"] = placed;
+    capConflicts( report, KOPENAPI_LIST_CAP( aArgs ) );
     return KOPENAPI_RESULT::Ok( report );
 }
 
@@ -7209,6 +7225,8 @@ static KOPENAPI_RESULT h_pcb_place_group( KOPENAPI_CONTEXT& aCtx, const nlohmann
     if( !out["check"]["copper_conflicts"].empty() )
         out["check"]["ok"] = false;
 
+    capConflicts( out["check"], KOPENAPI_LIST_CAP( aArgs ) );
+
     if( out.contains( "ripped" ) )
         out["opened"] = openedByRip( board, rippedNets );
 
@@ -7252,7 +7270,7 @@ static nlohmann::json placeGroupSchema()
     props["on_copper"] = nlohmann::json::parse( R"json({"type":"string","enum":["report","refuse","rip"],"default":"report","description":"the moved pads under or within clearance (DRC rules) of other nets' tracks, vias, pads or zone fills: report lists them as copper_conflicts (ok false); refuse moves nothing (applied false, the conflicts listed); rip removes the conflicting unlocked tracks and vias in the same undo step (ripped) and lists the connections that opened (opened); zone fills are listed, refill with pcb_zones_fill"})json" );
     props["dry_run"] = { { "type", "boolean" }, { "default", false } };
 
-    return { { "type", "object" }, { "properties", props } };
+    return KOPENAPI_LIST_CAP::Schema( { { "type", "object" }, { "properties", props } } );
 }
 
 
@@ -7468,7 +7486,7 @@ KOPENAPI_REGISTER( "pcb_footprint_move",
                    "and vias stay where they are: copper that ended on a moved pad and now sits on a pad of another "
                    "net is listed in shorts_created (ok false), copper no pad of its net holds any more in "
                    "dangling_at_pads (each with was_on REF.PAD); rip_attached: true removes it in the same step)",
-                   R"json({"type":"object","required":["moves"],"properties":{
+                   KOPENAPI_LIST_CAP::Schema( R"json({"type":"object","required":["moves"],"properties":{
                         "moves":{"type":"array","items":{"type":"object","required":["ref"],"properties":{
                             "ref":{"type":"string"},"x_mm":{"type":"number"},"y_mm":{"type":"number"},
                             "with":{"type":"array","items":{"type":"string"},"description":"references that keep their place relative to this footprint: they turn about its origin and shift with it (a placed block moves as one)"},
@@ -7486,7 +7504,7 @@ KOPENAPI_REGISTER( "pcb_footprint_move",
                         "override_locks":{"type":"boolean","default":false},
                         "on_copper":{"type":"string","enum":["report","refuse","rip"],"default":"report","description":"the moved pads under or within clearance (DRC rules) of other nets' tracks, vias, pads or zone fills: report lists them as copper_conflicts (ok false); refuse moves nothing (applied false, the conflicts listed); rip removes the conflicting unlocked tracks and vias in the same undo step (ripped) and lists the connections that opened (opened); zone fills are listed, refill with pcb_zones_fill"},
                         "rip_attached":{"type":"boolean","default":false,"description":"remove the tracks and vias that ended on the moved parts' pads (they stay where the pads were) in the same undo step: ripped_attached (locked ones kept: attached_locked)"},
-                        "report":{"type":"string","enum":["moved","full","none"],"default":"moved","description":"placement check in the answer: for the footprints moved (overlaps with any part, outside the board, connector facing; ratsnest of the whole board), the whole board, or none"}}})json"_json,
+                        "report":{"type":"string","enum":["moved","full","none"],"default":"moved","description":"placement check in the answer: for the footprints moved (overlaps with any part, outside the board, connector facing; ratsnest of the whole board), the whole board, or none"}}})json"_json ),
                    false, h_pcb_footprint_move );
 
 KOPENAPI_REGISTER( "pcb_placement_check",

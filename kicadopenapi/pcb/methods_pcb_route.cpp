@@ -4291,6 +4291,15 @@ nlohmann::json wallItem( BOARD* aBoard, int aOwner, const VECTOR2I& aAt, PCB_LAY
             if( item->IsOnLayer( Edge_Cuts ) )
                 consider( item, item->GetEffectiveShape( Edge_Cuts ), { { "edge", true } } );
         }
+
+        for( FOOTPRINT* fp : aBoard->Footprints() )
+        {
+            for( BOARD_ITEM* item : fp->GraphicalItems() )
+            {
+                if( item->Type() == PCB_SHAPE_T && item->IsOnLayer( Edge_Cuts ) )
+                    consider( item, item->GetEffectiveShape( Edge_Cuts ), { { "edge", true }, { "ref", str( fp->GetReference() ) } } );
+            }
+        }
     }
 
     if( out.is_null() && aOwner > 0 )
@@ -7459,12 +7468,13 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
 
     std::vector<GAP> gaps;
 
-    for( int code = 1; code < (int) board->GetNetCount(); ++code )
+    // the codes have gaps after a netlist update: the highest one may lie past the number of nets
+    for( NETINFO_ITEM* info : board->GetNetInfo() )
     {
-        RN_NET*       rn = connectivity->GetRatsnestForNet( code );
-        NETINFO_ITEM* info = board->FindNet( code );
+        const int code = info->GetNetCode();
+        RN_NET*   rn = code > 0 ? connectivity->GetRatsnestForNet( code ) : nullptr;
 
-        if( !rn || !info )
+        if( !rn )
             continue;
 
         const std::string name = str( UnescapeString( info->GetNetname() ) );
@@ -13795,6 +13805,32 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
         return {};
     };
 
+    // the call's nets' tracks that led nowhere before it (a line cut for a reroute): a way that ended on one and
+    // is taken up leaves it as it was
+    std::set<KIID> hungAtStart;
+
+    if( qualityGate && !dryRun )
+    {
+        std::set<int> netsOfCall;
+
+        for( const JOB& job : jobs )
+        {
+            if( job.from )
+                netsOfCall.insert( job.from->GetNetCode() );
+        }
+
+        const std::shared_ptr<CONNECTIVITY_DATA> conn = board->GetConnectivity();
+
+        for( PCB_TRACK* track : board->Tracks() )
+        {
+            if( track->Type() == PCB_TRACE_T && netsOfCall.count( track->GetNetCode() )
+                && conn->TestTrackEndpointDangling( track, true ) )
+            {
+                hungAtStart.insert( track->m_Uuid );
+            }
+        }
+    }
+
     // the copper only connection aIndex uses taken up; false when there is none (the way is other pads' too)
     auto takeUpWay = [&]( size_t aIndex, const COPPER_PATH& aPath ) -> bool
     {
@@ -13862,7 +13898,7 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
             return false;
         };
 
-        std::set<KIID> hungBefore;
+        std::set<KIID> hungBefore = hungAtStart;
 
         for( PCB_TRACK* track : board->Tracks() )
         {
@@ -22993,6 +23029,52 @@ static KOPENAPI_RESULT pcbStitch( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
     std::set<std::pair<int, int>> bad;
     std::map<BOARD_CONNECTED_ITEM*, nlohmann::json> misses;   // ends still without a via, and why
 
+    // pads: the given ones on the piece of pour an open connection starts from (aAt on aZone), by piece: the
+    // connection names the pour, not the pad it cuts off
+    using POUR_PIECE = std::tuple<const ZONE*, int, int>;   // zone, layer, outline
+
+    auto givenOnPour = [&]( const ZONE* aZone, const VECTOR2I& aAt )
+    {
+        std::map<POUR_PIECE, std::vector<PAD*>> out;
+
+        for( PCB_LAYER_ID l : aZone->GetLayerSet().CuStack() )
+        {
+            if( !aZone->HasFilledPolysForLayer( l ) )
+                continue;
+
+            const std::shared_ptr<SHAPE_POLY_SET>& poly = aZone->GetFilledPolysList( l );
+
+            for( int o = 0; o < poly->OutlineCount(); ++o )
+            {
+                if( !poly->Contains( aAt, o, board->GetDesignSettings().m_MaxError ) )
+                    continue;
+
+                SHAPE_POLY_SET piece;
+                piece.AddOutline( poly->COutline( o ) );
+
+                for( int h = 0; h < poly->HoleCount( o ); ++h )
+                    piece.AddHole( poly->CHole( o, h ) );
+
+                for( const PAD* pad : only )
+                {
+                    if( pad->GetLayerSet().CuStack().size() == 1 && pad->IsOnLayer( l )
+                        && piece.Collide( pad->GetEffectiveShape( l ).get(), 0 ) )
+                    {
+                        out[{ aZone, (int) l, o }].push_back( const_cast<PAD*>( pad ) );
+                    }
+                }
+            }
+        }
+
+        for( auto& [piece, pads] : out )
+        {
+            std::sort( pads.begin(), pads.end(), []( const PAD* a, const PAD* b )
+                       { return stitchedFor( const_cast<PAD*>( a ) ) < stitchedFor( const_cast<PAD*>( b ) ); } );
+        }
+
+        return out;
+    };
+
     std::set<const PAD*> reusedPins;
 
     for( const auto& [pad, dir] : outward )
@@ -23015,6 +23097,8 @@ static KOPENAPI_RESULT pcbStitch( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
 
         // Loose ends: anchors of the net's open connections that sit on one layer only
         std::vector<std::pair<BOARD_CONNECTED_ITEM*, VECTOR2I>> ends;
+        std::map<BOARD_CONNECTED_ITEM*, POUR_PIECE>             pieceOf;
+        std::set<POUR_PIECE>                                    joinedPieces;   // one via joins a piece
 
         if( RN_NET* rn = board->GetConnectivity()->GetRatsnestForNet( net->GetNetCode() ) )
         {
@@ -23026,6 +23110,20 @@ static KOPENAPI_RESULT pcbStitch( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
                         continue;
 
                     BOARD_CONNECTED_ITEM* item = anchor->Parent();
+
+                    if( !only.empty() && item->Type() == PCB_ZONE_T )
+                    {
+                        for( const auto& [piece, pads] : givenOnPour( static_cast<ZONE*>( item ), anchor->Pos() ) )
+                        {
+                            for( PAD* pad : pads )
+                            {
+                                if( pieceOf.emplace( pad, piece ).second )
+                                    ends.emplace_back( pad, pad->GetPosition() );
+                            }
+                        }
+
+                        continue;
+                    }
 
                     if( item->GetLayerSet().CuStack().size() == 1 || item->Type() == PCB_ZONE_T )
                         ends.emplace_back( item, anchor->Pos() );
@@ -23054,6 +23152,12 @@ static KOPENAPI_RESULT pcbStitch( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
 
             if( done.count( item ) && item->Type() != PCB_ZONE_T )
                 continue;
+
+            if( auto piece = pieceOf.find( item ); piece != pieceOf.end() && joinedPieces.count( piece->second ) )
+            {
+                misses.erase( item );
+                continue;
+            }
 
             if( !only.empty() )
             {
@@ -23826,6 +23930,20 @@ static KOPENAPI_RESULT pcbStitch( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
                     }
                 }
 
+                if( ok )
+                {
+                    if( auto piece = pieceOf.find( item ); piece != pieceOf.end() )
+                    {
+                        joinedPieces.insert( piece->second );
+
+                        for( const auto& [other, where] : pieceOf )
+                        {
+                            if( where == piece->second )
+                                misses.erase( other );
+                        }
+                    }
+                }
+
                 if( !ok )
                 {
                     int underCount = 0, escapeCount = 0;
@@ -24007,6 +24125,75 @@ static KOPENAPI_RESULT pcbStitch( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
 
     KopenapiKeepUiAlive();
 
+    // given pads still cut off that no row above names
+    nlohmann::json stillOpen = nlohmann::json::array();
+
+    auto joinsLayers = [&]( const POUR_PIECE& aPiece )
+    {
+        const auto& [zone, layer, outline] = aPiece;
+        const std::shared_ptr<SHAPE_POLY_SET>& poly = zone->GetFilledPolysList( (PCB_LAYER_ID) layer );
+
+        for( PCB_TRACK* t : board->Tracks() )
+        {
+            if( t->Type() == PCB_VIA_T && t->GetNetCode() == net->GetNetCode() && poly->Contains( t->GetPosition(), outline ) )
+                return true;
+        }
+
+        for( FOOTPRINT* fp : board->Footprints() )
+        {
+            for( PAD* pad : fp->Pads() )
+            {
+                if( pad->GetNetCode() == net->GetNetCode() && pad->GetLayerSet().CuStack().size() > 1
+                    && poly->Collide( pad->GetEffectiveShape( (PCB_LAYER_ID) layer ).get(), 0 )
+                    && poly->COutline( outline ).BBox().Intersects( pad->GetBoundingBox() ) )
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    };
+
+    if( RN_NET* rn = only.empty() ? nullptr : board->GetConnectivity()->GetRatsnestForNet( net->GetNetCode() ) )
+    {
+        std::set<PAD*> open;
+
+        for( const CN_EDGE& edge : rn->GetEdges() )
+        {
+            for( const std::shared_ptr<const CN_ANCHOR>& anchor : { edge.GetSourceNode(), edge.GetTargetNode() } )
+            {
+                if( !anchor )
+                    continue;
+
+                BOARD_CONNECTED_ITEM* item = anchor->Parent();
+
+                if( item->Type() == PCB_PAD_T && only.count( static_cast<PAD*>( item ) ) )
+                    open.insert( static_cast<PAD*>( item ) );
+
+                if( item->Type() != PCB_ZONE_T )
+                    continue;
+
+                for( const auto& [piece, pads] : givenOnPour( static_cast<ZONE*>( item ), anchor->Pos() ) )
+                {
+                    // a piece with a way to the other layers is the end the cut off ones are to be joined to
+                    if( !joinsLayers( piece ) )
+                        open.insert( pads.begin(), pads.end() );
+                }
+            }
+        }
+
+        for( PAD* pad : open )
+        {
+            if( misses.count( pad ) && !done.count( pad ) )
+                continue;
+
+            stillOpen.push_back( { { "for", stitchedFor( pad ) },
+                                   { "at_mm", { toMm( pad->GetPosition().x ), toMm( pad->GetPosition().y ) } },
+                                   { "reason", "its piece of the pour is still cut off from the rest of the net" } } );
+        }
+    }
+
     nlohmann::json answer = { { "net", str( netName ) },
                                   { "pair_lanes", pairLanes },
                                   { "pair_lanes_none", pairLanesNone },
@@ -24025,6 +24212,9 @@ static KOPENAPI_RESULT pcbStitch( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
                                             if( !done.count( item ) )
                                                 out.push_back( why );
                                         }
+
+                                        for( const nlohmann::json& row : stillOpen )
+                                            out.push_back( row );
 
                                         std::sort( out.begin(), out.end(), []( const nlohmann::json& x, const nlohmann::json& y )
                                                    { return x.dump() < y.dump(); } );
@@ -25919,20 +26109,82 @@ static KOPENAPI_RESULT h_pcb_tracks_cleanup( KOPENAPI_CONTEXT& aCtx, const nlohm
         }
     }
 
-    board->BuildConnectivity();
-
-    BOARD_COMMIT                               commit( context->GetToolManager() );
-    TRACKS_CLEANER                             cleaner( board, commit );
-    std::vector<std::shared_ptr<CLEANUP_ITEM>> found;
-
-    if( !netCodes.empty() )
+    // what the items were: the cleaner takes them off the board
+    struct WAS
     {
-        cleaner.SetFilter( [&]( BOARD_CONNECTED_ITEM* aItem ) { return !netCodes.count( aItem->GetNetCode() ); } );
+        std::string net;
+        VECTOR2I    at;
+        bool        via;
+        double      length;
+        std::string layer;
+        BOX2I       box;
+    };
+
+    std::map<KIID, WAS> was;
+
+    for( PCB_TRACK* t : board->Tracks() )
+    {
+        was[t->m_Uuid] = { str( UnescapeString( t->GetNetname() ) ), t->GetPosition(), t->Type() == PCB_VIA_T,
+                           t->Type() == PCB_VIA_T ? 0.0 : t->GetLength(),
+                           t->Type() == PCB_VIA_T ? std::string( "via" ) : str( board->GetLayerName( t->GetLayer() ) ),
+                           t->GetBoundingBox() };
     }
 
-    cleaner.CleanupBoard( dryRun, &found, aArgs.value( "shorting", false ), aArgs.value( "redundant_vias", true ),
-                          aArgs.value( "merge_segments", false ), aArgs.value( "dangling_tracks", true ),
-                          aArgs.value( "tracks_in_pads", false ), aArgs.value( "dangling_vias", true ) );
+    auto openByNet = [&]()
+    {
+        board->BuildConnectivity();
+        board->GetConnectivity()->RecalculateRatsnest();
+        std::map<int, size_t> open;
+
+        for( const NETINFO_ITEM* info : board->GetNetInfo() )
+        {
+            if( const RN_NET* rn = board->GetConnectivity()->GetRatsnestForNet( info->GetNetCode() ) )
+                open[info->GetNetCode()] = rn->GetEdges().size();
+        }
+
+        return open;
+    };
+
+    // KiCad's cleaner takes out a via on one layer that is the only joint of the tracks ending in it, and then
+    // the tracks: a net it opens is left out of it and swept with bridges instead
+    std::map<int, size_t>                      openBefore = openByNet();
+    std::set<int>                              swept;
+    std::unique_ptr<BOARD_COMMIT>              commitHolder;
+    std::vector<std::shared_ptr<CLEANUP_ITEM>> found;
+    const bool                                 shorting = aArgs.value( "shorting", false );
+
+    for( bool again = true; again; )
+    {
+        again = false;
+        found.clear();
+        commitHolder = std::make_unique<BOARD_COMMIT>( context->GetToolManager() );
+        TRACKS_CLEANER cleaner( board, *commitHolder );
+        cleaner.SetFilter( [&]( BOARD_CONNECTED_ITEM* aItem )
+                           {
+                               return ( !netCodes.empty() && !netCodes.count( aItem->GetNetCode() ) ) || swept.count( aItem->GetNetCode() );
+                           } );
+        cleaner.CleanupBoard( false, &found, shorting, aArgs.value( "redundant_vias", true ),
+                              aArgs.value( "merge_segments", false ), aArgs.value( "dangling_tracks", true ),
+                              aArgs.value( "tracks_in_pads", false ), aArgs.value( "dangling_vias", true ) );
+
+        // shorting copper joins nets: taking it out opens what it joined
+        if( shorting )
+            break;
+
+        for( const auto& [code, open] : openByNet() )
+        {
+            if( open > openBefore[code] && swept.insert( code ).second )
+                again = true;
+        }
+
+        if( again )
+        {
+            commitHolder->Revert();
+            board->BuildConnectivity();
+        }
+    }
+
+    BOARD_COMMIT& commit = *commitHolder;
 
     static const std::map<int, std::string> kinds = {
         { CLEANUP_SHORTING_TRACK, "shorting_track" }, { CLEANUP_SHORTING_VIA, "shorting_via" },
@@ -25943,8 +26195,9 @@ static KOPENAPI_RESULT h_pcb_tracks_cleanup( KOPENAPI_CONTEXT& aCtx, const nlohm
 
     nlohmann::json counts = nlohmann::json::object();
     nlohmann::json items = nlohmann::json::array();
-    std::vector<PCB_TRACK*>               touched;
     std::map<std::string, nlohmann::json> byNet;
+    nlohmann::json                        byLayer = nlohmann::json::object();
+    std::optional<BOX2I>                  box;
 
     for( const std::shared_ptr<CLEANUP_ITEM>& item : found )
     {
@@ -25953,28 +26206,36 @@ static KOPENAPI_RESULT h_pcb_tracks_cleanup( KOPENAPI_CONTEXT& aCtx, const nlohm
         counts[kind] = counts.value( kind, 0 ) + 1;
         nlohmann::json entry = { { "kind", kind }, { "uuid", str( item->GetMainItemID().AsString() ) } };
 
-        if( BOARD_ITEM* b = board->ResolveItem( item->GetMainItemID(), true ) )
+        if( auto w = was.find( item->GetMainItemID() ); w != was.end() )
         {
-            const std::string netName = b->IsConnected() ? str( static_cast<BOARD_CONNECTED_ITEM*>( b )->GetNetname() ) : "";
-            entry["net"] = netName;
-            entry["at_mm"] = { pcbIUScale.IUTomm( b->GetPosition().x ), pcbIUScale.IUTomm( b->GetPosition().y ) };
+            entry["net"] = w->second.net;
+            entry["at_mm"] = { toMm( w->second.at.x ), toMm( w->second.at.y ) };
+            nlohmann::json& n = byNet[w->second.net];
 
-            if( PCB_TRACK* t = dynamic_cast<PCB_TRACK*>( b ) )
+            if( n.is_null() )
+                n = { { "tracks", 0 }, { "vias", 0 }, { "length_mm", 0.0 } };
+
+            if( w->second.via )
             {
-                touched.push_back( t );
-                nlohmann::json& n = byNet[str( UnescapeString( t->GetNetname() ) )];
-
-                if( n.is_null() )
-                    n = { { "tracks", 0 }, { "vias", 0 }, { "length_mm", 0.0 } };
-
-                if( t->Type() == PCB_VIA_T )
-                    n["vias"] = n["vias"].get<int>() + 1;
-                else
-                {
-                    n["tracks"] = n["tracks"].get<int>() + 1;
-                    n["length_mm"] = n["length_mm"].get<double>() + toMm( t->GetLength() );
-                }
+                n["vias"] = n["vias"].get<int>() + 1;
             }
+            else
+            {
+                n["tracks"] = n["tracks"].get<int>() + 1;
+                n["length_mm"] = n["length_mm"].get<double>() + toMm( w->second.length );
+            }
+
+            nlohmann::json& l = byLayer[w->second.layer];
+
+            if( l.is_null() )
+                l = nlohmann::json::object();
+
+            l["count"] = l.value( "count", 0 ) + 1;
+
+            if( !w->second.via )
+                l["length_mm"] = std::round( ( l.value( "length_mm", 0.0 ) + toMm( w->second.length ) ) * 1000 ) / 1000;
+
+            box = box ? box->Merge( w->second.box ) : w->second.box;
         }
 
         items.push_back( entry );
@@ -25985,13 +26246,55 @@ static KOPENAPI_RESULT h_pcb_tracks_cleanup( KOPENAPI_CONTEXT& aCtx, const nlohm
 
     if( refilledFirst )
         out["zones_refilled_first"] = true;
-    bulkSummary( out, cap, touched, byNet );
+    bulkSummary( out, cap, {}, byNet );
+    out["by_layer"] = byLayer;
+
+    if( box )
+        out["bbox_mm"] = { toMm( box->GetLeft() ), toMm( box->GetTop() ), toMm( box->GetRight() ), toMm( box->GetBottom() ) };
+
     cap.Put( out, "items", std::move( items ) );
 
-    if( dryRun || commit.Empty() )
-        return KOPENAPI_RESULT::Ok( out );
+    if( !swept.empty() )
+    {
+        nlohmann::json names = nlohmann::json::array();
 
-    commit.Push( _( "Board Cleanup (API)" ) );
+        for( int code : swept )
+            names.push_back( str( UnescapeString( board->FindNet( code )->GetNetname() ) ) );
+
+        out["bridged_nets_count"] = names.size();
+        cap.Put( out, "bridged_nets", std::move( names ) );
+    }
+
+    if( dryRun || ( commit.Empty() && swept.empty() ) )
+    {
+        commit.Revert();
+        board->BuildConnectivity();
+        board->GetConnectivity()->RecalculateRatsnest();
+        return KOPENAPI_RESULT::Ok( out );
+    }
+
+    if( commit.Empty() )
+        commit.Revert();
+    else
+        commit.Push( _( "Board Cleanup (API)" ) );
+
+    if( !swept.empty() )
+    {
+        const bool        tracks = aArgs.value( "dangling_tracks", true );
+        const bool        vias = aArgs.value( "dangling_vias", true );
+        std::vector<KIID> pieces;
+
+        for( PCB_TRACK* t : board->Tracks() )
+        {
+            if( swept.count( t->GetNetCode() ) )
+                pieces.push_back( t->m_Uuid );
+        }
+
+        STUB_SWEEP state;
+        sweepDangling( board, context->GetToolManager(), pieces, swept,
+                       [&]( PCB_TRACK* aTrack ) { return aTrack->Type() == PCB_VIA_T ? !vias : !tracks; }, true, state );
+        out["bridged_removed"] = state.removed;
+    }
 
     if( aArgs.value( "refill_zones", false ) )
     {
@@ -26019,7 +26322,7 @@ static KOPENAPI_RESULT h_pcb_tracks_cleanup( KOPENAPI_CONTEXT& aCtx, const nlohm
 }
 
 
-static KOPENAPI_RESULT h_pcb_track_add( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
+static KOPENAPI_RESULT addOneTrack( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
 {
     std::shared_ptr<PCB_CONTEXT> context = KopenapiPcbContext( aCtx );
 
@@ -26479,7 +26782,7 @@ static KOPENAPI_RESULT h_pcb_via_add( KOPENAPI_CONTEXT& aCtx, const nlohmann::js
     const std::string other = aArgs.value( "layer", std::string( "F.Cu" ) ) == "B.Cu" ? "F.Cu" : "B.Cu";
     args["points"] = nlohmann::json::array( { { { "at", at }, { "via", other } } } );
 
-    return h_pcb_track_add( aCtx, args );
+    return addOneTrack( aCtx, args );
 }
 
 
@@ -29812,6 +30115,8 @@ KOPENAPI_REGISTER( "pcb_tracks_update",
 KOPENAPI_REGISTER( "pcb_tracks_cleanup",
                    "Board cleanup as KiCad's Cleanup Tracks & Vias, in one undo step: dangling tracks and vias "
                    "(ends that reach nothing, repeated until none is left), vias inside a pad or another via, "
+                   "no net left with more open connections than it had: one the cleaner would open (a via on one layer that is the joint of its tracks) "
+                   "is swept piece by piece instead, bridges in the via's place, further undo steps (bridged_nets, bridged_removed), "
                    "and on request shorting copper, collinear segments merged, tracks inside pads; net / nets "
                    "limit it; zone fills that are not current are refilled first (refill_first). Answers counts per kind, per net and per layer, the box, the first items (uuid, "
                    "net, where; list_limit, full: true for all); dry_run changes nothing",
@@ -29829,6 +30134,68 @@ KOPENAPI_REGISTER( "pcb_tracks_cleanup",
                         "dry_run":{"type":"boolean","default":false}}})json"_json ),
                    false, h_pcb_tracks_cleanup, 300 );
 
+/// @brief pcb_track_add; tracks: several one after another, each guarded against the ones before it, the pours
+/// refilled once
+static KOPENAPI_RESULT h_pcb_track_add( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
+{
+    if( !aArgs.contains( "tracks" ) )
+        return addOneTrack( aCtx, aArgs );
+
+    if( !aArgs["tracks"].is_array() || aArgs["tracks"].empty() )
+        return KOPENAPI_RESULT::Error( 400, "tracks: a list of {from / to / net, points, ...}" );
+
+    if( aArgs.value( "dry_run", false ) )
+        return KOPENAPI_RESULT::Error( 400, "tracks: no dry_run (each track is checked against the ones laid before it)" );
+
+    nlohmann::json shared = aArgs;
+    shared.erase( "tracks" );
+    const std::string zones = aArgs.value( "zones", std::string( "refill" ) );
+    nlohmann::json    rows = nlohmann::json::array();
+    int               laid = 0;
+
+    for( const nlohmann::json& track : aArgs["tracks"] )
+    {
+        nlohmann::json args = shared;
+
+        if( track.is_object() )
+            args.update( track );
+
+        args["zones"] = zones == "refill" ? std::string( "defer" ) : zones;
+
+        const KOPENAPI_RESULT r = track.is_object() ? addOneTrack( aCtx, args )
+                                                    : KOPENAPI_RESULT::Error( 400, "tracks: objects {from / to / net, points, ...}" );
+        nlohmann::json        row = { { "applied", r.status == 200 } };
+
+        for( const char* key : { "net", "length_mm", "vias", "width_mm", "uuids", "error", "violations", "necked", "rule_widened" } )
+        {
+            if( r.body.contains( key ) )
+                row[key] = r.body[key];
+        }
+
+        laid += r.status == 200;
+        rows.push_back( row );
+    }
+
+    std::shared_ptr<PCB_CONTEXT> context = KopenapiPcbContext( aCtx );
+
+    if( !context )
+        return KopenapiNoBoard();
+
+    BOARD*         board = context->GetBoard();
+    nlohmann::json out = { { "applied", laid > 0 }, { "laid", laid }, { "refused", (int) rows.size() - laid } };
+
+    if( laid && zones == "refill" )
+    {
+        refillPours( *context, board );
+        out["zones_refilled"] = true;
+    }
+
+    out["tracks"] = std::move( rows );
+    out.update( KopenapiUnroutedJson( board ) );
+    return KOPENAPI_RESULT::Ok( out );
+}
+
+
 KOPENAPI_REGISTER( "pcb_track_add",
                    "Lay a track by hand along given points (no router): from a pad and / or to a pad (their "
                    "centres) through points in mm; a point with via continues on that layer through a via. "
@@ -29838,8 +30205,12 @@ KOPENAPI_REGISTER( "pcb_track_add",
                    "min (answer rule_widened). The same guard as the "
                    "router: copper that would touch another net, a via drilled closer than hole to hole to any other hole (own net too) or "
                    "copper in a keep-out is refused (422 with the "
-                   "violations), nothing is added then. One undo step; dry_run checks only",
+                   "violations), nothing is added then. One undo step; dry_run checks only. tracks: several in one call, each an "
+                   "object with these keys (the call's own are the defaults), laid one after another and each guarded against the "
+                   "ones before; a refused one is told in its row (error, violations) and the rest go on; the pours are refilled once "
+                   "at the end; one undo step per track; answers laid, refused, tracks[]",
                    R"json({"type":"object","properties":{
+                        "tracks":{"type":"array","minItems":1,"description":"several tracks: [{from, to, net, points, layer, width_mm, via_diameter_mm, via_drill_mm}, ...]","items":{"type":"object"}},
                         "from":{"type":"string","description":"REF.PAD: start at its centre, on its net"},
                         "to":{"type":"string","description":"REF.PAD of the same net: end at its centre"},
                         "net":{"type":"string","description":"needed without 'from'"},

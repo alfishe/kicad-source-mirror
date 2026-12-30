@@ -273,9 +273,10 @@ static int drawRatsnest( BOARD* aBoard, wxImage& aImage, const BOX2I& aWindow, d
 
     int drawn = 0;
 
-    for( int net = 1; net < (int) aBoard->GetNetCount(); ++net )
+    // the codes have gaps after a netlist update: the highest one may lie past the number of nets
+    for( const NETINFO_ITEM* net : aBoard->GetNetInfo() )
     {
-        RN_NET* rn = connectivity->GetRatsnestForNet( net );
+        RN_NET* rn = net->GetNetCode() > 0 ? connectivity->GetRatsnestForNet( net->GetNetCode() ) : nullptr;
 
         if( !rn )
             continue;

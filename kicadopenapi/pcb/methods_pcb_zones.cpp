@@ -330,6 +330,30 @@ nlohmann::json zoneJson( BOARD* aBoard, ZONE* aZone )
 }
 
 
+// entries per list of a zone in pcb_zone_list's and pcb_zones_fill's answers by default
+constexpr size_t ZONES_FILL_LIST_CAP = 20;
+
+
+/// @brief The lists of a zone's row cut to the limit; pieces cut off (pads, no via) kept first
+void capZone( nlohmann::json& aZone, const KOPENAPI_LIST_CAP& aCap )
+{
+    // a polygon cut short would mislead: one over the limit is left out, its point count kept
+    if( !aCap.Full() && aZone.contains( "outline_mm" ) && aZone["outline_mm"].size() > aCap.Limit() )
+    {
+        aZone["outline_mm_total"] = aZone["outline_mm"].size();
+        aZone.erase( "outline_mm" );
+        aZone["truncated"] = nlohmann::json::array( { "outline_mm" } );
+    }
+
+    if( aZone.contains( "island_list" ) )
+    {
+        aCap.PutPreferring( aZone, "island_list", aZone["island_list"],
+                            []( const nlohmann::json& aPiece )
+                            { return aPiece.value( "vias", 0 ) == 0 && !aPiece.value( "pads", nlohmann::json::array() ).empty(); } );
+    }
+}
+
+
 /// @brief Fill the zones, push, report per zone and what stays unconnected.  aAfterEdit: the fill
 /// joins the undo step the call's edit just pushed, as the editor's auto-fill does (APPEND_UNDO)
 nlohmann::json fill( KOPENAPI_CONTEXT& aCtx, PCB_CONTEXT& aContext, const std::vector<ZONE*>& aZones,
@@ -370,16 +394,8 @@ nlohmann::json fill( KOPENAPI_CONTEXT& aCtx, PCB_CONTEXT& aContext, const std::v
         KopenapiKeepUiAlive();
         nlohmann::json z = zoneJson( board, zone );
 
-        // a polygon cut short would mislead: one over the limit is left out, its point count kept
-        if( aCap && z.contains( "outline_mm" ) && z["outline_mm"].size() > aCap->Limit() )
-        {
-            z["outline_mm_total"] = z["outline_mm"].size();
-            z.erase( "outline_mm" );
-            z["truncated"] = nlohmann::json::array( { "outline_mm" } );
-        }
-
-        if( aCap && z.contains( "island_list" ) )
-            aCap->Put( z, "island_list", z["island_list"] );
+        if( aCap )
+            capZone( z, *aCap );
 
         zones.push_back( std::move( z ) );
     }
@@ -997,6 +1013,7 @@ static KOPENAPI_RESULT h_pcb_zone_list( KOPENAPI_CONTEXT& aCtx, const nlohmann::
     BOARD*         board = context->GetBoard();
     nlohmann::json items = nlohmann::json::array();
     const wxString net = wxString::FromUTF8( aArgs.value( "net", std::string() ) );
+    const KOPENAPI_LIST_CAP cap( aArgs, ZONES_FILL_LIST_CAP );
 
     for( ZONE* zone : board->Zones() )
     {
@@ -1004,6 +1021,7 @@ static KOPENAPI_RESULT h_pcb_zone_list( KOPENAPI_CONTEXT& aCtx, const nlohmann::
             continue;
 
         items.push_back( zoneJson( board, zone ) );
+        capZone( items.back(), cap );
 
         if( aArgs.value( "geometry", false ) )
             items.back()["contours_mm"] = KopenapiContoursMm( *zone->Outline() );
@@ -1544,10 +1562,6 @@ static KOPENAPI_RESULT h_pcb_zone_merge( KOPENAPI_CONTEXT& aCtx, const nlohmann:
 }
 
 
-// entries per list of pcb_zones_fill's answer by default
-constexpr size_t ZONES_FILL_LIST_CAP = 20;
-
-
 static KOPENAPI_RESULT h_pcb_zones_fill( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
 {
     std::shared_ptr<PCB_CONTEXT> context = KopenapiPcbContext( aCtx );
@@ -1762,9 +1776,10 @@ KOPENAPI_REGISTER( "pcb_zone_list",
                    "Copper zones (pours; keep-outs: pcb_keepout_list) with uuid, net, layers, outline (outline_mm, bbox_mm), priority, pad connection, clearance, minimum "
                    "width, thermal gap / spoke, filled area and islands; a fill in more than one piece on a "
                    "layer lists each (island_list: box, area, pads / vias / tracks of the net on it - one with "
-                   "pads and no via is cut off and needs one); geometry: every contour (contours_mm: each outline, then its holes)",
-                   R"json({"type":"object","properties":{"net":{"type":"string"},
-                        "geometry":{"type":"boolean","default":false,"description":"contours_mm: the outline's contours (outline, then holes)"}}})json"_json,
+                   "pads and no via is cut off and needs one, listed first when cut to list_limit); an outline over list_limit points is left out "
+                   "(outline_mm_total), full: true for all; geometry: every contour (contours_mm: each outline, then its holes)",
+                   KOPENAPI_LIST_CAP::Schema( R"json({"type":"object","properties":{"net":{"type":"string"},
+                        "geometry":{"type":"boolean","default":false,"description":"contours_mm: the outline's contours (outline, then holes)"}}})json"_json, ZONES_FILL_LIST_CAP ),
                    false, h_pcb_zone_list );
 
 KOPENAPI_REGISTER( "pcb_zone_update",

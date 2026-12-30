@@ -957,6 +957,12 @@ static KOPENAPI_RESULT h_sch_save( KOPENAPI_CONTEXT& aCtx, const nlohmann::json&
         if( target.GetExt() != FILEEXT::KiCadSchematicFileExtension )
             return KOPENAPI_RESULT::Error( 400, "expected a .kicad_sch path" );
 
+        if( !target.DirExists() )
+            return KOPENAPI_RESULT::Error( 404, "no folder " + std::string( target.GetPath().ToUTF8() ) );
+
+        if( target.FileExists() ? !target.IsFileWritable() : !target.IsDirWritable() )
+            return KOPENAPI_RESULT::Error( 403, "cannot write " + std::string( target.GetFullPath().ToUTF8() ) );
+
         // Save As switches the document (headless); GUI hosts write a copy and keep editing
         ok = aCtx.headless ? context->SaveSchematicAs( target.GetFullPath() )
                            : context->SaveSchematicCopy( target.GetFullPath(), false );
@@ -967,7 +973,7 @@ static KOPENAPI_RESULT h_sch_save( KOPENAPI_CONTEXT& aCtx, const nlohmann::json&
     }
 
     if( !ok )
-        return KOPENAPI_RESULT::Error( 500, "saving the schematic failed" );
+        return KOPENAPI_RESULT::Error( 500, "saving the schematic failed (errors: journal)" );
 
     nlohmann::json status = documentStatus( aCtx );
 

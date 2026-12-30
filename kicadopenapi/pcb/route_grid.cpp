@@ -1053,6 +1053,28 @@ void buildWorld( BOARD* aBoard, const std::vector<GRID_NET>& aNets, const GRID_P
             }
         }
 
+        auto edgeItem = [&]( const BOARD_ITEM* aItem )
+        {
+            const std::shared_ptr<SHAPE> s = aItem->GetEffectiveShape( Edge_Cuts );
+            const int                    edge = std::max( ds.m_CopperEdgeClearance, 0 );
+
+            for( int l = 0; l < L; ++l )
+                mark( s, edge + sz.halfWidth + slack, l, -1 );
+
+            if( vias )
+                mark( s, edge + sz.viaRadius + slack, L, -1 );
+        };
+
+        // slots and cut-outs a footprint draws
+        for( FOOTPRINT* fp : aBoard->Footprints() )
+        {
+            for( BOARD_ITEM* item : fp->GraphicalItems() )
+            {
+                if( item->Type() == PCB_SHAPE_T && item->IsOnLayer( Edge_Cuts ) )
+                    edgeItem( item );
+            }
+        }
+
         for( BOARD_ITEM* item : aBoard->Drawings() )
         {
             if( item->Type() != PCB_SHAPE_T )
@@ -1060,14 +1082,7 @@ void buildWorld( BOARD* aBoard, const std::vector<GRID_NET>& aNets, const GRID_P
 
             if( item->IsOnLayer( Edge_Cuts ) )
             {
-                const std::shared_ptr<SHAPE> s = item->GetEffectiveShape( Edge_Cuts );
-                const int                    edge = std::max( ds.m_CopperEdgeClearance, 0 );
-
-                for( int l = 0; l < L; ++l )
-                    mark( s, edge + sz.halfWidth + slack, l, -1 );
-
-                if( vias )
-                    mark( s, edge + sz.viaRadius + slack, L, -1 );
+                edgeItem( item );
             }
             else if( ( item->GetLayerSet() & copper ).any() )
             {
