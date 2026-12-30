@@ -339,8 +339,6 @@ LOCAL_HISTORY::~LOCAL_HISTORY()
 
 void LOCAL_HISTORY::StopBackgroundWork()
 {
-    // Some libgit2 releases ignore the cancel from the progress callback, so this can still wait
-    // for the pack write to finish
     m_cancelCompaction.store( true );
 
     if( m_compactFuture.valid() )
@@ -1809,6 +1807,42 @@ static std::vector<wxString> listPackFiles( const wxString& aPackDir )
 }
 
 
+// Make every object read of aRepo fail once aCancel is set.  libgit2 1.7 ignores what the pack progress
+// callback returns, but every version gives up on a read error
+static void stopReadsOnCancel( git_repository* aRepo, const std::atomic<bool>* aCancel )
+{
+    struct CANCEL_BACKEND : git_odb_backend
+    {
+        const std::atomic<bool>* cancel;
+    };
+
+    git_odb* odb = nullptr;
+
+    if( !aRepo || !aCancel || git_repository_odb( &odb, aRepo ) != 0 )
+        return;
+
+    CANCEL_BACKEND* backend = new CANCEL_BACKEND();
+    git_odb_init_backend( backend, GIT_ODB_BACKEND_VERSION );
+    backend->cancel = aCancel;
+
+    backend->read = []( void**, size_t*, git_object_t*, git_odb_backend* aBackend, const git_oid* ) -> int
+    {
+        return static_cast<CANCEL_BACKEND*>( aBackend )->cancel->load() ? GIT_EUSER : GIT_PASSTHROUGH;
+    };
+
+    backend->free = []( git_odb_backend* aBackend )
+    {
+        delete static_cast<CANCEL_BACKEND*>( aBackend );
+    };
+
+    // Asked before the backends that hold the objects
+    if( git_odb_add_backend( odb, backend, 1000 ) != 0 )
+        delete backend;
+
+    git_odb_free( odb );
+}
+
+
 static bool writePack( git_packbuilder* aPb, const wxString& aPackDir, PROGRESS_REPORTER* aReporter,
                        const std::atomic<bool>* aCancel = nullptr )
 {
@@ -1974,7 +2008,7 @@ static std::vector<wxString> supersededBy( const std::vector<wxString>& aPriorPa
 // Pack loose objects and prune them, like git gc, under the caller's history lock.  Superseded packs
 // are returned for the caller to delete once it drops the repo, since libgit2 keeps them open
 static bool compactRepository( git_repository* aRepo, PROGRESS_REPORTER* aReporter,
-                               std::vector<wxString>* aSupersededPacks )
+                               std::vector<wxString>* aSupersededPacks, const std::atomic<bool>* aCancel )
 {
     wxString sep = wxFileName::GetPathSeparator();
     wxString objPath = wxString::FromUTF8( git_repository_path( aRepo ) ) + wxS( "objects" );
@@ -1982,7 +2016,7 @@ static bool compactRepository( git_repository* aRepo, PROGRESS_REPORTER* aReport
 
     std::vector<wxString> priorPacks = listPackFiles( packDir );
     time_t                walkStart = wxDateTime::Now().GetTicks();
-    wxString              stem = buildPack( aRepo, wxEmptyString, aReporter, nullptr );
+    wxString              stem = buildPack( aRepo, wxEmptyString, aReporter, aCancel );
 
     if( stem.IsEmpty() )
         return false;
@@ -1995,12 +2029,12 @@ static bool compactRepository( git_repository* aRepo, PROGRESS_REPORTER* aReport
 
 bool LOCAL_HISTORY::EnforceSizeLimit( const wxString& aProjectPath, size_t aMaxBytes, PROGRESS_REPORTER* aReporter )
 {
-    return enforceSizeLimit( aProjectPath, historyPath( aProjectPath ), aMaxBytes, aReporter );
+    return enforceSizeLimit( aProjectPath, historyPath( aProjectPath ), aMaxBytes, aReporter, nullptr );
 }
 
 
 bool LOCAL_HISTORY::enforceSizeLimit( const wxString& aProjectPath, const wxString& aHistoryPath, size_t aMaxBytes,
-                                      PROGRESS_REPORTER* aReporter )
+                                      PROGRESS_REPORTER* aReporter, const std::atomic<bool>* aCancel )
 {
     if( aMaxBytes == 0 )
         return false;
@@ -2026,6 +2060,7 @@ bool LOCAL_HISTORY::enforceSizeLimit( const wxString& aProjectPath, const wxStri
     if( !repo )
         return false;
 
+    stopReadsOnCancel( repo, aCancel );
     removeLegacyWorkingCopies( repo, aHistoryPath );
     current = dirSizeRecursive( aHistoryPath );
 
@@ -2037,7 +2072,10 @@ bool LOCAL_HISTORY::enforceSizeLimit( const wxString& aProjectPath, const wxStri
 
     // Pack loose objects first. Can bring size within limit without a full rebuild.
     std::vector<wxString> supersededPacks;
-    compactRepository( repo, aReporter, &supersededPacks );
+    compactRepository( repo, aReporter, &supersededPacks, aCancel );
+
+    if( aCancel && aCancel->load() )
+        return false;
 
     // libgit2 holds the packs open, so release the repository before deleting them
     lock.ReleaseRepository();
@@ -2060,6 +2098,8 @@ bool LOCAL_HISTORY::enforceSizeLimit( const wxString& aProjectPath, const wxStri
 
     if( !repo )
         return false;
+
+    stopReadsOnCancel( repo, aCancel );
 
     // Collect commits newest-first using revwalk
     git_revwalk* walk = nullptr;
@@ -2342,8 +2382,15 @@ bool LOCAL_HISTORY::enforceSizeLimit( const wxString& aProjectPath, const wxStri
     if( aReporter )
         aReporter->AdvancePhase( _( "Compacting trimmed history..." ) );
 
-    bool packed = writePack( pb, newPackDir, aReporter );
+    bool packed = writePack( pb, newPackDir, aReporter, aCancel );
     git_packbuilder_free( pb );
+
+    // A read refused by the cancel may have left commits out, so nothing of this is installed
+    if( aCancel && aCancel->load() )
+    {
+        wxFileName::Rmdir( trimPath, wxPATH_RMDIR_RECURSIVE );
+        return false;
+    }
 
     if( !packed || git_repository_open( &newRepo, trimPath.mb_str().data() ) != 0 )
         return false;
@@ -2557,6 +2604,8 @@ void LOCAL_HISTORY::scheduleCompaction( const wxString& aProjectPath, size_t aLo
                 if( git_repository_open( &repo, hist.mb_str().data() ) != 0 )
                     return;
 
+                stopReadsOnCancel( repo, &m_cancelCompaction );
+
                 wxString sep = wxFileName::GetPathSeparator();
                 wxString gitDir = wxString::FromUTF8( git_repository_path( repo ) );
                 wxString objPath = gitDir + wxS( "objects" );
@@ -2583,13 +2632,13 @@ void LOCAL_HISTORY::scheduleCompaction( const wxString& aProjectPath, size_t aLo
 
                 HISTORY_LOCK_MANAGER lock( projectPath, hist );
 
-                // Another KiCad's trim swaps in new packs, and a commit meanwhile may reuse an object only
-                // a superseded pack holds, so install only into the repository exactly as the walk saw it
-                bool unchanged = !stem.IsEmpty() && lock.IsLocked() && listPackFiles( packDir ) == priorPacks
-                                 && refTargets( lock.GetRepository() ) == priorRefs;
-
-                if( unchanged )
+                // Another KiCad's trim swaps in new packs, so install only beside the packs the walk saw
+                if( !stem.IsEmpty() && lock.IsLocked() && listPackFiles( packDir ) == priorPacks )
                 {
+                    // A commit meanwhile may reuse an object only a superseded pack holds; those packs then
+                    // stay for the next compaction
+                    const bool refsUnchanged = refTargets( lock.GetRepository() ) == priorRefs;
+
                     lock.ReleaseRepository();
 
                     wxString staged = stageDir + sep + stem;
@@ -2610,7 +2659,7 @@ void LOCAL_HISTORY::scheduleCompaction( const wxString& aProjectPath, size_t aLo
                         // Windows refuses while another handle maps the pack; the next compaction retries
                         for( const wxString& pack : supersededBy( priorPacks, stem ) )
                         {
-                            if( !removeGitObjectFile( pack ) )
+                            if( refsUnchanged && !removeGitObjectFile( pack ) )
                                 wxLogTrace( traceAutoSave, wxS( "[history] could not remove %s" ), pack );
                         }
                     }
@@ -2625,6 +2674,16 @@ void LOCAL_HISTORY::scheduleCompaction( const wxString& aProjectPath, size_t aLo
 }
 
 
+void LOCAL_HISTORY::MaintainInBackground( const wxString& aProjectPath, size_t aMaxBytes )
+{
+    if( aMaxBytes == 0 || !HistoryExists( aProjectPath ) )
+        return;
+
+    scheduleCompaction( aProjectPath, aMaxBytes / 4 );
+    EnforceSizeLimitInBackground( aProjectPath, aMaxBytes );
+}
+
+
 void LOCAL_HISTORY::EnforceSizeLimitInBackground( const wxString& aProjectPath, size_t aMaxBytes )
 {
     // Queue behind any running compaction rather than race it for the lock
@@ -2635,9 +2694,9 @@ void LOCAL_HISTORY::EnforceSizeLimitInBackground( const wxString& aProjectPath, 
                 if( previous.valid() )
                     previous.wait();
 
-                // Quitting skips the trim rather than block exit on it; the next close enforces the limit
+                // Quitting skips or stops the trim rather than block exit on it; the next open enforces the limit
                 if( !m_cancelCompaction.load() )
-                    enforceSizeLimit( projectPath, hist, aMaxBytes, nullptr );
+                    enforceSizeLimit( projectPath, hist, aMaxBytes, nullptr, &m_cancelCompaction );
             } );
 }
 

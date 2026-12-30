@@ -39,7 +39,6 @@
 #include <dialogs/panel_jobset.h>
 #include <dialogs/dialog_edit_cfg.h>
 #include <local_history.h>
-#include <widgets/wx_progress_reporters.h>
 #include <wx/msgdlg.h>
 #include <eda_base_frame.h>
 #include <executable_names.h>
@@ -1041,15 +1040,9 @@ bool KICAD_MANAGER_FRAME::CloseProject( bool aSave )
         {
             unsigned long long int limit = Pgm().GetCommonSettings()->m_Backup.limit_total_size;
 
-            if( limit > 0 && Kiway().LocalHistory().IsCompacting() )
-            {
+            // Packing a large board's history takes minutes, so closing never waits for it
+            if( limit > 0 )
                 Kiway().LocalHistory().EnforceSizeLimitInBackground( Prj().GetProjectPath(), (size_t) limit );
-            }
-            else if( limit > 0 )
-            {
-                WX_PROGRESS_REPORTER reporter( this, _( "Local History" ), 3, PR_NO_ABORT );
-                Kiway().LocalHistory().EnforceSizeLimit( Prj().GetProjectPath(), (size_t) limit, &reporter );
-            }
         }
 
         // Unregister the project saver before unloading the project to prevent
@@ -1218,6 +1211,12 @@ bool KICAD_MANAGER_FRAME::LoadProject( const wxFileName& aProjectFileName )
             Kiway().LocalHistory().CommitFullProjectSnapshot( Prj().GetProjectPath(), wxS( "Declined restore" ) );
             Kiway().LocalHistory().TagSave( Prj().GetProjectPath(), wxS( "project" ) );
         }
+    }
+
+    if( Pgm().GetCommonSettings()->AutosaveUsesLocalHistory() )
+    {
+        Kiway().LocalHistory().MaintainInBackground(
+                Prj().GetProjectPath(), (size_t) Pgm().GetCommonSettings()->m_Backup.limit_total_size );
     }
 
     // Save history & window state to disk now.  Don't wait around for a crash.

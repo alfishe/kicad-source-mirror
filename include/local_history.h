@@ -304,12 +304,16 @@ public:
      *  compaction.  Compaction only packs, so it never trims history down to the limit. */
     void EnforceSizeLimitInBackground( const wxString& aProjectPath, size_t aMaxBytes );
 
+    /** Pack loose objects, then enforce the size limit, on a background thread.  Called when a project
+     *  opens, since quitting stops this work rather than wait for it. */
+    void MaintainInBackground( const wxString& aProjectPath, size_t aMaxBytes );
+
 private:
     std::vector<LOCAL_HISTORY_SNAPSHOT_INFO> LoadSnapshots( const wxString& aProjectPath );
 
     /** EnforceSizeLimit with the history directory already resolved, so it can run off the UI thread. */
     bool enforceSizeLimit( const wxString& aProjectPath, const wxString& aHistoryPath, size_t aMaxBytes,
-                           PROGRESS_REPORTER* aReporter );
+                           PROGRESS_REPORTER* aReporter, const std::atomic<bool>* aCancel );
 
     /** Execute file writes and git commit on a background thread. */
     SNAPSHOT_COMMIT_RESULT commitInBackground( const wxString& aProjectPath, const wxString& aTitle,

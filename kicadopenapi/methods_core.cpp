@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <atomic>
 #include <thread>
 #include <typeinfo>
 
@@ -97,14 +98,27 @@ static bool exitFault()
 }
 
 
-/// @brief Ends the process when closing has not after the limit. The documents are closed by then; a
-/// graphics driver can wait forever for its own threads while the canvas or the library goes.
+/// @brief Ends the process when closing has not after the limit, counted without the time a stopped job
+/// still runs. Nothing unsaved is left to lose by then; closing a document or a window, or a graphics
+/// driver waiting for its own threads, can stand still forever.
 static void guardExit()
 {
+    static std::atomic<bool> started{ false };
+
+    if( started.exchange( true ) )
+        return;
+
     std::thread(
             []()
             {
-                std::this_thread::sleep_for( exitFault() ? std::chrono::seconds( 3 ) : std::chrono::seconds( 30 ) );
+                for( int left = exitFault() ? 3 : 30; left > 0; )
+                {
+                    std::this_thread::sleep_for( std::chrono::seconds( 1 ) );
+
+                    if( !KopenapiJobRunning() )
+                        --left;
+                }
+
                 KIPLATFORM::APP::TerminateWithCode( 0 );
             } )
             .detach();
@@ -127,7 +141,6 @@ static void closeTopWhenIdle()
                             return;
 
                         poll->Stop();
-                        guardExit();
 
                         while( exitFault() )
                             std::this_thread::sleep_for( std::chrono::seconds( 1 ) );
@@ -173,6 +186,8 @@ static KOPENAPI_RESULT h_app_quit( KOPENAPI_CONTEXT& aCtx, const nlohmann::json&
 
     if( !unsaved.empty() && !discard )
         return KOPENAPI_RESULT::Error( 409, "unsaved documents: " + unsaved.dump() + "; save them or pass discard: true" );
+
+    guardExit();
 
     nlohmann::json closed = nlohmann::json::array();
 
