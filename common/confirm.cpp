@@ -21,8 +21,10 @@
 #include <common.h>
 #include <confirm.h>
 #include <kicadopenapi_service.h>
+#include <unsaved_changes.h>
 
 #include <functional>
+#include <utility>
 #include <wx/app.h>
 #include <wx/stockitem.h>
 #include <wx/richmsgdlg.h>
@@ -158,21 +160,52 @@ bool ConfirmRevertDialog( wxWindow* parent, const wxString& aMessage )
 }
 
 
-static int g_lastUnsavedChangesResult = -1;
+static int      g_lastUnsavedChangesResult = -1;
+static wxString g_unaskedUnsavedChanges;
+static wxString g_answeredUnsavedChanges;
+static int      g_unsavedChangesAnswer = wxID_CANCEL;
+
+
+wxString TakeUnaskedUnsavedChanges()
+{
+    return std::exchange( g_unaskedUnsavedChanges, wxEmptyString );
+}
+
+
+UNSAVED_CHANGES_ANSWER::UNSAVED_CHANGES_ANSWER( const wxString& aMessage, int aAnswer )
+{
+    g_answeredUnsavedChanges = aMessage;
+    g_unsavedChangesAnswer = aAnswer;
+}
+
+
+UNSAVED_CHANGES_ANSWER::~UNSAVED_CHANGES_ANSWER()
+{
+    g_answeredUnsavedChanges.clear();
+    g_unsavedChangesAnswer = wxID_CANCEL;
+}
+
 
 bool HandleUnsavedChanges( wxWindow* aParent, const wxString& aMessage, const std::function<bool()>& aSaveFunction )
 {
-    // working for an agent (kicadopenapi): no modal question; the changes are kept and the step
-    // that would drop them does not happen
-    if( KICAD_OPENAPI_SERVICE::NoModalUi() )
+    if( !g_answeredUnsavedChanges.IsEmpty() && g_answeredUnsavedChanges == aMessage )
     {
+        g_lastUnsavedChangesResult = g_unsavedChangesAnswer;
+    }
+    else if( KICAD_OPENAPI_SERVICE::NoModalUi() )
+    {
+        // working for an agent (kicadopenapi): no modal question; the changes are kept and the step
+        // that would drop them does not happen
         g_lastUnsavedChangesResult = wxID_CANCEL;
+        g_unaskedUnsavedChanges = aMessage;
         wxLogError( _( "%s Not asked while working for an agent: save or discard the changes first." ),
                     aMessage );
         return false;
     }
-
-    g_lastUnsavedChangesResult = UnsavedChangesDialog( aParent, aMessage );
+    else
+    {
+        g_lastUnsavedChangesResult = UnsavedChangesDialog( aParent, aMessage );
+    }
 
     switch( g_lastUnsavedChangesResult )
     {

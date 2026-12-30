@@ -47,6 +47,7 @@
 #include <paths.h>
 #include <local_history.h>
 #include <confirm.h>
+#include <unsaved_changes.h>
 #include <panel_packages_and_updates.h>
 #include <pgm_base.h>
 #include <reporter.h>
@@ -352,6 +353,41 @@ FRAME_CLOSE_BLOCK GetFrameCloseBlock( bool aFrameIsModal, bool aCanVeto, bool aN
 }
 
 
+/// @brief The unsaved changes question of a close a person asked for while modal questions are off:
+/// in the infobar, with links that save or discard and close
+static void askUnsavedChanges( EDA_BASE_FRAME* aFrame, WX_INFOBAR* aInfoBar, const wxString& aQuestion )
+{
+    if( !aInfoBar )
+        return;
+
+    auto closeWith =
+            [aFrame, aQuestion]( int aAnswer )
+            {
+                // after the click: closing destroys the link that was clicked
+                aFrame->CallAfter(
+                        [aFrame, aQuestion, aAnswer]()
+                        {
+                            UNSAVED_CHANGES_ANSWER answer( aQuestion, aAnswer );
+                            aFrame->Close( false );
+                        } );
+            };
+
+    // queued: the slide-in effect runs a nested event loop, and the close is still being handled
+    aInfoBar->ShowMessageForAfterLoad(
+            aQuestion, 0, wxICON_WARNING,
+            [aInfoBar, closeWith]()
+            {
+                aInfoBar->AddLink( _( "Save and close" ), [closeWith]( wxHyperlinkEvent& ) { closeWith( wxID_YES ); } );
+                aInfoBar->AddLink( _( "Close without saving" ),
+                                   [closeWith]( wxHyperlinkEvent& ) { closeWith( wxID_NO ); } );
+                aInfoBar->AddCloseButton( _( "Keep the window open." ) );
+            },
+            nullptr );
+
+    aFrame->Raise();
+}
+
+
 void EDA_BASE_FRAME::windowClosing( wxCloseEvent& event )
 {
     // Guard against re-entrant close events. GTK can deliver a second wxEVT_CLOSE_WINDOW
@@ -435,6 +471,8 @@ void EDA_BASE_FRAME::windowClosing( wxCloseEvent& event )
 
     SCOPED_SET_RESET<bool> closeGuard( m_closeInProgress, true );
 
+    TakeUnaskedUnsavedChanges();
+
     if( canCloseWindow( event ) )
     {
         m_isClosing = true;
@@ -458,6 +496,11 @@ void EDA_BASE_FRAME::windowClosing( wxCloseEvent& event )
     {
         if( event.CanVeto() )
             event.Veto();
+
+        const wxString question = TakeUnaskedUnsavedChanges();
+
+        if( !question.IsEmpty() && !KICAD_OPENAPI_SERVICE::InMainThreadCall() && !Pgm().IsSessionEnding() )
+            askUnsavedChanges( this, GetInfoBar(), question );
     }
 }
 

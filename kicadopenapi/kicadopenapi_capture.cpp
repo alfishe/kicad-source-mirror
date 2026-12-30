@@ -9,6 +9,7 @@
 #include <map>
 
 #include <wx/app.h>
+#include <wx/infobar.h>
 #include <wx/image.h>
 #include <wx/toplevel.h>
 #include <wx/window.h>
@@ -16,6 +17,8 @@
 #include <cmath>
 #include <cstdint>
 #include <sstream>
+#include <utility>
+#include <vector>
 
 
 namespace
@@ -24,6 +27,22 @@ namespace
 std::string str( const wxString& aText )
 {
     return aText.ToStdString( wxConvUTF8 );
+}
+
+
+/// @brief The notice bars shown over a canvas (its children, or in a host window among them)
+void overlayBars( wxWindow* aCanvas, std::vector<wxWindow*>& aBars )
+{
+    for( wxWindow* child : aCanvas->GetChildren() )
+    {
+        if( !child->IsShownOnScreen() || child->IsTopLevel() )
+            continue;
+
+        if( dynamic_cast<wxInfoBarBase*>( child ) )
+            aBars.push_back( child );
+        else
+            overlayBars( child, aBars );
+    }
 }
 
 
@@ -68,11 +87,32 @@ int pasteCanvases( wxWindow* aRoot, wxWindow* aWindow, wxImage& aImage, double a
                 if( canvas.GetWidth() != w || canvas.GetHeight() != h )
                     canvas.Rescale( w, h, wxIMAGE_QUALITY_HIGH );
 
+                // the window's own picture has the bars, the canvas pasted over it does not
+                std::vector<wxWindow*>                   bars;
+                std::vector<std::pair<wxImage, wxPoint>> strips;
+                overlayBars( child, bars );
+
+                for( wxWindow* bar : bars )
+                {
+                    const wxPoint at = bar->GetScreenPosition() - aRoot->ClientToScreen( wxPoint( 0, 0 ) );
+                    const wxSize  barSize = bar->GetSize();
+                    wxRect        strip( std::lround( at.x * aScale ), std::lround( at.y * aScale ),
+                                         std::lround( barSize.x * aScale ), std::lround( barSize.y * aScale ) );
+                    strip.Intersect( wxRect( aImage.GetSize() ) );
+
+                    if( !strip.IsEmpty() )
+                        strips.emplace_back( aImage.GetSubImage( strip ), strip.GetPosition() );
+                }
+
                 aImage.Paste( canvas, std::lround( origin.x * aScale ), std::lround( origin.y * aScale ) );
+
+                for( const auto& [strip, at] : strips )
+                    aImage.Paste( strip, at.x, at.y );
+
                 pasted++;
             }
 
-            continue;   // a canvas has no children worth composing
+            continue;
         }
 
         pasted += pasteCanvases( aRoot, child, aImage, aScale, aCaptures );
