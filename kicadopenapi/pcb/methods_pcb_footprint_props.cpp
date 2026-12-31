@@ -678,8 +678,9 @@ static KOPENAPI_RESULT h_pcb_footprint_update( KOPENAPI_CONTEXT& aCtx, const nlo
     BOARD_COMMIT   commit( context->GetToolManager() );
     nlohmann::json items = nlohmann::json::array();
     nlohmann::json warnings = nlohmann::json::array();
+    nlohmann::json symbolEdits = nlohmann::json::array();
     std::string    oldRef;
-    bool           renamed = false, valueChanged = false, fieldsChanged = false;
+    bool           renamed = false;
 
     for( FOOTPRINT* fp : fps )
     {
@@ -691,6 +692,8 @@ static KOPENAPI_RESULT h_pcb_footprint_update( KOPENAPI_CONTEXT& aCtx, const nlo
             fp->SetReference( newRef );
             renamed = true;
         }
+
+        nlohmann::json symbolFields = nlohmann::json::object();
 
         for( const auto& [name, text] : fieldEdits )
         {
@@ -706,12 +709,13 @@ static KOPENAPI_RESULT h_pcb_footprint_update( KOPENAPI_CONTEXT& aCtx, const nlo
             {
                 if( field && !field->IsMandatory() )
                 {
+                    symbolFields[str( field->GetName() )] = nullptr;
+
                     if( EDA_GROUP* parentGroup = field->GetParentGroup() )
                         parentGroup->RemoveItem( field );
 
                     fp->Remove( field );
                     delete field;
-                    fieldsChanged = true;
                 }
                 else if( !field )
                 {
@@ -745,9 +749,12 @@ static KOPENAPI_RESULT h_pcb_footprint_update( KOPENAPI_CONTEXT& aCtx, const nlo
                 else if( FOOTPRINT_VARIANT* v = fp->AddVariant( variant ) )
                     v->SetFieldValue( field->GetName(), newText );
 
-                ( name.CmpNoCase( valueName ) == 0 ? valueChanged : fieldsChanged ) = true;
+                symbolFields[str( field->GetName() )] = str( *text );
             }
         }
+
+        if( !symbolFields.empty() && !fp->GetPath().empty() )
+            symbolEdits.push_back( { { "uuid", str( fp->GetPath().back().AsString() ) }, { "fields", symbolFields } } );
 
         for( const auto& [name, show] : showEdits )
         {
@@ -824,34 +831,50 @@ static KOPENAPI_RESULT h_pcb_footprint_update( KOPENAPI_CONTEXT& aCtx, const nlo
     if( !warnings.empty() )
         result["warnings"] = warnings;
 
-    // references, values and fields reach the schematic through Update Schematic from PCB
+    // the schematic gets this edit only: whatever else differs between the two sides stays
     const nlohmann::json backAnnotate = aArgs.value( "back_annotate", nlohmann::json( "auto" ) );
+    const bool           schematicSide = renamed || !symbolEdits.empty();
 
-    const bool schematicSide = renamed || valueChanged || fieldsChanged;
+    auto toSchematic =
+            [&]( const char* aMethod, const nlohmann::json& aEdit )
+            {
+                std::optional<KOPENAPI_METHOD> method = KOPENAPI_REGISTRY::Get().Find( aMethod );
+                KOPENAPI_RESULT                sch = method ? method->handler( aCtx, aEdit )
+                                                            : KOPENAPI_RESULT::Error( 503, "no schematic open" );
+                nlohmann::json&                side = result["schematic"];
+
+                if( sch.status != 200 )
+                {
+                    side["skipped"] = sch.body.value( "error", nlohmann::json::object() )
+                                              .value( "message", std::string( "no schematic open" ) );
+                    return;
+                }
+
+                side["changes"] = side.value( "changes", 0 ) + sch.body.value( "changes", 0 );
+                side["errors"] = side.value( "errors", 0 ) + sch.body.value( "errors", 0 );
+
+                if( sch.body.value( "errors", 0 ) > 0 )
+                    side["messages"] = sch.body["messages"];
+
+                if( sch.body.contains( "missing" ) )
+                    side["missing"] = sch.body["missing"];
+            };
 
     if( schematicSide && baseValues && backAnnotate != false )
     {
-        std::optional<KOPENAPI_METHOD> update = KOPENAPI_REGISTRY::Get().Find( "design_update_schematic" );
-        KOPENAPI_RESULT                sch = update ? update->handler( aCtx, { { "references", renamed },
-                                                                              { "footprints", false },
-                                                                              { "values", valueChanged },
-                                                                              { "net_names", false },
-                                                                              { "attributes", false },
-                                                                              { "other_fields", fieldsChanged } } )
-                                                    : KOPENAPI_RESULT::Error( 503, "design_update_schematic is not available" );
+        result["schematic"] = nlohmann::json::object();
 
-        if( sch.status == 200 )
+        if( renamed )
         {
-            result["schematic"] = { { "changes", sch.body.value( "changes", 0 ) },
-                                    { "errors", sch.body.value( "errors", 0 ) } };
-
-            if( sch.body.value( "errors", 0 ) > 0 )
-                result["schematic"]["messages"] = sch.body["messages"];
+            toSchematic( "design_update_schematic", { { "references", true }, { "footprints", false }, { "values", false },
+                                                      { "net_names", false }, { "attributes", false },
+                                                      { "other_fields", false } } );
         }
-        else
+
+        if( !symbolEdits.empty() )
         {
-            result["schematic"] = { { "skipped", sch.body.value( "error", nlohmann::json::object() )
-                                                          .value( "message", std::string( "no schematic open" ) ) } };
+            toSchematic( "sch_symbol_update", { { "items", symbolEdits }, { "skip_missing", true },
+                                                { "keep_text_vars", true }, { "override_locks", true } } );
         }
     }
 
@@ -1386,8 +1409,8 @@ KOPENAPI_REGISTER( "pcb_footprint_update",
                    "value, fields {name: text (a new field is added hidden on Fab), null removes a user field}, "
                    "show_fields {name: visible}; field values go to the board's current variant unless variant "
                    "(\"\" = base values). One undo step; answers the new values and fields. back_annotate (default "
-                   "auto: a schematic is open) then runs Update Schematic from PCB with references, values and "
-                   "other fields",
+                   "auto: a schematic is open) gives the symbols the same value and fields, nothing else that differs "
+                   "between board and schematic; a new reference goes through Update Schematic from PCB",
                    R"json({"type":"object","properties":{
                         "ref":{"type":"string"},"refs":{"type":"array","items":{"type":"string"}},
                         "type":{"type":"string","enum":["smd","through_hole","unspecified"]},

@@ -327,14 +327,22 @@ void applyFields( SCH_SYMBOL* aSymbol, const SCH_SHEET_PATH& aPath, const nlohma
     {
         for( const auto& [name, value] : aArgs["fields"].items() )
         {
-            if( !value.is_string() )
-                continue;
-
             const wxString fieldName = wxString::FromUTF8( name );
             SCH_FIELD*     field = aSymbol->GetField( fieldName );
 
+            if( value.is_null() && field )
+                aSymbol->RemoveField( fieldName );
+
+            if( !value.is_string() )
+                continue;
+
             if( !field )
-                field = aSymbol->AddField( SCH_FIELD( aSymbol, FIELD_T::USER, fieldName ) );
+            {
+                SCH_FIELD added( aSymbol, FIELD_T::USER, fieldName );
+                added.SetTextPos( aSymbol->GetPosition() );
+                added.SetVisible( false );
+                field = aSymbol->AddField( added );
+            }
 
             field->SetText( wxString::FromUTF8( value.get<std::string>() ) );
         }
@@ -354,6 +362,46 @@ void applyFields( SCH_SYMBOL* aSymbol, const SCH_SHEET_PATH& aPath, const nlohma
 
     if( aArgs.contains( "ref" ) && aArgs["ref"].is_string() && !aArgs["ref"].get<std::string>().empty() )
         aSymbol->SetRef( &aPath, wxString::FromUTF8( aArgs["ref"].get<std::string>() ) );
+}
+
+
+/// @brief Why the value, footprint, fields or flags of aArgs cannot be set on a symbol; empty when they can
+std::string symbolPropertiesError( const nlohmann::json& aArgs )
+{
+    for( const char* key : { "value", "footprint" } )
+    {
+        if( aArgs.contains( key ) && !aArgs[key].is_string() )
+            return std::string( key ) + ": text";
+    }
+
+    for( const char* key : { "dnp", "in_bom", "on_board", "in_pos" } )
+    {
+        if( aArgs.contains( key ) && !aArgs[key].is_boolean() )
+            return std::string( key ) + ": true or false";
+    }
+
+    if( !aArgs.contains( "fields" ) )
+        return std::string();
+
+    if( !aArgs["fields"].is_object() )
+        return "fields: {name: text, or null to remove}";
+
+    for( const auto& [name, value] : aArgs["fields"].items() )
+    {
+        if( name.empty() || ( !value.is_string() && !value.is_null() ) )
+            return "fields: {name: text, or null to remove}";
+
+        if( name == "Reference" )
+            return "fields: the reference is changed with new_ref";
+
+        for( FIELD_T id : { FIELD_T::VALUE, FIELD_T::FOOTPRINT, FIELD_T::DATASHEET, FIELD_T::DESCRIPTION } )
+        {
+            if( value.is_null() && name == str( GetDefaultFieldName( id, UNTRANSLATED ) ) )
+                return "fields: " + name + " is mandatory and cannot be removed";
+        }
+    }
+
+    return std::string();
 }
 
 
@@ -1953,6 +2001,267 @@ static KOPENAPI_RESULT h_sch_symbol_add( KOPENAPI_CONTEXT& aCtx, const nlohmann:
 }
 
 
+namespace
+{
+
+/// @brief The part of aChange that aSymbol does not have yet; aKeepTextVars leaves texts holding variables alone
+nlohmann::json pendingChange( SCH_SYMBOL* aSymbol, const nlohmann::json& aChange, bool aKeepTextVars )
+{
+    nlohmann::json pending = nlohmann::json::object();
+
+    auto differs =
+            [&]( const SCH_FIELD* aField, const nlohmann::json& aText )
+            {
+                if( !aField || aText.is_null() )
+                    return aField != nullptr || !aText.is_null();
+
+                return !( aKeepTextVars && aField->HasTextVars() ) && str( aField->GetText() ) != aText.get<std::string>();
+            };
+
+    if( aChange.contains( "value" ) && differs( aSymbol->GetField( FIELD_T::VALUE ), aChange["value"] ) )
+        pending["value"] = aChange["value"];
+
+    if( aChange.contains( "footprint" ) && differs( aSymbol->GetField( FIELD_T::FOOTPRINT ), aChange["footprint"] ) )
+        pending["footprint"] = aChange["footprint"];
+
+    if( aChange.contains( "fields" ) )
+    {
+        for( const auto& [name, text] : aChange["fields"].items() )
+        {
+            if( differs( aSymbol->GetField( wxString::FromUTF8( name ) ), text ) )
+                pending["fields"][name] = text;
+        }
+    }
+
+    const std::pair<const char*, bool> flags[] = { { "dnp", aSymbol->GetDNP() },
+                                                   { "in_bom", !aSymbol->GetExcludedFromBOM() },
+                                                   { "on_board", !aSymbol->GetExcludedFromBoard() },
+                                                   { "in_pos", !aSymbol->GetExcludedFromPosFiles() } };
+
+    for( const auto& [key, now] : flags )
+    {
+        if( aChange.contains( key ) && aChange[key].get<bool>() != now )
+            pending[key] = aChange[key];
+    }
+
+    return pending;
+}
+
+
+/// @brief sch_symbol_update for many symbols (items, or refs with one change): properties only, all or nothing
+KOPENAPI_RESULT updateSymbols( KOPENAPI_CONTEXT& aCtx, SCH_CONTEXT& aContext, const nlohmann::json& aArgs )
+{
+    static const std::set<std::string> changeKeys = { "value", "footprint", "fields", "dnp", "in_bom", "on_board", "in_pos" };
+    static const std::set<std::string> callKeys = { "items", "refs", "override_locks", "skip_missing", "keep_text_vars" };
+
+    nlohmann::json entries = nlohmann::json::array();
+    const bool     list = aArgs.contains( "items" );
+
+    if( list )
+    {
+        for( const auto& [key, unused] : aArgs.items() )
+        {
+            if( !callKeys.count( key ) || key == "refs" )
+                return KOPENAPI_RESULT::Error( 400, "items: " + key + " belongs into the items" );
+        }
+
+        if( !aArgs["items"].is_array() || aArgs["items"].empty() )
+            return KOPENAPI_RESULT::Error( 400, "items: [{ref, refs or uuid, and value / footprint / fields / flags}]" );
+
+        entries = aArgs["items"];
+    }
+    else
+    {
+        nlohmann::json entry = aArgs;
+
+        for( const std::string& key : callKeys )
+        {
+            if( key != "refs" )
+                entry.erase( key );
+        }
+
+        entries.push_back( entry );
+    }
+
+    // every symbol by reference (all units of a part) and by uuid; a reused sheet shows one symbol several times
+    std::map<std::string, std::vector<SYMBOL_AT>> byRef;
+    std::map<std::string, SYMBOL_AT>              byUuid;
+
+    for( const SCH_SHEET_PATH& path : aContext.GetSchematic()->Hierarchy() )
+    {
+        for( SCH_ITEM* item : path.LastScreen()->Items().OfType( SCH_SYMBOL_T ) )
+        {
+            SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
+            byRef[str( symbol->GetRef( &path, false ) )].push_back( { symbol, path } );
+            byUuid.try_emplace( str( symbol->m_Uuid.AsString() ), SYMBOL_AT{ symbol, path } );
+        }
+    }
+
+    std::vector<std::pair<SYMBOL_AT, nlohmann::json>> edits;
+    nlohmann::json                                    missing = nlohmann::json::array();
+    std::set<std::string>                             locked;
+
+    for( size_t i = 0; i < entries.size(); ++i )
+    {
+        const nlohmann::json& entry = entries[i];
+        const std::string     where = list ? fmt::format( "items[{}]: ", i ) : std::string();
+
+        if( !entry.is_object() )
+            return KOPENAPI_RESULT::Error( 400, where + "an object" );
+
+        std::vector<std::string> refs;
+        nlohmann::json           change = nlohmann::json::object();
+        bool                     badTarget = false;
+
+        for( const auto& [key, val] : entry.items() )
+        {
+            if( changeKeys.count( key ) )
+            {
+                change[key] = val;
+            }
+            else if( ( key == "ref" || key == "uuid" ) && val.is_string() )
+            {
+                if( key == "ref" )
+                    refs.push_back( val.get<std::string>() );
+            }
+            else if( key == "refs" && val.is_array() )
+            {
+                for( const nlohmann::json& ref : val )
+                {
+                    badTarget |= !ref.is_string();
+
+                    if( ref.is_string() )
+                        refs.push_back( ref.get<std::string>() );
+                }
+            }
+            else if( key == "ref" || key == "uuid" || key == "refs" )
+            {
+                badTarget = true;
+            }
+            else
+            {
+                return KOPENAPI_RESULT::Error( 400, where + key + " is not for several symbols: value, footprint, fields, "
+                                                                  "dnp, in_bom, on_board, in_pos" );
+            }
+        }
+
+        if( badTarget || ( refs.empty() && !entry.contains( "uuid" ) ) )
+            return KOPENAPI_RESULT::Error( 400, where + "ref, refs (references) or uuid" );
+
+        if( const std::string error = symbolPropertiesError( change ); !error.empty() )
+            return KOPENAPI_RESULT::Error( 400, where + error );
+
+        if( change.empty() )
+            return KOPENAPI_RESULT::Error( 400, where + "nothing to change" );
+
+        std::vector<SYMBOL_AT> targets;
+
+        if( entry.contains( "uuid" ) )
+        {
+            const std::string uuid = entry["uuid"].get<std::string>();
+
+            if( auto it = byUuid.find( uuid ); it != byUuid.end() )
+                targets.push_back( it->second );
+            else
+                missing.push_back( uuid );
+        }
+
+        for( const std::string& ref : refs )
+        {
+            if( !ref.empty() && ref.back() == '?' )
+                return KOPENAPI_RESULT::Error( 400, where + ref + " is not annotated: use uuid" );
+
+            if( auto it = byRef.find( ref ); it != byRef.end() )
+                targets.insert( targets.end(), it->second.begin(), it->second.end() );
+            else
+                missing.push_back( ref );
+        }
+
+        std::set<SCH_SYMBOL*> once;
+
+        for( const SYMBOL_AT& at : targets )
+        {
+            if( !once.insert( at.symbol ).second )
+                continue;
+
+            if( at.symbol->IsLocked() )
+                locked.insert( str( at.symbol->GetRef( &at.path, false ) ) );
+
+            edits.push_back( { at, change } );
+        }
+    }
+
+    if( !missing.empty() && !aArgs.value( "skip_missing", false ) )
+    {
+        KOPENAPI_RESULT refused = KOPENAPI_RESULT::Error( 404, "symbols not found, nothing changed (skip_missing: true "
+                                                               "changes the others)" );
+        refused.body["missing"] = missing;
+        return refused;
+    }
+
+    if( !locked.empty() && !aArgs.value( "override_locks", false ) )
+    {
+        KOPENAPI_RESULT refused = KOPENAPI_RESULT::Error( 409, "locked symbols are in the request, nothing changed "
+                                                               "(sch_unlock, or override_locks: true)" );
+        refused.body["locked"] = locked;
+        return refused;
+    }
+
+    SCH_COMMIT            commit( aContext.GetToolManager() );
+    std::set<SCH_SYMBOL*> seen, changed;
+    std::vector<KIID>     touched;
+    std::set<std::string> checked;
+    nlohmann::json        footprints = nlohmann::json::array();
+    size_t                changes = 0;
+
+    for( const auto& [at, change] : edits )
+    {
+        seen.insert( at.symbol );
+        const nlohmann::json pending = pendingChange( at.symbol, change, aArgs.value( "keep_text_vars", false ) );
+
+        if( pending.empty() )
+            continue;
+
+        if( changed.insert( at.symbol ).second )
+        {
+            commit.Modify( at.symbol, at.path.LastScreen() );
+            touched.push_back( at.symbol->m_Uuid );
+        }
+
+        applyFields( at.symbol, at.path, pending );
+        changes += pending.size() + ( pending.contains( "fields" ) ? pending["fields"].size() - 1 : 0 );
+
+        if( const std::string ref = str( at.symbol->GetRef( &at.path, false ) );
+            pending.contains( "footprint" ) && checked.insert( ref ).second )
+        {
+            footprints.push_back( { { "ref", ref } } );
+        }
+    }
+
+    if( !changed.empty() )
+        pushEdit( commit, aContext.GetSchematic(), _( "Edit symbols (API)" ), aCtx.kiway, touched );
+
+    nlohmann::json result = { { "updated", changed.size() },
+                              { "unchanged", seen.size() - changed.size() },
+                              { "changes", changes } };
+
+    if( !missing.empty() )
+        result["missing"] = missing;
+
+    for( nlohmann::json& card : footprints )
+    {
+        attachFootprintCheck( aCtx, { { "footprint", "set" } }, card );
+
+        if( card.contains( "footprint_check" ) && card["footprint_check"].value( "status", std::string( "ok" ) ) != "ok" )
+            result["footprint_check"].push_back( card["footprint_check"] );
+    }
+
+    return KOPENAPI_RESULT::Ok( result );
+}
+
+} // namespace
+
+
 static KOPENAPI_RESULT h_sch_symbol_update( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
 {
     std::shared_ptr<SCH_CONTEXT> context = KopenapiSchContext( aCtx );
@@ -1960,8 +2269,15 @@ static KOPENAPI_RESULT h_sch_symbol_update( KOPENAPI_CONTEXT& aCtx, const nlohma
     if( !context )
         return KopenapiNoSchematic();
 
+    if( aArgs.contains( "items" ) || aArgs.contains( "refs" ) )
+        return updateSymbols( aCtx, *context, aArgs );
+
     int         status = 0;
-    std::string error;
+    std::string error = symbolPropertiesError( aArgs );
+
+    if( !error.empty() )
+        return KOPENAPI_RESULT::Error( 400, error );
+
     std::optional<SYMBOL_AT> at = findSymbol( context->GetSchematic(), aArgs, status, error );
 
     if( !at )
@@ -4969,11 +5285,24 @@ KOPENAPI_REGISTER( "sch_symbol_update",
                                 "position, rotation, mirror, dnp / in_bom / on_board / in_pos, field text positions "
                                 "(field_positions, autoplace_fields); moving carries the part's own wiring (stubs, power "
                                 "symbols, PWR_FLAGs, labels) and stretches / re-routes wiring shared with other "
-                                "parts." ) + EDIT_NOTE,
+                                "parts. Several parts in one call: refs with one change, or items with a change each "
+                                "(value, footprint, fields, dnp / in_bom / on_board / in_pos; every unit of a part); "
+                                "all or nothing: an unknown reference 404 (missing) unless skip_missing, a locked one "
+                                "409; answers updated, unchanged and the number of changes. A new field is added "
+                                "hidden; null removes one." ) + EDIT_NOTE,
                    R"json({"type":"object","properties":{
+                        "refs":{"type":"array","items":{"type":"string"},"description":"the same change on several parts"},
+                        "items":{"type":"array","description":"a change per part or group of parts","items":{"type":"object","properties":{
+                            "ref":{"type":"string"},"refs":{"type":"array","items":{"type":"string"}},
+                            "uuid":{"type":"string","description":"whole uuid"},
+                            "value":{"type":"string"},"footprint":{"type":"string"},
+                            "fields":{"type":"object","additionalProperties":{"type":["string","null"]}},
+                            "dnp":{"type":"boolean"},"in_bom":{"type":"boolean"},"on_board":{"type":"boolean"},"in_pos":{"type":"boolean"}}}},
+                        "skip_missing":{"type":"boolean","default":false,"description":"refs / items: change the others when one is not found"},
+                        "keep_text_vars":{"type":"boolean","default":false,"description":"refs / items: leave a text that holds ${variables}"},
                         "uuid":{"type":"string","description":"whole uuid or a unique prefix (4+ characters)"},"ref":{"type":"string","description":"lookup by reference"},
                         "new_ref":{"type":"string"},"value":{"type":"string"},"footprint":{"type":"string"},
-                        "fields":{"type":"object","additionalProperties":{"type":"string"}},
+                        "fields":{"type":"object","additionalProperties":{"type":["string","null"]},"description":"name -> text; null removes a user field"},
                         "x_mm":{"type":"number"},"y_mm":{"type":"number"},
                         "rotation":{"type":"integer","enum":[0,90,180,270]},
                         "mirror":{"type":"string","enum":["none","x","y"]},
