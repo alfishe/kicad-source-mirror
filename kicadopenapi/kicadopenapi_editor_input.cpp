@@ -719,7 +719,17 @@ KOPENAPI_RESULT KopenapiEditorAction( EDA_DRAW_FRAME* aFrame, const EDA_IU_SCALE
 
     // the action's infobar confirmations (e.g. a long text paste) answered yes
     KICAD_OPENAPI_SERVICE::SetConfirmPrompts( aArgs.value( "confirm", false ) );
-    const bool ran = aFrame->GetToolManager()->RunAction( *action );
+
+    const int  repeat = std::clamp( aArgs.value( "repeat", 1 ), 1, 100 );
+    const bool queued = aArgs.value( "queued", false );
+    bool       ran = false;
+
+    for( int i = 1; queued && i < repeat; ++i )
+        aFrame->GetToolManager()->PostAction( *action );
+
+    for( int i = 0; i < ( queued ? 1 : repeat ); ++i )
+        ran = aFrame->GetToolManager()->RunAction( *action );
+
     KICAD_OPENAPI_SERVICE::SetConfirmPrompts( false );
     pump();
     releasePointerIfIdle();
@@ -759,6 +769,8 @@ const nlohmann::json& KopenapiEditorActionSchema()
     static const nlohmann::json schema = R"json({"type":"object","properties":{
         "action":{"type":"string","description":"tool action name, e.g. pcbnew.InteractiveRouter.SingleTrack"},
         "at":{"type":"array","items":{"type":"number"},"description":"[x, y] mm: the pointer is put there first"},
+        "repeat":{"type":"integer","default":1,"minimum":1,"maximum":100,"description":"run it this many times, one after the other, e.g. several undo steps"},
+        "queued":{"type":"boolean","default":false,"description":"with repeat: the repeats wait in the tool queue and run inside the first one, where KiCad may drop some (to test that)"},
         "list":{"type":"string","description":"instead of running: actions whose name or label match this glob (name, label, hotkey)"},
         "confirm":{"type":"boolean","default":false,"description":"answer yes to the confirmation the action asks in the editor's infobar (e.g. pasting a long text); otherwise it is asked there (and in the journal) and the action stops"}}})json"_json;
     return schema;

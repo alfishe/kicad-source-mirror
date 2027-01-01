@@ -252,6 +252,14 @@ void PCB_BASE_EDIT_FRAME::RestoreCopyFromUndoList( wxCommandEvent& aEvent )
     // Get the old list
     PICKED_ITEMS_LIST* list = PopCommandFromUndoList();
 
+    // The event above also runs what waits in the tool queue: another undo there may have
+    // taken the last command
+    if( !list )
+    {
+        m_toolManager->ProcessEvent( { TC_MESSAGE, TA_UNDO_REDO_POST, AS_GLOBAL } );
+        return;
+    }
+
     bool shapesChanged = undoListContainsShapesOrFootprints( list );
     bool drillMapChanged = undoListContainsDrillMap( list );
 
@@ -297,6 +305,14 @@ void PCB_BASE_EDIT_FRAME::RestoreCopyFromRedoList( wxCommandEvent& aEvent )
 
     // Get the old list
     PICKED_ITEMS_LIST* list = PopCommandFromRedoList();
+
+    // The event above also runs what waits in the tool queue: another redo there may have
+    // taken the last command
+    if( !list )
+    {
+        m_toolManager->ProcessEvent( EVENTS::UndoRedoPostEvent );
+        return;
+    }
 
     bool shapesChanged = undoListContainsShapesOrFootprints( list );
     bool drillMapChanged = undoListContainsDrillMap( list );

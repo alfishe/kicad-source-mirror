@@ -252,6 +252,10 @@ class NETINFO_ITEM;
  */
 NETINFO_ITEM* KopenapiFindNet( BOARD* aBoard, const std::string& aName );
 
+/// @brief A request's net list with its globs ("HS_*", "{SDA,SCL}") replaced by the names they match, each
+/// net once.  A name on the board is never a glob; what matches nothing stays, for the caller to refuse
+nlohmann::json KopenapiNetNames( BOARD* aBoard, const nlohmann::json& aNets );
+
 /// @brief Board net names close to aName (KopenapiDidYouMean over the unescaped names)
 std::vector<std::string> KopenapiNetSuggestions( BOARD* aBoard, const std::string& aName );
 

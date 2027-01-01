@@ -6293,6 +6293,16 @@ static void riverAnswer( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aRivers, 
 
 static KOPENAPI_RESULT h_pcb_route( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
 {
+    if( std::shared_ptr<PCB_CONTEXT> context = aArgs.contains( "nets" ) ? KopenapiPcbContext( aCtx ) : nullptr )
+    {
+        if( nlohmann::json names = KopenapiNetNames( context->GetBoard(), aArgs["nets"] ); names != aArgs["nets"] )
+        {
+            nlohmann::json args = aArgs;
+            args["nets"] = std::move( names );
+            return h_pcb_route( aCtx, args );
+        }
+    }
+
     if( aArgs.value( "dry_run", false ) && aArgs.value( "engine", std::string( "pns" ) ) == "pns" && !aArgs.contains( "from" ) )
         return pnsDryRun( aCtx, aArgs );
 
@@ -17895,6 +17905,15 @@ static KOPENAPI_RESULT pcbRoute( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& a
                                                      { "none_saved", c.noneSaved }, { "joined_less", c.joinedLess },
                                                      { "too_long", c.tooLong }, { "kept_states", c.keptStates },
                                                      { "dropped_states", c.droppedStates } };
+
+                              // what did not happen is not said
+                              nlohmann::json& row = byStage[stages[i]];
+
+                              for( auto it = row.begin(); it != row.end(); )
+                                  it = *it == 0 ? row.erase( it ) : std::next( it );
+
+                              if( row.empty() )
+                                  byStage.erase( stages[i] );
                           }
 
                           return nlohmann::json{ { "by_stage", byStage }, { "todo_by_round", st.todoByRound },
@@ -24718,7 +24737,7 @@ std::vector<PCB_TRACK*> selectTracks( BOARD* aBoard, const nlohmann::json& aArgs
     if( aArgs.contains( "net" ) && aArgs["net"].is_string() )
         netNames.push_back( aArgs["net"] );
 
-    for( const nlohmann::json& n : netNames )
+    for( const nlohmann::json& n : KopenapiNetNames( aBoard, netNames ) )
     {
         NETINFO_ITEM* net = n.is_string() ? KopenapiFindNet( aBoard, n.get<std::string>() ) : nullptr;
 
@@ -24980,7 +24999,7 @@ static KOPENAPI_RESULT h_pcb_net_ways( KOPENAPI_CONTEXT& aCtx, const nlohmann::j
     board->BuildConnectivity();
     nlohmann::json out = nlohmann::json::array();
 
-    for( const nlohmann::json& n : aArgs.value( "nets", nlohmann::json::array() ) )
+    for( const nlohmann::json& n : KopenapiNetNames( board, aArgs.value( "nets", nlohmann::json::array() ) ) )
     {
         NETINFO_ITEM* info = n.is_string() ? KopenapiFindNet( board, n.get<std::string>() ) : nullptr;
 
@@ -27831,7 +27850,7 @@ static KOPENAPI_RESULT peripheralFanout( KOPENAPI_CONTEXT& aCtx, PCB_CONTEXT& aC
 
     std::set<int> onlyNets;
 
-    for( const nlohmann::json& n : aArgs.value( "nets", nlohmann::json::array() ) )
+    for( const nlohmann::json& n : KopenapiNetNames( aBoard, aArgs.value( "nets", nlohmann::json::array() ) ) )
     {
         if( !n.is_string() )
             continue;
@@ -29072,7 +29091,7 @@ static KOPENAPI_RESULT edgeFanout( KOPENAPI_CONTEXT& aCtx, PCB_CONTEXT& aContext
 
     std::set<int> onlyNets;
 
-    for( const nlohmann::json& n : aArgs.value( "nets", nlohmann::json::array() ) )
+    for( const nlohmann::json& n : KopenapiNetNames( aBoard, aArgs.value( "nets", nlohmann::json::array() ) ) )
     {
         if( !n.is_string() )
             continue;
@@ -29606,7 +29625,7 @@ static KOPENAPI_RESULT h_pcb_fanout( KOPENAPI_CONTEXT& aCtx, const nlohmann::jso
 
     std::set<std::string> onlyNets;
 
-    for( const nlohmann::json& n : aArgs.value( "nets", nlohmann::json::array() ) )
+    for( const nlohmann::json& n : KopenapiNetNames( board, aArgs.value( "nets", nlohmann::json::array() ) ) )
     {
         if( n.is_string() )
         {
@@ -29900,7 +29919,7 @@ KOPENAPI_REGISTER( "pcb_route",
                    "the pieces joined by tracks after the refill, one left apart is a failed row (pour_cut) counted in connections and failed; "
                    "rows (results, failed ones first when cut), other_nets_moved and the grid lists capped at list_limit (counts whole), full: true for all",
                    KOPENAPI_LIST_CAP::Schema( R"json({"type":"object","properties":{
-                        "nets":{"type":"array","items":{"type":"string"}},
+                        "nets":{"type":"array","items":{"type":"string"},"description":"net names or globs (HS_*)"},
                         "layers":{"type":"array","items":{"type":"string"},"default":["F.Cu","B.Cu"]},
                         "order":{"type":"string","enum":["short_first","power_first","dense_first"],"default":"short_first","description":"dense_first: connections at fine-pitch pads first (no track of the net as wide as the rules ask passes between the pad and its neighbour at the rules' clearance, or two of its vias do not fit side by side at the pitch)"},
                         "zones":{"type":"string","enum":["refill","keep"],"default":"refill","description":"refill: pour fills out while routing (they would block every crossing), refilled after; keep: routes must clear the fills"},
@@ -30026,7 +30045,7 @@ KOPENAPI_REGISTER( "pcb_track_list",
                    "full: every item (no limit / cursor) with net code, net class, "
                    "locked, dangling, a via's type and layer span, an arc's mid point",
                    R"json({"type":"object","properties":{
-                        "net":{"type":"string"},"nets":{"type":"array","items":{"type":"string"}},
+                        "net":{"type":"string","description":"a net name or a glob"},"nets":{"type":"array","items":{"type":"string"},"description":"net names or globs (HS_*)"},
                         "between":{"type":"array","items":{"type":"string"},"description":"[\"REF.PAD\", \"REF.PAD\"]: the chain of tracks / vias joining these two pads of one net"},
                         "region":{"type":"array","items":{"type":"number"},"description":"[x0_mm, y0_mm, x1_mm, y1_mm]"},
                         "region_mode":{"type":"string","enum":["inside","touching"],"default":"inside"},
@@ -30045,7 +30064,7 @@ KOPENAPI_REGISTER( "pcb_net_ways",
                    "pads it passes into legs (from, to, length_mm, straight_mm, vias, over: more than max_vias or longer than "
                    "max_detour times straight plus detour_slack_mm, as pcb_route's quality gate); over per way and per net",
                    R"json({"type":"object","required":["nets"],"properties":{
-                        "nets":{"type":"array","items":{"type":"string"}},
+                        "nets":{"type":"array","items":{"type":"string"},"description":"net names or globs (HS_*)"},
                         "max_vias":{"type":"integer","default":4},
                         "max_detour":{"type":"number","default":2.0},
                         "detour_slack_mm":{"type":"number","default":5.0}}})json"_json,
@@ -30058,7 +30077,7 @@ KOPENAPI_REGISTER( "pcb_via_list",
                    "and by size (diameter / drill: count). Paged: limit / cursor (offset: the same as a number), "
                    "full: true for all",
                    R"json({"type":"object","properties":{
-                        "net":{"type":"string"},"nets":{"type":"array","items":{"type":"string"}},
+                        "net":{"type":"string","description":"a net name or a glob"},"nets":{"type":"array","items":{"type":"string"},"description":"net names or globs (HS_*)"},
                         "region":{"type":"array","items":{"type":"number"},"description":"[x0_mm, y0_mm, x1_mm, y1_mm]"},
                         "region_mode":{"type":"string","enum":["inside","touching"],"default":"inside"},
                         "layer":{"type":"string","description":"vias passing this copper layer"},
@@ -30082,7 +30101,7 @@ KOPENAPI_REGISTER( "pcb_tracks_delete",
                    "pcb_route_connection / pcb_track_add",
                    KOPENAPI_LIST_CAP::Schema( R"json({"type":"object","properties":{
                         "uuids":{"type":"array","items":{"type":"string"},"description":"exactly these (pcb_track_list); the filters below are ignored"},
-                        "net":{"type":"string"},"nets":{"type":"array","items":{"type":"string"}},
+                        "net":{"type":"string","description":"a net name or a glob"},"nets":{"type":"array","items":{"type":"string"},"description":"net names or globs (HS_*)"},
                         "all":{"type":"boolean","description":"every track and via (unlocked) - with layer / kinds to narrow"},
                         "between":{"type":"array","items":{"type":"string"},"description":"[\"REF.PAD\", \"REF.PAD\"]"},
                         "region":{"type":"array","items":{"type":"number"},"description":"[x0_mm, y0_mm, x1_mm, y1_mm]"},
@@ -30108,7 +30127,7 @@ KOPENAPI_REGISTER( "pcb_tracks_update",
                    "unchanged (already so), the first uuids (list_limit, full: true for all)",
                    KOPENAPI_LIST_CAP::Schema( R"json({"type":"object","properties":{
                         "uuids":{"type":"array","items":{"type":"string"},"description":"exactly these (pcb_track_list); the filters below are ignored"},
-                        "net":{"type":"string"},"nets":{"type":"array","items":{"type":"string"}},
+                        "net":{"type":"string","description":"a net name or a glob"},"nets":{"type":"array","items":{"type":"string"},"description":"net names or globs (HS_*)"},
                         "all":{"type":"boolean","description":"every track and via - with layer / kinds to narrow"},
                         "between":{"type":"array","items":{"type":"string"},"description":"[\"REF.PAD\", \"REF.PAD\"]: the copper joining them"},
                         "region":{"type":"array","items":{"type":"number"},"description":"[x0_mm, y0_mm, x1_mm, y1_mm]"},
@@ -30134,7 +30153,7 @@ KOPENAPI_REGISTER( "pcb_tracks_cleanup",
                    "limit it; zone fills that are not current are refilled first (refill_first). Answers counts per kind, per net and per layer, the box, the first items (uuid, "
                    "net, where; list_limit, full: true for all); dry_run changes nothing",
                    KOPENAPI_LIST_CAP::Schema( R"json({"type":"object","properties":{
-                        "net":{"type":"string"},"nets":{"type":"array","items":{"type":"string"}},
+                        "net":{"type":"string","description":"a net name or a glob"},"nets":{"type":"array","items":{"type":"string"},"description":"net names or globs (HS_*)"},
                         "dangling_tracks":{"type":"boolean","default":true},
                         "dangling_vias":{"type":"boolean","default":true},
                         "redundant_vias":{"type":"boolean","default":true},
@@ -30282,7 +30301,7 @@ KOPENAPI_REGISTER( "pcb_fanout",
                    "stub end, via, row, jog)",
                    KOPENAPI_LIST_CAP::Schema( R"json({"type":"object","required":["ref"],"properties":{
                         "ref":{"type":"string"},
-                        "nets":{"type":"array","items":{"type":"string"},"description":"only these nets"},
+                        "nets":{"type":"array","items":{"type":"string"},"description":"only these nets: names or globs (HS_*)"},
                         "outer_rings_direct":{"type":"integer","minimum":0},
                         "via_diameter_mm":{"type":"number"},"via_drill_mm":{"type":"number"},
                         "width_mm":{"type":"number"},

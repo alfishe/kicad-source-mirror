@@ -63,6 +63,49 @@ NETINFO_ITEM* KopenapiFindNet( BOARD* aBoard, const std::string& aName )
 }
 
 
+nlohmann::json KopenapiNetNames( BOARD* aBoard, const nlohmann::json& aNets )
+{
+    if( !aNets.is_array() )
+        return aNets;
+
+    nlohmann::json        out = nlohmann::json::array();
+    std::set<std::string> seen;
+
+    for( const nlohmann::json& n : aNets )
+    {
+        const std::string name = n.is_string() ? n.get<std::string>() : std::string();
+
+        if( name.find_first_of( "*?{" ) == std::string::npos || KopenapiFindNet( aBoard, name ) )
+        {
+            if( !n.is_string() || seen.insert( name ).second )
+                out.push_back( n );
+
+            continue;
+        }
+
+        bool matched = false;
+
+        for( NETINFO_ITEM* net : aBoard->GetNetInfo() )
+        {
+            const std::string candidate = netName( net->GetNetname() );
+
+            if( net->GetNetCode() <= 0 || !KopenapiGlob( name, candidate ) )
+                continue;
+
+            matched = true;
+
+            if( seen.insert( candidate ).second )
+                out.push_back( candidate );
+        }
+
+        if( !matched )
+            out.push_back( n );
+    }
+
+    return out;
+}
+
+
 std::vector<std::string> KopenapiNetSuggestions( BOARD* aBoard, const std::string& aName )
 {
     std::vector<std::string> names;

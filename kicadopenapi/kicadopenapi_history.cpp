@@ -117,15 +117,21 @@ struct KOPENAPI_HISTORY::IMPL
         if( !swept )
         {
             swept = true;
-            std::error_code ec;
+            namespace fs = std::filesystem;
+            std::error_code       ec;
+            std::vector<fs::path> gone;
 
-            for( const auto& entry : std::filesystem::directory_iterator( dir.GetPath().ToStdString( wxConvUTF8 ), ec ) )
+            for( fs::directory_iterator it( fs::path( dir.GetPath().wc_str() ), ec ), end; !ec && it != end;
+                 it.increment( ec ) )
             {
-                const long pid = std::atol( entry.path().filename().string().c_str() );
+                const long pid = std::atol( it->path().filename().string().c_str() );
 
-                if( entry.is_directory() && pid > 0 && !kopenapi::platform::ProcessAlive( pid ) )
-                    std::filesystem::remove_all( entry.path(), ec );
+                if( pid > 0 && !kopenapi::platform::ProcessAlive( pid ) )
+                    gone.push_back( it->path() );
             }
+
+            for( const fs::path& path : gone )
+                KopenapiRemoveTree( wxString( path.wstring() ) );
         }
 
         dir.AppendDir( wxString::Format( wxS( "%lu" ), wxGetProcessId() ) );
@@ -181,7 +187,7 @@ struct KOPENAPI_HISTORY::IMPL
     /// refused: first every GUI mark is found in its undo stack, and when any is not, nothing is
     /// undone anywhere and aRefused says why (a partly rolled back schematic / board pair would be
     /// a state that never existed).
-    nlohmann::json restore( KOPENAPI_CONTEXT& aCtx, const MARK& aMark, std::string& aRefused )
+    nlohmann::json restore( KOPENAPI_CONTEXT& aCtx, const MARK& aMark, std::string& aRefused, bool aDryRun = false )
     {
         nlohmann::json done = nlohmann::json::object();
         const auto     histories = KOPENAPI_REGISTRY::Get().DocumentHistories();
@@ -217,6 +223,12 @@ struct KOPENAPI_HISTORY::IMPL
 
             if( it == histories.end() )
                 continue;
+
+            if( aDryRun )
+            {
+                done[domain] = doc.undo ? "would be undone in the editor" : "would be restored from the copy";
+                continue;
+            }
 
             bool ok = false;
 
@@ -685,7 +697,8 @@ KOPENAPI_RESULT KOPENAPI_HISTORY::Rollback( KOPENAPI_CONTEXT& aCtx, const nlohma
     }
 
     std::string    refused;
-    nlohmann::json documents = d->restore( aCtx, *target, refused );
+    const bool     dryRun = aArgs.value( "dry_run", false );
+    nlohmann::json documents = d->restore( aCtx, *target, refused, dryRun );
 
     // Not reachable: nothing was undone, the log and the checkpoints stay as they are
     if( !refused.empty() )
@@ -695,6 +708,24 @@ KOPENAPI_RESULT KOPENAPI_HISTORY::Rollback( KOPENAPI_CONTEXT& aCtx, const nlohma
                                                                          + " exactly, nothing was undone: "
                                                                          + refused } } },
                                        { "documents", documents } } };
+    }
+
+    if( dryRun )
+    {
+        nlohmann::json steps = nlohmann::json::array(), marks = nlohmann::json::array();
+
+        for( auto it = d->log.rbegin(); it != d->log.rend() && it->seq > keepUpTo; ++it )
+            steps.push_back( { { "seq", it->seq }, { "method", it->method }, { "args", it->args },
+                               { "time", it->time }, { "status", it->status } } );
+
+        for( const CHECKPOINT& c : d->checkpoints )
+        {
+            if( c.afterSeq > keepUpTo )
+                marks.push_back( c.name );
+        }
+
+        return KOPENAPI_RESULT::Ok( { { "dry_run", true }, { "would_roll_back", what }, { "documents", documents },
+                                      { "would_undo", steps }, { "checkpoints_lost", marks } } );
     }
 
     d->epoch++;   // the documents moved: calls running during this one are not "unmarked edits"
@@ -839,10 +870,12 @@ KOPENAPI_REGISTER( "rollback",
                    "(edit_log); GUI: undo in the editors (edits by hand since then are undone too), "
                    "headless: the copies are loaded back (unsaved). Later log entries and checkpoints go. "
                    "Exact or refused (409, nothing undone): when an editor's undo stack no longer reaches "
-                   "the target (dropped at the undo limit, cleared, or replaced after an undo)",
+                   "the target (dropped at the undo limit, cleared, or replaced after an undo). dry_run tells which "
+                   "steps and checkpoints would go, or that it would be refused",
                    R"json({"type":"object","properties":{
                         "checkpoint":{"type":"string"},
-                        "steps":{"type":"integer","default":1}}})json"_json,
+                        "steps":{"type":"integer","default":1},
+                        "dry_run":{"type":"boolean","default":false}}})json"_json,
                    false, h_rollback, 300 );
 
 

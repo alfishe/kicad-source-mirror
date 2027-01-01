@@ -676,12 +676,32 @@ nlohmann::json KopenapiRankedPage( std::vector<std::pair<KOPENAPI_TEXT_MATCH, nl
 }
 
 
-void KopenapiRemoveTree( const wxString& aDir )
+/// @brief One pass, each entry tried once.  std::filesystem::remove_all of MinGW never returns when another
+/// process removes the same folder at the same time
+static void removeTree( const std::filesystem::path& aPath )
 {
+    namespace fs = std::filesystem;
     std::error_code ec;
 
+    if( fs::is_directory( fs::symlink_status( aPath, ec ) ) )
+    {
+        std::vector<fs::path> inside;
+
+        for( fs::directory_iterator it( aPath, ec ), end; !ec && it != end; it.increment( ec ) )
+            inside.push_back( it->path() );
+
+        for( const fs::path& path : inside )
+            removeTree( path );
+    }
+
+    fs::remove( aPath, ec );
+}
+
+
+void KopenapiRemoveTree( const wxString& aDir )
+{
     if( !aDir.IsEmpty() )
-        std::filesystem::remove_all( std::filesystem::path( aDir.wc_str() ), ec );
+        removeTree( std::filesystem::path( aDir.wc_str() ) );
 }
 
 
