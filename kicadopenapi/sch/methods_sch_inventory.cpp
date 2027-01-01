@@ -601,6 +601,10 @@ static KOPENAPI_RESULT h_sch_net_list( KOPENAPI_CONTEXT& aCtx, const nlohmann::j
 }
 
 
+/// pins listed per list of a net card
+constexpr size_t NET_PINS_LIST_CAP = 100;
+
+
 static KOPENAPI_RESULT h_sch_net_get( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aRawArgs )
 {
     std::string          aliasError;
@@ -802,18 +806,25 @@ static KOPENAPI_RESULT h_sch_net_get( KOPENAPI_CONTEXT& aCtx, const nlohmann::js
             nameList.push_back( n );
     }
 
-    return KOPENAPI_RESULT::Ok( { { "name", found->name },
-                                  { "code", found->code },
-                                  { "names", nameList },
-                                  { "net_class", str( context->GetSchematic()->Project().GetProjectFile().NetSettings()
-                                                              ->GetEffectiveNetClass( wxString::FromUTF8( found->name ) )->GetName() ) },
-                                  { "in_netlist", exported },
-                                  { "pins", allPins },
-                                  { "drivers", drivers },
-                                  { "loads", loads },
-                                  { "other_pins", passive },
-                                  { "sheets", sheets },
-                                  { "inferred", inferred } } );
+    const KOPENAPI_LIST_CAP cap( aArgs, NET_PINS_LIST_CAP );
+
+    for( nlohmann::json& sheet : sheets )
+        cap.Put( sheet, "pins", sheet["pins"] );
+
+    nlohmann::json card = { { "name", found->name },
+                            { "code", found->code },
+                            { "names", nameList },
+                            { "net_class", str( context->GetSchematic()->Project().GetProjectFile().NetSettings()
+                                                        ->GetEffectiveNetClass( wxString::FromUTF8( found->name ) )->GetName() ) },
+                            { "in_netlist", exported },
+                            { "sheets", sheets },
+                            { "inferred", inferred } };
+
+    cap.Put( card, "pins", allPins );
+    cap.Put( card, "drivers", drivers );
+    cap.Put( card, "loads", loads );
+    cap.Put( card, "other_pins", passive );
+    return KOPENAPI_RESULT::Ok( card );
 }
 
 
@@ -941,10 +952,11 @@ KOPENAPI_REGISTER( "sch_net_get",
                    "Schematic net card: every pin (REF.PIN, pin name, electrical type, value, sheet, footprint "
                    "pads and pad_status mapped/unmapped/no_footprint like the netlist exporter), drivers "
                    "vs loads, all names along the hierarchy, per sheet instance the labels, sheet ports, wires "
-                   "and junctions, inferred role with basis; look up by name (or net), code or pin REF.PIN",
-                   R"json({"type":"object","properties":{
+                   "and junctions, inferred role with basis; the lists of pins cut to list_limit, full: true for all; "
+                   "look up by name (or net), code or pin REF.PIN",
+                   KOPENAPI_LIST_CAP::Schema( R"json({"type":"object","properties":{
                         "name":{"type":"string"},"net":{"type":"string","description":"the same as name"},"code":{"type":"integer"},
-                        "pin":{"type":"string","description":"REF.PIN, e.g. U3.14"}}})json"_json,
+                        "pin":{"type":"string","description":"REF.PIN, e.g. U3.14"}}})json"_json, NET_PINS_LIST_CAP ),
                    false, h_sch_net_get );
 
 KOPENAPI_REGISTER( "sch_netlist",

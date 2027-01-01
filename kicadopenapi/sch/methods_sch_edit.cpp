@@ -2262,6 +2262,10 @@ KOPENAPI_RESULT updateSymbols( KOPENAPI_CONTEXT& aCtx, SCH_CONTEXT& aContext, co
 } // namespace
 
 
+/// pins listed in the answer of an edit
+constexpr size_t SYMBOL_PINS_LIST_CAP = 20;
+
+
 static KOPENAPI_RESULT h_sch_symbol_update( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
 {
     std::shared_ptr<SCH_CONTEXT> context = KopenapiSchContext( aCtx );
@@ -2381,6 +2385,7 @@ static KOPENAPI_RESULT h_sch_symbol_update( KOPENAPI_CONTEXT& aCtx, const nlohma
     if( !warnings.empty() )
         card["warnings"] = warnings;
 
+    KOPENAPI_LIST_CAP( aArgs, SYMBOL_PINS_LIST_CAP ).Put( card, "pins", card["pins"] );
     attachFootprintCheck( aCtx, aArgs, card );
     return KOPENAPI_RESULT::Ok( card );
 }
@@ -5289,8 +5294,8 @@ KOPENAPI_REGISTER( "sch_symbol_update",
                                 "(value, footprint, fields, dnp / in_bom / on_board / in_pos; every unit of a part); "
                                 "all or nothing: an unknown reference 404 (missing) unless skip_missing, a locked one "
                                 "409; answers updated, unchanged and the number of changes. A new field is added "
-                                "hidden; null removes one." ) + EDIT_NOTE,
-                   R"json({"type":"object","properties":{
+                                "hidden; null removes one. One part: its card, pins cut to list_limit." ) + EDIT_NOTE,
+                   KOPENAPI_LIST_CAP::Schema( R"json({"type":"object","properties":{
                         "refs":{"type":"array","items":{"type":"string"},"description":"the same change on several parts"},
                         "items":{"type":"array","description":"a change per part or group of parts","items":{"type":"object","properties":{
                             "ref":{"type":"string"},"refs":{"type":"array","items":{"type":"string"}},
@@ -5310,7 +5315,7 @@ KOPENAPI_REGISTER( "sch_symbol_update",
                         "in_pos":{"type":"boolean","description":"in the position (pick and place) files"},
                         "field_positions":{"type":"object","description":"per field name: {x_mm, y_mm}, \"hide\" or \"show\""},
                         "autoplace_fields":{"type":"boolean","default":false,"description":"re-place reference / value text clear of other parts, texts and wires (done anyway after a move)"},
-                        "override_locks":{"type":"boolean","default":false}}})json"_json,
+                        "override_locks":{"type":"boolean","default":false}}})json"_json, SYMBOL_PINS_LIST_CAP ),
                    false, h_sch_symbol_update );
 
 KOPENAPI_REGISTER( "sch_items_move",

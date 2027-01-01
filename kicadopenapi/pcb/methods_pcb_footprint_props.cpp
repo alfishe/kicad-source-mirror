@@ -1059,6 +1059,42 @@ static KOPENAPI_RESULT h_pcb_footprint_delete( KOPENAPI_CONTEXT& aCtx, const nlo
 }
 
 
+/// @brief Rows of parts ({ ref, lib_id, ... }), rows equal but for their ref joined into one with refs
+class PART_ROWS
+{
+public:
+    explicit PART_ROWS( bool aGroup ) : m_group( aGroup ) {}
+
+    void Add( nlohmann::json aRow )
+    {
+        if( m_group )
+        {
+            const nlohmann::json ref = aRow["ref"];
+            aRow.erase( "ref" );
+
+            const auto [it, added] = m_rowOf.try_emplace( aRow.dump(), m_rows.size() );
+
+            if( !added )
+            {
+                m_rows[it->second]["refs"].push_back( ref );
+                return;
+            }
+
+            aRow["refs"] = nlohmann::json::array( { ref } );
+        }
+
+        m_rows.push_back( std::move( aRow ) );
+    }
+
+    const nlohmann::json& Rows() const { return m_rows; }
+
+private:
+    bool                          m_group;
+    nlohmann::json                m_rows = nlohmann::json::array();
+    std::map<std::string, size_t> m_rowOf;
+};
+
+
 static KOPENAPI_RESULT h_pcb_footprint_lib_diff( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
 {
     std::shared_ptr<PCB_CONTEXT> context = KopenapiPcbContext( aCtx );
@@ -1074,7 +1110,7 @@ static KOPENAPI_RESULT h_pcb_footprint_lib_diff( KOPENAPI_CONTEXT& aCtx, const n
 
     std::map<LIB_ID, std::shared_ptr<FOOTPRINT>> cache;
     std::map<std::string, int>                   counts;
-    nlohmann::json                               items = nlohmann::json::array();
+    PART_ROWS                                    rows( aArgs.value( "group", false ) );
 
     for( FOOTPRINT* fp : fps )
     {
@@ -1099,10 +1135,10 @@ static KOPENAPI_RESULT h_pcb_footprint_lib_diff( KOPENAPI_CONTEXT& aCtx, const n
         if( !diff.empty() )
             row["differences"] = diff;
 
-        items.push_back( row );
+        rows.Add( std::move( row ) );
     }
 
-    nlohmann::json result = { { "checked", fps.size() }, { "counts", counts }, { "items", items } };
+    nlohmann::json result = { { "checked", fps.size() }, { "counts", counts }, { "items", rows.Rows() } };
 
     if( !missing.empty() )
         result["missing"] = missing;
@@ -1336,11 +1372,8 @@ static KOPENAPI_RESULT h_pcb_parts_check( KOPENAPI_CONTEXT& aCtx, const nlohmann
 
     std::map<LIB_ID, std::shared_ptr<FOOTPRINT>> cache;
     std::map<std::string, int>                   counts;
-    std::vector<nlohmann::json>                  rows;
+    PART_ROWS                                    rows( aArgs.value( "group", false ) );
     int                                          problems = 0;
-    const bool                                   group = aArgs.value( "group", false );
-
-    std::map<std::pair<std::string, std::string>, size_t> groups;
 
     for( FOOTPRINT* fp : fps )
     {
@@ -1390,24 +1423,10 @@ static KOPENAPI_RESULT h_pcb_parts_check( KOPENAPI_CONTEXT& aCtx, const nlohmann
 
         row["findings"] = findings;
 
-        if( group )
-        {
-            const auto [it, added] = groups.try_emplace( { row["lib_id"].get<std::string>(), findings.dump() }, rows.size() );
-
-            if( !added )
-            {
-                rows[it->second]["refs"].push_back( row["ref"] );
-                continue;
-            }
-
-            row["refs"] = nlohmann::json::array( { row["ref"] } );
-            row.erase( "ref" );
-        }
-
-        rows.push_back( std::move( row ) );
+        rows.Add( std::move( row ) );
     }
 
-    nlohmann::json result = KopenapiPage( rows, aArgs );
+    nlohmann::json result = KopenapiPage( rows.Rows(), aArgs );
     result["checked"] = fps.size();
     result["with_problems"] = problems;
     result["counts"] = counts;
@@ -1468,6 +1487,7 @@ KOPENAPI_REGISTER( "pcb_footprint_lib_diff",
                    "default every footprint, only those not the same",
                    R"json({"type":"object","properties":{
                         "ref":{"type":"string"},"refs":{"type":"array","items":{"type":"string"}},
+                        "group":{"type":"boolean","default":false,"description":"one row per lib_id and set of differences, its parts in refs"},
                         "include_same":{"type":"boolean","default":false}}})json"_json,
                    false, h_pcb_footprint_lib_diff, 300 );
 

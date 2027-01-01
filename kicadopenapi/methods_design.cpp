@@ -285,7 +285,9 @@ static KOPENAPI_RESULT h_design_parity( KOPENAPI_CONTEXT& aCtx, const nlohmann::
         const nlohmann::json checkArgs = KopenapiFull( aArgs ) ? nlohmann::json{ { "problems_only", true }, { "full", true } }
                                                                : nlohmann::json{ { "problems_only", true }, { "limit", std::clamp( limit, 1, 1000 ) } };
         KOPENAPI_RESULT symbols = callMethod( aCtx, "sch_footprint_check", checkArgs );
-        KOPENAPI_RESULT boardParts = callMethod( aCtx, "pcb_parts_check", checkArgs );
+        nlohmann::json  boardArgs = checkArgs;
+        boardArgs["group"] = true;
+        KOPENAPI_RESULT boardParts = callMethod( aCtx, "pcb_parts_check", boardArgs );
 
         const int symbolProblems = symbols.status == 200 ? symbols.body.value( "problems", 0 ) : 0;
         const int boardProblems = boardParts.status == 200 ? boardParts.body.value( "with_problems", 0 ) : 0;
@@ -348,6 +350,10 @@ static KOPENAPI_RESULT h_design_parity( KOPENAPI_CONTEXT& aCtx, const nlohmann::
 }
 
 
+/// entries listed per list of net_get's two cards
+constexpr size_t NET_GET_LIST_CAP = 20;
+
+
 static KOPENAPI_RESULT h_net_get( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aRawArgs )
 {
     std::string          aliasError;
@@ -364,10 +370,10 @@ static KOPENAPI_RESULT h_net_get( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
 
     nlohmann::json lookup = name.empty() ? nlohmann::json{ { "pin", pin } } : nlohmann::json{ { "name", name } };
 
+    // the two sides are compared whole; the answer's lists are cut at the end
+    lookup["full"] = true;
     KOPENAPI_RESULT sch = callMethod( aCtx, "sch_net_get", lookup );
-    nlohmann::json  pcbLookup = lookup;
-    pcbLookup["full"] = true;
-    KOPENAPI_RESULT pcb = callMethod( aCtx, "pcb_net_get", pcbLookup );
+    KOPENAPI_RESULT pcb = callMethod( aCtx, "pcb_net_get", lookup );
 
     const bool schOpen = sch.status != 409 && sch.status != 503;
     const bool pcbOpen = pcb.status != 409 && pcb.status != 503;
@@ -441,7 +447,7 @@ static KOPENAPI_RESULT h_net_get( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
     {
         for( const std::string& pad : boardPads )
         {
-            KOPENAPI_RESULT viaPad = callMethod( aCtx, "sch_net_get", { { "pin", pad } } );
+            KOPENAPI_RESULT viaPad = callMethod( aCtx, "sch_net_get", { { "pin", pad }, { "full", true } } );
 
             if( viaPad.status == 200 )
             {
@@ -515,13 +521,43 @@ static KOPENAPI_RESULT h_net_get( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
         link = "board_only";
     }
 
-    return KOPENAPI_RESULT::Ok( { { "name", sch.status == 200 ? sch.body["name"] : boardNets[0]["name"] },
-                                  { "link", link },
-                                  { "pads_only_in_schematic", onlySch },
-                                  { "pads_only_on_board", onlyBoard },
-                                  { "basis", basis },
-                                  { "schematic", sch.status == 200 ? sch.body : nlohmann::json() },
-                                  { "board", boardNets } } );
+    const KOPENAPI_LIST_CAP cap( aArgs, NET_GET_LIST_CAP );
+    auto                    cut = [&]( nlohmann::json& aCard, std::initializer_list<const char*> aKeys )
+    {
+        for( const char* key : aKeys )
+        {
+            if( aCard.contains( key ) )
+                cap.Put( aCard, key, aCard[key] );
+        }
+    };
+
+    nlohmann::json answer = { { "name", sch.status == 200 ? sch.body["name"] : boardNets[0]["name"] },
+                              { "link", link },
+                              { "pads_only_in_schematic", onlySch },
+                              { "pads_only_on_board", onlyBoard },
+                              { "basis", basis },
+                              { "schematic", sch.status == 200 ? sch.body : nlohmann::json() } };
+
+    cut( answer, { "pads_only_in_schematic", "pads_only_on_board" } );
+
+    if( sch.status == 200 )
+    {
+        cut( answer["schematic"], { "pins", "drivers", "loads", "other_pins" } );
+
+        for( nlohmann::json& sheet : answer["schematic"]["sheets"] )
+            cut( sheet, { "pins" } );
+    }
+
+    for( nlohmann::json& card : boardNets )
+    {
+        cut( card, { "pad_list", "footprints" } );
+
+        if( card.contains( "routing" ) && card["routing"].is_object() )
+            cut( card["routing"], { "unrouted_list" } );
+    }
+
+    answer["board"] = boardNets;
+    return KOPENAPI_RESULT::Ok( answer );
 }
 
 
@@ -657,7 +693,8 @@ KOPENAPI_REGISTER( "design_parity",
                    "and nets). parts (default on): symbol <-> footprint <-> 3D model cross-check with its own "
                    "consistent flag — symbol pins without a pad on the placed footprint, symbol footprint field vs "
                    "placed lib_id, symbol pins vs the library footprint (sch_footprint_check), placed footprint vs "
-                   "its library copy incl. 3D models, model files and metadata (pcb_parts_check); libraries as on disk now",
+                   "its library copy incl. 3D models, model files and metadata (pcb_parts_check, parts with the same "
+                   "findings in one row, refs); libraries as on disk now",
                    R"json({"type":"object","properties":{
                         "list_limit":{"type":"integer","default":50,"description":"max listed items per finding"},"full":{"type":"boolean","default":false,"description":"everything: every item (no page limit) and every entry of every list in the answer (no list_limit); large on a big design"},
                         "parts":{"type":"boolean","default":true,"description":"include the parts cross-check"}}})json"_json,
@@ -667,11 +704,12 @@ KOPENAPI_REGISTER( "net_get",
                    "One net from both sides: the schematic net card and the board net card(s) holding its "
                    "pads, matched through pads (names may differ), with link status identical / renamed / "
                    "split_on_board / pads_missing_on_board / schematic_only / board_only; works with one "
-                   "document open too",
-                   R"json({"type":"object","properties":{
+                   "document open too; all pads are compared, the lists of both cards cut to list_limit "
+                   "(full: true for all)",
+                   KOPENAPI_LIST_CAP::Schema( R"json({"type":"object","properties":{
                         "name":{"type":"string","description":"net name on either side"},
                         "net":{"type":"string","description":"the same as name"},
-                        "pin":{"type":"string","description":"REF.PIN"}}})json"_json,
+                        "pin":{"type":"string","description":"REF.PIN"}}})json"_json, NET_GET_LIST_CAP ),
                    false, h_net_get );
 
 KOPENAPI_MARK_EDITING( "design_update_board", "design_update_schematic" );

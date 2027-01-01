@@ -22214,6 +22214,94 @@ static NETINFO_ITEM* stitchNetOf( KOPENAPI_CONTEXT& aCtx, BOARD* aBoard, const n
 }
 
 
+/// @brief The points of a grid (aStep apart, from aArea's top left corner) for which aPoly.Contains() is true,
+/// appended to aPoints column by column.  Each contour's crossings are taken once per grid row, so the
+/// cost is that of the contour and the grid, not their product.
+static void gridPointsInside( const SHAPE_POLY_SET& aPoly, const BOX2I& aArea, int aStep, std::vector<VECTOR2I>& aPoints )
+{
+    const int                     x0 = aArea.GetLeft(), y0 = aArea.GetTop();
+    const int                     cols = aArea.GetWidth() / aStep + 1, rows = aArea.GetHeight() / aStep + 1;
+    std::vector<int>              owner( (size_t) cols * rows, 0 );   // the outline a point is in, 0 none
+    std::vector<std::vector<int>> ends( rows );                       // per row: a point left of an end is across that edge
+
+    // cells inside aChain that hold aFrom get aTo; the arithmetic is SHAPE_LINE_CHAIN::PointInside's
+    auto paint = [&]( const SHAPE_LINE_CHAIN& aChain, int aFrom, int aTo )
+    {
+        const int count = aChain.PointCount();
+
+        if( !aChain.IsClosed() || count < 3 )
+            return;
+
+        int firstRow = rows, lastRow = -1;
+
+        for( int i = 0; i < count; ++i )
+        {
+            const VECTOR2I& p1 = aChain.CPoint( i );
+            const VECTOR2I& p2 = aChain.CPoint( i + 1 == count ? 0 : i + 1 );
+            const VECTOR2I  diff = p2 - p1;
+
+            if( diff.y == 0 )
+                continue;
+
+            // the edge crosses the rows with min < y <= max
+            const int64_t lo = (int64_t) std::min( p1.y, p2.y ) - y0, hi = (int64_t) std::max( p1.y, p2.y ) - y0;
+
+            if( hi < 0 )
+                continue;
+
+            const int from = lo < 0 ? 0 : (int) std::min<int64_t>( lo / aStep + 1, rows );
+            const int to = (int) std::min<int64_t>( hi / aStep, rows - 1 );
+
+            for( int row = from; row <= to; ++row )
+            {
+                ends[row].push_back( p1.x + rescale( diff.x, y0 + row * aStep - p1.y, diff.y ) );
+                firstRow = std::min( firstRow, row );
+                lastRow = std::max( lastRow, row );
+            }
+        }
+
+        for( int row = firstRow; row <= lastRow; ++row )
+        {
+            std::vector<int>& xs = ends[row];
+            std::sort( xs.begin(), xs.end() );
+
+            // an odd number of ends right of the point: inside, i.e. from ends[k] up to before ends[k + 1]
+            for( size_t k = xs.size() % 2; k + 1 < xs.size(); k += 2 )
+            {
+                const int64_t a = (int64_t) xs[k] - x0, b = (int64_t) xs[k + 1] - x0;
+
+                for( int64_t col = a <= 0 ? 0 : ( a + aStep - 1 ) / aStep; col < cols && col * aStep < b; ++col )
+                {
+                    int& cell = owner[(size_t) col * rows + row];
+
+                    if( cell == aFrom )
+                        cell = aTo;
+                }
+            }
+
+            xs.clear();
+        }
+    };
+
+    for( int o = 0; o < aPoly.OutlineCount(); ++o )
+    {
+        paint( aPoly.COutline( o ), 0, o + 1 );
+
+        for( int h = 0; h < aPoly.HoleCount( o ); ++h )
+            paint( aPoly.CHole( o, h ), o + 1, 0 );
+    }
+
+    for( int col = 0; col < cols; ++col )
+    {
+        for( int row = 0; row < rows; ++row )
+        {
+            if( owner[(size_t) col * rows + row] )
+                aPoints.emplace_back( x0 + col * aStep, y0 + row * aStep );
+        }
+    }
+}
+
+
 static KOPENAPI_RESULT pcbStitch( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs, bool aQuiet )
 {
     std::shared_ptr<PCB_CONTEXT> context = KopenapiPcbContext( aCtx );
@@ -23288,16 +23376,7 @@ static KOPENAPI_RESULT pcbStitch( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
                             SHAPE_POLY_SET room = island;
                             room.Deflate( viaDia / 2, CORNER_STRATEGY::ROUND_ALL_CORNERS, ARC_HIGH_DEF );
 
-                            const BOX2I ib = island.BBox();
-
-                            for( int x = ib.GetLeft(); x <= ib.GetRight(); x += step )
-                            {
-                                for( int y = ib.GetTop(); y <= ib.GetBottom(); y += step )
-                                {
-                                    if( room.Contains( VECTOR2I( x, y ) ) )
-                                        candidates.emplace_back( x, y );
-                                }
-                            }
+                            gridPointsInside( room, island.BBox(), std::max( step, pcbIUScale.mmToIU( 0.05 ) ), candidates );
                         }
                     }
                 }
@@ -23683,20 +23762,46 @@ static KOPENAPI_RESULT pcbStitch( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
                     return finePads.count( from ) ? 2 : 1;
                 };
 
+                constexpr size_t      SPOTS_KEPT = 400;
+                const bool            isZone = item->Type() == PCB_ZONE_T;
                 std::vector<SPOT_KEY> keys;
                 keys.reserve( candidates.size() );
 
                 for( size_t i = 0; i < candidates.size(); ++i )
+                    keys.push_back( { false, false, false, 1, static_cast<double>( stubLength( candidates[i] ) ), i } );
+
+                // an island's spots differ in the plane, the other nets' pours and the stub only: shortest stub first, the
+                // costly two are not asked once enough spots of the best kind are known
+                if( isZone )
                 {
-                    const VECTOR2I& at = candidates[i];
-                    const bool      plane = planeAt.emplace( std::make_pair( at.x, at.y ), onPlane( at ) ).first->second
-                                            || joinAt.count( { at.x, at.y } );
-                    keys.push_back( { plane, intoOther( at ), item->Type() != PCB_ZONE_T && onWayOfPart( at, stubPadOf( at ) ),
-                                      item->Type() == PCB_ZONE_T ? 1 : rankOf( at ),
-                                      static_cast<double>( stubLength( at ) ), i } );
+                    std::sort( keys.begin(), keys.end(),
+                               []( const SPOT_KEY& x, const SPOT_KEY& y ) { return x.stub != y.stub ? x.stub < y.stub : x.index < y.index; } );
                 }
 
-                const size_t keep = std::min<size_t>( keys.size(), 400 );
+                size_t asked = 0, bestKind = 0;
+
+                for( ; asked < keys.size() && bestKind < SPOTS_KEPT; ++asked )
+                {
+                    SPOT_KEY&       key = keys[asked];
+                    const VECTOR2I& at = candidates[key.index];
+
+                    key.plane = planeAt.emplace( std::make_pair( at.x, at.y ), onPlane( at ) ).first->second || joinAt.count( { at.x, at.y } );
+                    key.into = intoOther( at );
+
+                    if( !isZone )
+                    {
+                        key.way = onWayOfPart( at, stubPadOf( at ) );
+                        key.rank = rankOf( at );
+                    }
+                    else if( key.plane && !key.into )
+                    {
+                        bestKind++;
+                    }
+                }
+
+                keys.resize( asked );
+
+                const size_t keep = std::min( keys.size(), SPOTS_KEPT );
                 std::partial_sort( keys.begin(), keys.begin() + keep, keys.end(),
                                    []( const SPOT_KEY& x, const SPOT_KEY& y )
                                    {
