@@ -8,7 +8,7 @@
 #include <kicadopenapi_registry.h>
 #include <kicadopenapi_util.h>
 #include <kiface_base.h>
-#include <kiface_ids.h>
+#include <kiface_services.h>
 #include <kiway.h>
 #include <lib_id.h>
 #include <sch_label.h>
@@ -160,6 +160,12 @@ std::vector<std::string> PAD_RESOLVER::Resolve( const SCH_PIN* aPin, const SCH_S
 
     const std::set<wxString>& pads = FootprintPads( fpId.GetUniStringLibId() );
 
+    if( pads.empty() && FootprintExists( fpId.GetUniStringLibId() ) )
+    {
+        aStatus = "unmapped";
+        return {};
+    }
+
     if( pads.empty() )
     {
         aStatus = "footprint_not_found";
@@ -207,6 +213,22 @@ const std::set<wxString>& PAD_RESOLVER::FootprintPads( const wxString& aFootprin
     }
 
     return pads;
+}
+
+
+bool PAD_RESOLVER::FootprintExists( const wxString& aFootprintId )
+{
+    // loads the library, which the link test expects
+    if( !FootprintPads( aFootprintId ).empty() )
+        return true;
+
+    KIFACE* cvpcb = m_kiway && m_project ? m_kiway->KiFACE( KIWAY::FACE_CVPCB ) : nullptr;
+
+    if( !cvpcb )
+        return false;
+
+    KIFACE_TEST_FOOTPRINT_LINK_SERVICE::Type test = GetKifaceService<KIFACE_TEST_FOOTPRINT_LINK_SERVICE>( cvpcb );
+    return test && test( aFootprintId, m_project ) == 0;
 }
 
 

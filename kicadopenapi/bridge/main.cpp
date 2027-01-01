@@ -404,7 +404,7 @@ json Error(const json& id, int code, const std::string& message)
 
 json ToolResult(const json& data, bool isError = false)
 {
-    return {{"content", json::array({{{"type", "text"}, {"text", data.dump(2, ' ', false, json::error_handler_t::replace)}}})},
+    return {{"content", json::array({{{"type", "text"}, {"text", data.dump(-1, ' ', false, json::error_handler_t::replace)}}})},
             {"structuredContent", data},
             {"isError", isError}};
 }

@@ -26,8 +26,10 @@
 #include <zone.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <map>
+#include <optional>
 #include <set>
 
 
@@ -529,6 +531,29 @@ static KOPENAPI_RESULT h_pcb_footprint_list( KOPENAPI_CONTEXT& aCtx, const nlohm
     const std::string side = aArgs.value( "side", std::string() );
     const std::string type = aArgs.value( "type", std::string() );
 
+    std::optional<std::array<double, 4>> region;
+
+    if( aArgs.contains( "region" ) )
+    {
+        const nlohmann::json& box = aArgs["region"];
+
+        if( !box.is_array() || box.size() != 4
+            || !std::all_of( box.begin(), box.end(), []( const nlohmann::json& v ) { return v.is_number(); } ) )
+        {
+            return KOPENAPI_RESULT::Error( 400, "'region' is [x0_mm, y0_mm, x1_mm, y1_mm]" );
+        }
+
+        const std::array<double, 4> v = box.get<std::array<double, 4>>();
+        region = { std::min( v[0], v[2] ), std::min( v[1], v[3] ), std::max( v[0], v[2] ), std::max( v[1], v[3] ) };
+    }
+
+    auto inRegion = [&]( const nlohmann::json& aBox )
+    {
+        return !region
+               || ( aBox[0].get<double>() <= ( *region )[2] && aBox[2].get<double>() >= ( *region )[0]
+                    && aBox[1].get<double>() <= ( *region )[3] && aBox[3].get<double>() >= ( *region )[1] );
+    };
+
     std::vector<nlohmann::json> rows;
 
     for( FOOTPRINT* fp : board->Footprints() )
@@ -537,7 +562,7 @@ static KOPENAPI_RESULT h_pcb_footprint_list( KOPENAPI_CONTEXT& aCtx, const nlohm
 
         if( !KopenapiGlob( valueGlob, row["value"] ) || !KopenapiGlob( fpGlob, row["footprint"] )
             || ( !side.empty() && row["side"] != side ) || ( !type.empty() && row["type"] != type )
-            || !refs.Match( row["ref"] ) )
+            || !inRegion( row["courtyard_mm"] ) || !refs.Match( row["ref"] ) )
         {
             continue;
         }
@@ -874,6 +899,33 @@ static KOPENAPI_RESULT h_pcb_footprint_get( KOPENAPI_CONTEXT& aCtx, const nlohma
     nlohmann::json padList = nlohmann::json::array();
     std::set<std::string> nets;
 
+    std::vector<std::string> padGlobs;
+
+    if( aArgs.contains( "pads" ) )
+    {
+        const nlohmann::json list = aArgs["pads"].is_array() ? aArgs["pads"] : nlohmann::json::array( { aArgs["pads"] } );
+
+        for( const nlohmann::json& glob : list )
+        {
+            if( !glob.is_string() )
+                return KOPENAPI_RESULT::Error( 400, "'pads' is a list of pad numbers or globs (texts)" );
+
+            padGlobs.push_back( glob.get<std::string>() );
+        }
+    }
+
+    const std::string netGlob = aArgs.value( "net", std::string() );
+
+    auto listed = [&]( const PAD* aPad )
+    {
+        const std::string number = str( aPad->GetNumber() );
+
+        return ( !aArgs.contains( "pads" )
+                 || std::any_of( padGlobs.begin(), padGlobs.end(),
+                                 [&]( const std::string& g ) { return KopenapiGlob( g, number ); } ) )
+               && KopenapiGlob( netGlob, netName( aPad->GetNetname() ) );
+    };
+
     // which side of the part each pad is on, as placed (after rotation and flip): from the centre of
     // the pads' extent; west / east / north / south (north is up on the board), centre for a pad
     // near the middle (an exposed pad)
@@ -898,13 +950,14 @@ static KOPENAPI_RESULT h_pcb_footprint_get( KOPENAPI_CONTEXT& aCtx, const nlohma
                                                                        : ( ry < 0 ? "north" : "south" );
         }
 
-        padList.push_back( row );
+        if( listed( pad ) )
+            padList.push_back( row );
 
         if( pad->GetNetCode() > 0 )
             nets.insert( netName( pad->GetNetname() ) );
     }
 
-    card["pad_list"] = padList;
+    KOPENAPI_LIST_CAP( aArgs, pads.size() ).Put( card, "pad_list", padList );
     card["nets"] = naturalSorted( nets );
 
     nlohmann::json models = nlohmann::json::array();
@@ -1000,7 +1053,7 @@ KOPENAPI_REGISTER( "pcb_footprint_list",
                    "List board footprints/components (ref, value, footprint, side, position, occupied box "
                    "courtyard_mm [x0, y0, x1, y1], THT/SMD, DNP, uuid); "
                    "filter by ref/value/footprint glob, side, type; ref '?*' skips unnamed board-only "
-                   "items; several parts: ref '{J8,U37,R86}' or refs [...]; patterns that matched nothing "
+                   "items; several parts: ref '{J8,U37,R86}' or refs [...]; region: the parts in a box; patterns that matched nothing "
                    "in unmatched; paginated, natural ref order",
                    KopenapiPagedSchema( R"json({
                         "ref":{"type":"string","description":"glob, e.g. U* or R1?; alternatives in braces: {J8,U37,R8?}"},
@@ -1008,6 +1061,7 @@ KOPENAPI_REGISTER( "pcb_footprint_list",
                         "value":{"type":"string","description":"glob"},
                         "footprint":{"type":"string","description":"library id glob"},
                         "side":{"type":"string","enum":["front","back"]},
+                        "region":{"type":"array","items":{"type":"number"},"description":"[x0_mm, y0_mm, x1_mm, y1_mm]: only parts whose courtyard_mm touches it"},
                         "type":{"type":"string","enum":["tht","smd","unspecified"]}})json"_json ),
                    false, h_pcb_footprint_list );
 
@@ -1041,10 +1095,14 @@ KOPENAPI_REGISTER( "pcb_footprint_get",
                    "the part as placed, after rotation and flip; centre for a middle pad), nets, 3D models. Answer: "
                    "the pcb_footprint_list row (pads = the pad count) plus fields, description, attributes, bbox_mm, "
                    "pad_list (one entry per pad: number, net, at_mm, side, ...), nets, models (file, offset_mm, "
-                   "rotation_deg, scale, opacity, show: as pcb_footprint_model_set takes them), panel_edge",
+                   "rotation_deg, scale, opacity, show: as pcb_footprint_model_set takes them), panel_edge. A part with "
+                   "many pads: pads / net list only those pads, list_limit 0 none (pads and nets stay whole)",
                    R"json({"type":"object","properties":{
                         "ref":{"type":"string","description":"reference designator, e.g. U3 (must be unique)"},
-                        "uuid":{"type":"string","description":"footprint uuid from pcb_footprint_list"}}})json"_json,
+                        "uuid":{"type":"string","description":"footprint uuid from pcb_footprint_list"},
+                        "pads":{"type":"array","items":{"type":"string"},"description":"pad_list: only these pad numbers or globs, e.g. [\"A1\", \"K*\"]"},
+                        "net":{"type":"string","description":"pad_list: only pads on nets matching this glob"},
+                        "list_limit":{"type":"integer","minimum":0,"description":"pad_list: at most so many (default all, 0 none); a cut list has pad_list_total"}}})json"_json,
                    false, h_pcb_footprint_get );
 
 KOPENAPI_REGISTER( "pcb_netlist",

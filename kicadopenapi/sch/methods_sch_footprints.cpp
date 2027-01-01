@@ -102,7 +102,7 @@ static KOPENAPI_RESULT h_sch_footprint_check( KOPENAPI_CONTEXT& aCtx, const nloh
             if( id.Parse( wxString::FromUTF8( part.footprint ), true ) < 0 )
                 pads = &resolver.FootprintPads( id.GetUniStringLibId() );
 
-            if( !pads || pads->empty() )
+            if( !pads || ( pads->empty() && !resolver.FootprintExists( id.GetUniStringLibId() ) ) )
             {
                 status = "footprint_not_found";
             }

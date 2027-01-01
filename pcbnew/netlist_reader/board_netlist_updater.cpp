@@ -1418,7 +1418,7 @@ bool BOARD_NETLIST_UPDATER::fpidsEquivalent( const LIB_ID& aBoardFpid, const LIB
 
 void BOARD_NETLIST_UPDATER::applyComponentVariants( COMPONENT* aComponent,
                                                     const std::vector<FOOTPRINT*>& aFootprints,
-                                                    const LIB_ID& aBaseFpid )
+                                                    const LIB_ID& aBaseFpid, const FOOTPRINT* aToBeReplaced )
 {
     wxString    msg;
     const auto& variants = aComponent->GetVariants();
@@ -1523,7 +1523,9 @@ void BOARD_NETLIST_UPDATER::applyComponentVariants( COMPONENT* aComponent,
                     }
                 };
 
-        bool isBaseFootprint = fpidsEquivalent( footprint->GetFPID(), aBaseFpid );
+        // A dry run leaves the footprint it would replace in place: judge it as the new one.
+        const LIB_ID& fpid = footprint == aToBeReplaced ? aBaseFpid : footprint->GetFPID();
+        bool          isBaseFootprint = fpidsEquivalent( fpid, aBaseFpid );
 
         // The footprint's own DNP flag before this pass forces the default-variant hiding below.
         // The per-variant target for a footprint that IS the active choice must fall back to this
@@ -1566,7 +1568,7 @@ void BOARD_NETLIST_UPDATER::applyComponentVariants( COMPONENT* aComponent,
             FOOTPRINT_VARIANT* currentVariant = footprint->GetVariant( info.name );
 
             // Check if this footprint is the active one for this variant
-            bool isAssociatedFootprint = fpidsEquivalent( footprint->GetFPID(), info.variantFPID );
+            bool isAssociatedFootprint = fpidsEquivalent( fpid, info.variantFPID );
 
             // If this footprint is not active, and it's not one of multiple footprints that share
             // a RefDes (one per variant), then it doesn't need variant info for it.
@@ -2494,6 +2496,7 @@ bool BOARD_NETLIST_UPDATER::UpdateNetlist( NETLIST& aNetlist )
         std::vector<FOOTPRINT*> componentFootprints;
         componentFootprints.reserve( expectedFpids.size() );
         FOOTPRINT* baseFootprint = nullptr;
+        FOOTPRINT* toBeReplaced = nullptr;
 
         if( hasBaseFpid )
             baseFootprint = takeMatchingFootprint( baseFpid );
@@ -2518,7 +2521,11 @@ bool BOARD_NETLIST_UPDATER::UpdateNetlist( NETLIST& aNetlist )
 
             if( replaceCandidate )
             {
+                const int  replacements = m_newFootprintsCount;
                 FOOTPRINT* replaced = replaceFootprint( aNetlist, replaceCandidate, component );
+
+                if( m_isDryRun && m_newFootprintsCount > replacements )
+                    toBeReplaced = replaceCandidate;
 
                 if( replaced )
                     baseFootprint = replaced;
@@ -2587,7 +2594,7 @@ bool BOARD_NETLIST_UPDATER::UpdateNetlist( NETLIST& aNetlist )
         }
 
         if( !componentFootprints.empty() )
-            applyComponentVariants( component, componentFootprints, baseFpid );
+            applyComponentVariants( component, componentFootprints, baseFpid, toBeReplaced );
     }
 
     updateCopperZoneNets( aNetlist );

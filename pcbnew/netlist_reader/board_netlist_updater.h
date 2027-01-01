@@ -178,7 +178,7 @@ private:
 
     void applyComponentVariants( COMPONENT* aComponent,
                                  const std::vector<FOOTPRINT*>& aFootprints,
-                                 const LIB_ID& aBaseFpid );
+                                 const LIB_ID& aBaseFpid, const FOOTPRINT* aToBeReplaced );
 
     void cacheCopperZoneConnections();
 

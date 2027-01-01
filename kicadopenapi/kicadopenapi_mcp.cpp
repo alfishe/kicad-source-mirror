@@ -63,7 +63,7 @@ static json toolResult( json aData, bool aIsError )
         }
     }
 
-    std::string text = aData.dump( 2, ' ', false, json::error_handler_t::replace );
+    std::string text = aData.dump( -1, ' ', false, json::error_handler_t::replace );
     json        content = json::array( { { { "type", "text" }, { "text", text } } } );
 
     if( !image.is_null() )

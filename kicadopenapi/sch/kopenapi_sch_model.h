@@ -81,8 +81,11 @@ public:
     /// @brief aStatus: mapped | unmapped | no_footprint | footprint_not_found
     std::vector<std::string> Resolve( const SCH_PIN* aPin, const SCH_SHEET_PATH& aPath, std::string& aStatus );
 
-    /// @brief Numbered pads of a library footprint (LIB:NAME); empty when not found
+    /// @brief Numbered pads of a library footprint (LIB:NAME); empty when not found or when it has none
     const std::set<wxString>& FootprintPads( const wxString& aFootprintId );
+
+    /// @brief True when the libraries have the footprint, with numbered pads or without (a plain hole, a logo)
+    bool FootprintExists( const wxString& aFootprintId );
 
 private:
 

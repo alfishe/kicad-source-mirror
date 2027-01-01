@@ -2104,13 +2104,20 @@ static KOPENAPI_RESULT h_pcb_signal_check( KOPENAPI_CONTEXT& aCtx, const nlohman
 
     nlohmann::json counts = { { "fail", c.counts["fail"] }, { "warn", c.counts["warn"] } };
 
-    return KOPENAPI_RESULT::Ok( { { "slow_board", slow },
-                                  { "planes", c.PlaneCount() },
-                                  { "counts", counts },
-                                  { "findings", c.findings },
-                                  { "nets", netRows },
-                                  { "unknown", c.unknown },
-                                  { "notes", notes } } );
+    nlohmann::json answer = { { "slow_board", slow },
+                              { "planes", c.PlaneCount() },
+                              { "counts", counts },
+                              { "findings", c.findings },
+                              { "notes", notes } };
+
+    // the nets that behave as lines first when the list is cut, a net without an edge says nothing
+    const KOPENAPI_LIST_CAP cap( aArgs, 50 );
+
+    cap.PutPreferring( answer, "nets", netRows,
+                       []( const nlohmann::json& aRow )
+                       { return aRow["regime"] != "lumped" && aRow["regime"] != "unknown"; } );
+    cap.Put( answer, "unknown", c.unknown );
+    return KOPENAPI_RESULT::Ok( answer );
 }
 
 
@@ -2155,8 +2162,9 @@ KOPENAPI_REGISTER( "pcb_signal_check",
                    "in common and no return (plane-net via, or a capacitor between the plane nets) within "
                    "min(return_via_max_mm, l/12); DG-23 a part's rail without a bypass capacitor within l/12 of its "
                    "pins. Nets without an edge are listed as unknown, never passed; slow_board: every net known and "
-                   "lumped",
-                   R"json({"type":"object","properties":{
+                   "lumped. nets and unknown are cut to list_limit (default 50; nets that behave as lines first), full: "
+                   "true for all",
+                   KOPENAPI_LIST_CAP::Schema( R"json({"type":"object","properties":{
                         "nets":{"type":"string","description":"glob over net names"},
                         "checks":{"type":"array","items":{"type":"string","enum":["DG-1","DG-5","DG-7","DG-14","DG-19","DG-23"]}},
                         "assume_family":{"type":"string","description":"edge family for signal nets that have none (lvcmos33, mcu_fast, ...)"},
@@ -2165,5 +2173,5 @@ KOPENAPI_REGISTER( "pcb_signal_check",
                         "xtalk_budget_clock":{"type":"number","default":0.01},
                         "pin_c_pf":{"type":"number","default":5,"description":"receiver pin capacitance for the loaded edge of weak drivers"},
                         "frequency_hz":{"type":"number","default":1e9},
-                        "max_findings":{"type":"integer","default":500}}})json"_json,
+                        "max_findings":{"type":"integer","default":500}}})json"_json, 50 ),
                    false, h_pcb_signal_check, 300 );

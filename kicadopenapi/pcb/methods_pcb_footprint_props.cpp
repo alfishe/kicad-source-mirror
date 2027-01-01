@@ -1338,6 +1338,9 @@ static KOPENAPI_RESULT h_pcb_parts_check( KOPENAPI_CONTEXT& aCtx, const nlohmann
     std::map<std::string, int>                   counts;
     std::vector<nlohmann::json>                  rows;
     int                                          problems = 0;
+    const bool                                   group = aArgs.value( "group", false );
+
+    std::map<std::pair<std::string, std::string>, size_t> groups;
 
     for( FOOTPRINT* fp : fps )
     {
@@ -1386,6 +1389,21 @@ static KOPENAPI_RESULT h_pcb_parts_check( KOPENAPI_CONTEXT& aCtx, const nlohmann
             continue;
 
         row["findings"] = findings;
+
+        if( group )
+        {
+            const auto [it, added] = groups.try_emplace( { row["lib_id"].get<std::string>(), findings.dump() }, rows.size() );
+
+            if( !added )
+            {
+                rows[it->second]["refs"].push_back( row["ref"] );
+                continue;
+            }
+
+            row["refs"] = nlohmann::json::array( { row["ref"] } );
+            row.erase( "ref" );
+        }
+
         rows.push_back( std::move( row ) );
     }
 
@@ -1498,6 +1516,7 @@ KOPENAPI_REGISTER( "pcb_parts_check",
                    KopenapiPagedSchema( R"json({
                         "ref":{"type":"string"},"refs":{"type":"array","items":{"type":"string"}},
                         "library":{"type":"boolean","default":true,"description":"compare with the library copies"},
+                        "group":{"type":"boolean","default":false,"description":"one row per lib_id and set of findings, its parts in refs"},
                         "problems_only":{"type":"boolean","default":true}})json"_json ),
                    false, h_pcb_parts_check, 300 );
 
