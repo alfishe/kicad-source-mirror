@@ -300,6 +300,9 @@ protected:
      */
     void stackOverlays();
 
+    /// How the bar comes and goes, by platform and by whether anyone can see it
+    void chooseEffects();
+
     /**
      * Repaint the parent so that the area the infobar covered is not left stale.
      */

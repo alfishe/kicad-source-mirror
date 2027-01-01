@@ -507,6 +507,12 @@ namespace KIPLATFORM
         void KeepAboveExternalRendering( wxWindow* aChild );
 
         /**
+         * True while nothing the program draws reaches a screen because the session is locked or in
+         * the background.  Only macOS tells: a window animation does not end there then.
+         */
+        bool IsScreenLocked();
+
+        /**
          * Make wx rebind \a aWindow to its native window every time the toolkit recreates it.
          *
          * Before wxWidgets 3.3.3, wxGTK only does this for a window created inside an unrealized

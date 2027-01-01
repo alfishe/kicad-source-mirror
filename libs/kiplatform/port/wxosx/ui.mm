@@ -576,6 +576,19 @@ void KIPLATFORM::UI::KeepAboveExternalRendering( wxWindow* aChild )
 }
 
 
+bool KIPLATFORM::UI::IsScreenLocked()
+{
+    NSDictionary* session = CFBridgingRelease( CGSessionCopyCurrentDictionary() );
+
+    if( !session )
+        return true;
+
+    NSNumber* onConsole = session[(__bridge NSString*) kCGSessionOnConsoleKey];
+
+    return [session[@"CGSSessionScreenIsLocked"] boolValue] || ( onConsole && ![onConsole boolValue] );
+}
+
+
 void KIPLATFORM::UI::RebindOnRealize( wxWindow* aWindow )
 {
     // An NSView keeps its identity when reparented

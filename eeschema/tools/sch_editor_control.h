@@ -25,6 +25,7 @@
 #include <sch_edit_frame.h>
 #include <tools/sch_tool_base.h>
 #include <status_popup.h>
+#include <tool/serial_jobs.h>
 
 class SCH_EDIT_FRAME;
 class SCH_SCREEN;
@@ -284,6 +285,11 @@ private:
     void setTransitions() override;
 
 private:
+    void undoOne();
+    void redoOne();
+
+    SERIAL_JOBS m_undoRedoJobs;
+
     bool        m_probingPcbToSch;          // Recursion guard for PCB to schematic cross-probing
     EDA_ITEM*   m_pickerItem;               // Current item for picker highlighting.
 

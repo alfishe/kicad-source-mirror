@@ -100,14 +100,7 @@ WX_INFOBAR::WX_INFOBAR( wxWindow* aParent, wxWindowID aWinid, bool aOverlay )
     SetBackgroundColour( bg );
     SetForegroundColour( fg );
 
-#ifdef __WXMAC__
-    // Infobar is broken on Mac without the effects; the main thread waits through the roll, so it is short
-    SetShowHideEffects( wxSHOW_EFFECT_ROLL_TO_BOTTOM, wxSHOW_EFFECT_ROLL_TO_TOP );
-    SetEffectDuration( 10 );
-#else
-    // Infobar freezes canvas on Windows with the effect, and GTK looks bad with it
-    SetShowHideEffects( wxSHOW_EFFECT_NONE, wxSHOW_EFFECT_NONE );
-#endif
+    chooseEffects();
 
     // The infobar seems to start too small, so increase its height
     int sx, sy;
@@ -176,6 +169,26 @@ void WX_INFOBAR::SetShowTime( int aTime )
 }
 
 
+void WX_INFOBAR::chooseEffects()
+{
+#ifdef __WXMAC__
+    // With the screen locked the roll never ends, and the main thread waits for it
+    if( KIPLATFORM::UI::IsScreenLocked() )
+    {
+        SetShowHideEffects( wxSHOW_EFFECT_NONE, wxSHOW_EFFECT_NONE );
+        return;
+    }
+
+    // Infobar is broken on Mac without the effects; the main thread waits through the roll, so it is short
+    SetShowHideEffects( wxSHOW_EFFECT_ROLL_TO_BOTTOM, wxSHOW_EFFECT_ROLL_TO_TOP );
+    SetEffectDuration( 10 );
+#else
+    // Infobar freezes canvas on Windows with the effect, and GTK looks bad with it
+    SetShowHideEffects( wxSHOW_EFFECT_NONE, wxSHOW_EFFECT_NONE );
+#endif
+}
+
+
 void WX_INFOBAR::QueueShowMessage( const wxString& aMessage, int aFlags )
 {
     wxCommandEvent* evt = new wxCommandEvent( KIEVT_SHOW_INFOBAR );
@@ -224,6 +237,7 @@ void WX_INFOBAR::ShowMessage( const wxString& aMessage, int aFlags )
     m_message = aMessage;
     m_message.Trim();
 
+    chooseEffects();
     wxInfoBarGeneric::ShowMessage( m_message, aFlags );
     setMessageToolTip( m_message );
 
@@ -300,6 +314,7 @@ void WX_INFOBAR::Dismiss()
 
     m_updateLock = true;
 
+    chooseEffects();
     wxInfoBarGeneric::Dismiss();
     setMessageToolTip( wxEmptyString );
 

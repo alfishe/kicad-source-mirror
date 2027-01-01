@@ -28,6 +28,7 @@
 #include <memory>
 #include <tools/pcb_tool_base.h>
 #include <status_popup.h>
+#include <tool/serial_jobs.h>
 #include <wx/dialog.h>
 #include <wx/weakref.h>
 
@@ -209,6 +210,8 @@ private:
 
 private:
     PCB_BASE_FRAME*                         m_frame;
+
+    SERIAL_JOBS                             m_undoRedoJobs;
 
     std::unique_ptr<KIGFX::ORIGIN_VIEWITEM> m_gridOrigin;
 

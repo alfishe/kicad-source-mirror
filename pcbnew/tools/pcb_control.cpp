@@ -2646,7 +2646,6 @@ int PCB_CONTROL::AppendBoard( PCB_IO& pi, const wxString& fileName, DESIGN_BLOCK
 int PCB_CONTROL::Undo( const TOOL_EVENT& aEvent )
 {
     PCB_BASE_EDIT_FRAME* editFrame = dynamic_cast<PCB_BASE_EDIT_FRAME*>( m_frame );
-    wxCommandEvent       dummy;
 
     // Undo restores items without a commit, so it would get past a read-only footprint
     if( editFrame && editFrame->IsContentReadOnly() )
@@ -2656,7 +2655,14 @@ int PCB_CONTROL::Undo( const TOOL_EVENT& aEvent )
     }
 
     if( editFrame )
-        editFrame->RestoreCopyFromUndoList( dummy );
+    {
+        m_undoRedoJobs.Run(
+                [editFrame]()
+                {
+                    wxCommandEvent dummy;
+                    editFrame->RestoreCopyFromUndoList( dummy );
+                } );
+    }
 
     return 0;
 }
@@ -2665,7 +2671,6 @@ int PCB_CONTROL::Undo( const TOOL_EVENT& aEvent )
 int PCB_CONTROL::Redo( const TOOL_EVENT& aEvent )
 {
     PCB_BASE_EDIT_FRAME* editFrame = dynamic_cast<PCB_BASE_EDIT_FRAME*>( m_frame );
-    wxCommandEvent       dummy;
 
     // Undo restores items without a commit, so it would get past a read-only footprint
     if( editFrame && editFrame->IsContentReadOnly() )
@@ -2675,7 +2680,14 @@ int PCB_CONTROL::Redo( const TOOL_EVENT& aEvent )
     }
 
     if( editFrame )
-        editFrame->RestoreCopyFromRedoList( dummy );
+    {
+        m_undoRedoJobs.Run(
+                [editFrame]()
+                {
+                    wxCommandEvent dummy;
+                    editFrame->RestoreCopyFromRedoList( dummy );
+                } );
+    }
 
     return 0;
 }

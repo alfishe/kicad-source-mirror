@@ -1550,6 +1550,12 @@ void KIPLATFORM::UI::PrepareForExternalRendering( wxWindow* aWindow )
 }
 
 
+bool KIPLATFORM::UI::IsScreenLocked()
+{
+    return false;
+}
+
+
 void KIPLATFORM::UI::KeepAboveExternalRendering( wxWindow* aChild )
 {
 #ifdef GDK_WINDOWING_X11

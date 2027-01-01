@@ -2021,10 +2021,17 @@ int SCH_EDITOR_CONTROL::ShowCreateNetChain( const TOOL_EVENT& aEvent )
 
 int SCH_EDITOR_CONTROL::Undo( const TOOL_EVENT& aEvent )
 {
-    wxCHECK( m_frame, 0 );
+    m_undoRedoJobs.Run( [this]() { undoOne(); } );
+    return 0;
+}
+
+
+void SCH_EDITOR_CONTROL::undoOne()
+{
+    wxCHECK( m_frame, /* void */ );
 
     if( m_frame->GetUndoCommandCount() <= 0 )
-        return 0;
+        return;
 
     // Inform tools that undo command was issued
     m_toolMgr->ProcessEvent( { TC_MESSAGE, TA_UNDO_REDO_PRE, AS_GLOBAL } );
@@ -2032,7 +2039,7 @@ int SCH_EDITOR_CONTROL::Undo( const TOOL_EVENT& aEvent )
     // Get the old list
     PICKED_ITEMS_LIST* undo_list = m_frame->PopCommandFromUndoList();
 
-    wxCHECK( undo_list, 0 );
+    wxCHECK( undo_list, /* void */ );
 
     m_frame->PutDataInPreviousState( undo_list );
 
@@ -2044,17 +2051,22 @@ int SCH_EDITOR_CONTROL::Undo( const TOOL_EVENT& aEvent )
 
     m_frame->GetCanvas()->Refresh();
     m_frame->OnModify();
-
-    return 0;
 }
 
 
 int SCH_EDITOR_CONTROL::Redo( const TOOL_EVENT& aEvent )
 {
-    wxCHECK( m_frame, 0 );
+    m_undoRedoJobs.Run( [this]() { redoOne(); } );
+    return 0;
+}
+
+
+void SCH_EDITOR_CONTROL::redoOne()
+{
+    wxCHECK( m_frame, /* void */ );
 
     if( m_frame->GetRedoCommandCount() == 0 )
-        return 0;
+        return;
 
     // Inform tools that undo command was issued
     m_toolMgr->ProcessEvent( { TC_MESSAGE, TA_UNDO_REDO_PRE, AS_GLOBAL } );
@@ -2062,7 +2074,7 @@ int SCH_EDITOR_CONTROL::Redo( const TOOL_EVENT& aEvent )
     /* Get the old list */
     PICKED_ITEMS_LIST* list = m_frame->PopCommandFromRedoList();
 
-    wxCHECK( list, 0 );
+    wxCHECK( list, /* void */ );
 
     /* Redo the command: */
     m_frame->PutDataInPreviousState( list );
@@ -2075,8 +2087,6 @@ int SCH_EDITOR_CONTROL::Redo( const TOOL_EVENT& aEvent )
 
     m_frame->GetCanvas()->Refresh();
     m_frame->OnModify();
-
-    return 0;
 }
 
 
