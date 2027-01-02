@@ -30,6 +30,7 @@
 #include <footprint_library_adapter.h>
 #include <kicadopenapi_checks.h>
 #include <kicadopenapi_jobs.h>
+#include <kicadopenapi_util.h>
 #include <pcb_marker.h>
 #include <project_pcb.h>
 #include <tool/tool_manager.h>
@@ -418,7 +419,7 @@ static KOPENAPI_RESULT h_pcb_drc( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
     // models included, is its lib_footprint_mismatch)
     if( aArgs.value( "model_checks", true ) )
     {
-        nlohmann::json             items = nlohmann::json::array();
+        KOPENAPI_PART_ROWS         rows( true );
         std::map<std::string, int> counts;
 
         for( FOOTPRINT* fp : board->Footprints() )
@@ -430,13 +431,13 @@ static KOPENAPI_RESULT h_pcb_drc( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& 
 
                 counts[f["kind"].get<std::string>()]++;
                 f["ref"] = fp->GetReference().ToStdString( wxConvUTF8 );
-
-                if( items.size() < 100 )
-                    items.push_back( std::move( f ) );
+                rows.Add( std::move( f ) );
             }
         }
 
-        result["model_findings"] = { { "counts", counts }, { "items", items } };
+        nlohmann::json found = { { "counts", counts } };
+        KOPENAPI_LIST_CAP( aArgs, 100 ).Put( found, "items", rows.Rows() );
+        result["model_findings"] = found;
     }
 
     return KOPENAPI_RESULT::Ok( result );
@@ -547,7 +548,7 @@ KOPENAPI_REGISTER( "pcb_drc",
                    "filter by severity and type glob; paginated (limit up to 100000, cursor; full: true lists every violation); refill_zones refills copper first "
                    "(changes the board); the footprint libraries the board uses read again when their files changed "
                    "on disk (lib_footprint_mismatch against the current files, 3D models included); model_findings: 3D model "
-                   "files not found and stale / mismatching <model>.meta.json (pcb_parts_check). For schematic parity use design_parity",
+                   "files not found and stale / mismatching <model>.meta.json (pcb_parts_check), equal ones in one row with its parts in refs. For schematic parity use design_parity",
                    KopenapiCheckSchema( R"json({
                         "refill_zones":{"type":"boolean","default":false,"description":"refill all zones first (modifies the board)"},
                         "model_checks":{"type":"boolean","default":true,"description":"model_findings: 3D model files and metadata"},

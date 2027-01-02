@@ -395,7 +395,19 @@ nlohmann::json fill( KOPENAPI_CONTEXT& aCtx, PCB_CONTEXT& aContext, const std::v
         nlohmann::json z = zoneJson( board, zone );
 
         if( aCap )
+        {
+            // what the fill made; the settings and the outline are pcb_zone_list's
+            if( !aCap->Full() )
+            {
+                for( const char* setting : { "priority", "pads", "clearance_mm", "min_width_mm", "thermal_gap_mm", "thermal_spoke_mm",
+                                             "remove_islands", "min_island_mm2", "bbox_mm", "outline_mm" } )
+                {
+                    z.erase( setting );
+                }
+            }
+
             capZone( z, *aCap );
+        }
 
         zones.push_back( std::move( z ) );
     }
@@ -1821,9 +1833,8 @@ KOPENAPI_REGISTER( "pcb_zone_delete",
 
 KOPENAPI_REGISTER( "pcb_zones_fill",
                    "Refill every copper zone with KiCad's zone filler (after tracks or parts moved); "
-                   "answers area and islands per zone and the connections still open; zones, each zone's island_list "
-                   "and outline points capped at list_limit (an outline over it is left out, outline_mm_total gives its points; "
-                   "counts whole), full: true for all",
+                   "answers per zone its net, layers, filled area and islands, and the connections still open; zones and each zone's "
+                   "island_list capped at list_limit (counts whole); full: true for all and every zone's settings and outline, as pcb_zone_list",
                    KOPENAPI_LIST_CAP::Schema( R"json({"type":"object","properties":{}})json"_json, ZONES_FILL_LIST_CAP ),
                    false, h_pcb_zones_fill, 300 );
 

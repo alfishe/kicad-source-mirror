@@ -5,6 +5,9 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
+#include <string>
+#include <vector>
 
 
 // violations a page of a check lists at most; full: true lists all
@@ -45,12 +48,60 @@ nlohmann::json KopenapiCheckSchema( nlohmann::json aExtra )
         "severity":{"type":"array","items":{"type":"string","enum":["error","warning","exclusion"]},
                     "default":["error","warning"]},
         "type":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}],"description":"glob on the violation type, e.g. pin_not_connected, clearance, {shorting_items,clearance}; or a list of globs; !glob leaves those types out (\"!track_dangling\", alone: every other type); globs that matched no violation in type_unmatched"},
+        "group":{"type":"boolean","default":false,"description":"one row per type, severity and description: count, example (the first violation), items (names of what it is about, the first 20; items_total)"},
         "unconnected_limit":{"type":"integer","default":50,"description":"unconnected items listed"}})json"_json;
 
     for( const auto& [key, value] : aExtra.items() )
         properties[key] = value;
 
     return KopenapiPagedSchema( properties, 100, CHECK_PAGE_MAX );
+}
+
+
+static std::vector<nlohmann::json> groupViolations( const std::vector<nlohmann::json>& aRows )
+{
+    constexpr size_t NAMES = 20;
+
+    std::vector<nlohmann::json>                  groups;
+    std::vector<std::set<std::string>>           names;
+    std::map<std::vector<nlohmann::json>, size_t> groupOf;
+
+    for( const nlohmann::json& v : aRows )
+    {
+        const std::vector<nlohmann::json> key = { v.value( "type", std::string() ), v.value( "severity", std::string() ),
+                                                  v.value( "description", std::string() ), v.value( "excluded", false ) };
+        const auto [it, added] = groupOf.try_emplace( key, groups.size() );
+
+        if( added )
+        {
+            groups.push_back( { { "type", key[0] }, { "severity", key[1] }, { "description", key[2] }, { "count", 0 },
+                                { "items", nlohmann::json::array() }, { "example", v } } );
+
+            if( key[3] )
+                groups.back()["excluded"] = true;
+
+            for( const char* same : { "type", "severity", "description", "excluded" } )
+                groups.back()["example"].erase( same );
+
+            names.emplace_back();
+        }
+
+        nlohmann::json& group = groups[it->second];
+        group["count"] = group["count"].get<int>() + 1;
+
+        for( const nlohmann::json& item : v.value( "items", nlohmann::json::array() ) )
+        {
+            const std::string name = item.value( "description", std::string() );
+
+            if( names[it->second].insert( name ).second && group["items"].size() < NAMES )
+                group["items"].push_back( name );
+        }
+    }
+
+    for( size_t i = 0; i < groups.size(); ++i )
+        groups[i]["items_total"] = names[i].size();
+
+    return groups;
 }
 
 
@@ -84,6 +135,9 @@ nlohmann::json KopenapiCheckResult( const std::vector<nlohmann::json>& aViolatio
         if( typeFilter.Match( type ) )
             rows.push_back( v );
     }
+
+    if( aArgs.value( "group", false ) )
+        rows = groupViolations( rows );
 
     nlohmann::json types = nlohmann::json::object();
 

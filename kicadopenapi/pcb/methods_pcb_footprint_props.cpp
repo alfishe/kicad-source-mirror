@@ -9,6 +9,7 @@
 #include <board_commit.h>
 #include <footprint.h>
 #include <footprint_library_adapter.h>
+#include <kicadopenapi_checks.h>
 #include <kicadopenapi_keepalive.h>
 #include <lib_id.h>
 #include <netlist_reader/pcb_netlist_utils.h>
@@ -1059,42 +1060,6 @@ static KOPENAPI_RESULT h_pcb_footprint_delete( KOPENAPI_CONTEXT& aCtx, const nlo
 }
 
 
-/// @brief Rows of parts ({ ref, lib_id, ... }), rows equal but for their ref joined into one with refs
-class PART_ROWS
-{
-public:
-    explicit PART_ROWS( bool aGroup ) : m_group( aGroup ) {}
-
-    void Add( nlohmann::json aRow )
-    {
-        if( m_group )
-        {
-            const nlohmann::json ref = aRow["ref"];
-            aRow.erase( "ref" );
-
-            const auto [it, added] = m_rowOf.try_emplace( aRow.dump(), m_rows.size() );
-
-            if( !added )
-            {
-                m_rows[it->second]["refs"].push_back( ref );
-                return;
-            }
-
-            aRow["refs"] = nlohmann::json::array( { ref } );
-        }
-
-        m_rows.push_back( std::move( aRow ) );
-    }
-
-    const nlohmann::json& Rows() const { return m_rows; }
-
-private:
-    bool                          m_group;
-    nlohmann::json                m_rows = nlohmann::json::array();
-    std::map<std::string, size_t> m_rowOf;
-};
-
-
 static KOPENAPI_RESULT h_pcb_footprint_lib_diff( KOPENAPI_CONTEXT& aCtx, const nlohmann::json& aArgs )
 {
     std::shared_ptr<PCB_CONTEXT> context = KopenapiPcbContext( aCtx );
@@ -1110,7 +1075,7 @@ static KOPENAPI_RESULT h_pcb_footprint_lib_diff( KOPENAPI_CONTEXT& aCtx, const n
 
     std::map<LIB_ID, std::shared_ptr<FOOTPRINT>> cache;
     std::map<std::string, int>                   counts;
-    PART_ROWS                                    rows( aArgs.value( "group", false ) );
+    KOPENAPI_PART_ROWS                           rows( aArgs.value( "group", true ) );
 
     for( FOOTPRINT* fp : fps )
     {
@@ -1372,7 +1337,7 @@ static KOPENAPI_RESULT h_pcb_parts_check( KOPENAPI_CONTEXT& aCtx, const nlohmann
 
     std::map<LIB_ID, std::shared_ptr<FOOTPRINT>> cache;
     std::map<std::string, int>                   counts;
-    PART_ROWS                                    rows( aArgs.value( "group", false ) );
+    KOPENAPI_PART_ROWS                           rows( aArgs.value( "group", true ) );
     int                                          problems = 0;
 
     for( FOOTPRINT* fp : fps )
@@ -1487,7 +1452,7 @@ KOPENAPI_REGISTER( "pcb_footprint_lib_diff",
                    "default every footprint, only those not the same",
                    R"json({"type":"object","properties":{
                         "ref":{"type":"string"},"refs":{"type":"array","items":{"type":"string"}},
-                        "group":{"type":"boolean","default":false,"description":"one row per lib_id and set of differences, its parts in refs"},
+                        "group":{"type":"boolean","default":true,"description":"one row per lib_id and set of differences, its parts in refs; false: a row per part (ref)"},
                         "include_same":{"type":"boolean","default":false}}})json"_json,
                    false, h_pcb_footprint_lib_diff, 300 );
 
@@ -1536,7 +1501,7 @@ KOPENAPI_REGISTER( "pcb_parts_check",
                    KopenapiPagedSchema( R"json({
                         "ref":{"type":"string"},"refs":{"type":"array","items":{"type":"string"}},
                         "library":{"type":"boolean","default":true,"description":"compare with the library copies"},
-                        "group":{"type":"boolean","default":false,"description":"one row per lib_id and set of findings, its parts in refs"},
+                        "group":{"type":"boolean","default":true,"description":"one row per lib_id and set of findings, its parts in refs; false: a row per part (ref)"},
                         "problems_only":{"type":"boolean","default":true}})json"_json ),
                    false, h_pcb_parts_check, 300 );
 
